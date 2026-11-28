@@ -1,4 +1,4 @@
-const BUILD_TAG = 'f159b332@2026-11-29';   // the play log's build version (playlog.js)
+const BUILD_TAG = '106b3045@2026-11-29';   // the play log's build version (playlog.js)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
 /* ================= CORE: constants, data, pathing ================= */
@@ -1805,7 +1805,7 @@ function newGame(diff = 'normal', chal = null, hero = null, rite = 0) {
   if (!G.vs && typeof riteStart === 'function') riteStart();   // the rite's leaner purse and thinner walls
   if (!G.chal && !G.vs) { const pool = COMBAT_TYPES.filter(t => !G.unlocked.includes(t)); if (pool.length) { const aff = typeof HERO_BY !== 'undefined' && G.hero && HERO_BY[G.hero] && HERO_BY[G.hero].aff, fav = aff && pool.filter(t => (aff[t] || 0) > 0).sort((a, b) => aff[b] - aff[a])[0];   // the champion's favoured slot (its +10% affinity) opens first (owner, 5 Nov 2026); random only without one
     G.startSchool = fav || (G.force ? null : pool[Math.floor(Math.random() * pool.length)]); if (G.startSchool) G.unlocked = G.unlocked.concat(G.startSchool); } }   // (a force run opens no random one: it would open a new unit every battle of a campaign, unpaid)
-  G.paidU = [];
+  G.paidU = []; G.freeU = 0;
   refreshField();
 }
 function refreshField() {
@@ -5553,7 +5553,7 @@ function serialize() {
     towers: G.towers.map(t => [t.type, t.tier, t.i, t.j, t.invested, t.kills, Math.round(t.dmg), t.prio, (t.gear || []).filter(Boolean).length ? t.gear : 0, t.wrecked ? 0 : Math.round(100 * t.hp / (t.maxHp || 1)) / 100, t.spec || 0, t.ab && typeof abilSave === 'function' ? abilSave(t) : 0, t.charm || 0, t.def.wall ? 0 : t.ast | 0, t.def.wall ? 0 : Math.round((t.vx || 0) * 100) / 100, t.bornW | 0, t.vSeed | 0]),
     lore: typeof loreSave === 'function' ? loreSave() : null,
     loot: G.loot.concat((G.drops || []).filter(d => d.item).map(d => d.item)), gearUid: G.gearUid, keys: keysHeld() + (G.drops || []).filter(d => d.key).length, keyW: G.keyW || {}, legN: G.legN | 0, lastDropW: G.lastDropW | 0, dropW: G.dropW | 0, dropN: G.dropN | 0, age: G.age || 0, ageRes: G.ageRes || null, ageHint: G.ageHint || 0,
-    chal: G.chal || null, trophies: G.trophies || {}, chalSchools: G.chalSchools || [], unlocked: G.unlocked || null, paidU: G.paidU || [], paths: G.paths || {}, pp: G.pp || 0, ppEarned: G.ppEarned || 0, momentum: G.momentum || 0, vet2: 1, run: G.run || null, reports: (G.reports || []).slice(-3), plan: G.plan || null, planAuto: G.planAuto !== false,
+    chal: G.chal || null, trophies: G.trophies || {}, chalSchools: G.chalSchools || [], unlocked: G.unlocked || null, paidU: G.paidU || [], freeU: G.freeU | 0, paths: G.paths || {}, pp: G.pp || 0, ppEarned: G.ppEarned || 0, momentum: G.momentum || 0, vet2: 1, run: G.run || null, reports: (G.reports || []).slice(-3), plan: G.plan || null, planAuto: G.planAuto !== false,
     hero: G.hero || null, heroTal: G.heroTal || null, champAt: (() => { const c = G.champ && G.towers.find(t => t.id === G.champ); return c ? [c.i, c.j] : null; })(), champBoost: G.champBoost || 1, champKills: G.champKills | 0, champTrophy: G.champTrophy | 0,
     quest: G.quest || null, questOffer: G.questOffer || null, questOffered: G.questOffered || [], questsDone: G.questsDone || [], sagaR: G.sagaR || {},
     xp: xpSave(), dmap: typeof dmapSave === 'function' ? dmapSave() : null };
@@ -5610,6 +5610,7 @@ function restore(s) {
   // schools opened so far (a save from before schools had to be opened keeps every school it could build)
   G.unlocked = Array.isArray(s.unlocked) ? [...new Set(START_SCHOOLS.concat(s.unlocked.map(t => t === 'shadow' ? 'glaive' : t)))].filter(t => TOWERS[t] && !TOWERS[t].wall) : COMBAT_TYPES.slice();
   G.paidU = Array.isArray(s.paidU) ? s.paidU.filter(t => TOWERS[t] && !TOWERS[t].wall) : [];   // the units paid for (meta.js unitPaid)
+  G.freeU = s.freeU ? 1 : 0;   // the one free unit, taken (meta.js unitFree)
   G.lastDropW = s.lastDropW != null ? s.lastDropW | 0 : s.wave | 0; G.dropW = s.dropW | 0; G.dropN = s.dropN | 0;
   G.legN = s.legN != null ? s.legN | 0 : (s.loot || []).concat(...(s.towers || []).map(a => Array.isArray(a[8]) ? a[8] : [])).filter(it => it && it.rar >= 4 && !it.shop).length;   // legendaries dropped so far (for pacing)
   G.keys = Math.max(0, s.keys | 0); G.keyW = {}; for (const w in s.keyW || {}) if (s.keyW[w] === 'got') G.keyW[w] = 'got';   // School Keys held, and the waves whose key is already won
@@ -7081,10 +7082,14 @@ const START_SCHOOLS = ['arrow', 'cannon', 'glaive'], KEY_EVERY = 5;
 function schoolOpen(type) { return type === 'wall' || !G || G.vs || G.state !== 'play' || !Array.isArray(G.unlocked) || G.unlocked.includes(type); }
 // a force run's open units (hub, 28 Nov 2026, the owner: "units are buying themselves? i havent bought any extra units yet but
 // already unlocked golem and astrologer?"): the starting set, the commander's favoured one (its best liked slot beyond the start),
-// and the ones paid for with Renown (G.paidU; a campaign's warband carries them, campaign.js B.paid). Nothing else opens one: no
+// and the ones the player opened, with Renown or with the one free pick (G.paidU; a campaign's warband carries them, campaign.js B.paid). Nothing else opens one: no
 // School Key, no wave, no carry-over (owner, 28 Nov 2026: "units only unlock with renown")
 function unitFav(hero) { const aff = typeof HERO_BY !== 'undefined' && hero && HERO_BY[hero] && HERO_BY[hero].aff; return aff && COMBAT_TYPES.filter(t => !START_SCHOOLS.includes(t) && (aff[t] || 0) > 0).sort((a, b) => aff[b] - aff[a])[0] || null; }
 const unitsRuled = () => typeof G !== 'undefined' && !!G && !G.vs && !G.chal && !G.tut && !G.playtest && !!(G.force || G.camp || G.region);
+// one unit is free from level UNIT_FREE_LV (owner, 29 Nov 2026: "give one free unit unlock at level 5"): the player picks which,
+// with the same buttons, at no Renown (renown.js rnCost); once a run or a warband (G.freeU: saved, and carried as B.freeU)
+const UNIT_FREE_LV = 5;
+const unitFree = () => unitsRuled() && G.state === 'play' && !G.freeU && (G.lvl | 0) >= UNIT_FREE_LV && typeof rnOn === 'function' && rnOn() && lockedSchools().length > 0;
 function unitPaid(type) { if (!Array.isArray(G.paidU)) G.paidU = []; if (!G.paidU.includes(type)) G.paidU.push(type); }
 function unitsClamp() {
   if (!unitsRuled() || !Array.isArray(G.unlocked)) return;
@@ -7607,6 +7612,7 @@ function xpGain(n, c) {
   if (!up) { if (over) onDirty(); return; }
   G.lvFx = (G.lvFx || 0) + 1;   // the HUD's bar flashes
   if (G.force && !G.vs && typeof CHAMP_LEVEL !== 'undefined' && G.lvl >= CHAMP_LEVEL && G.lvl - up < CHAMP_LEVEL && typeof HERO_BY !== 'undefined' && HERO_BY[G.hero]) { onToast(`Level ${CHAMP_LEVEL}: ${HERO_BY[G.hero].name} can now take the field as your Champion (key 8).`); if (typeof onDirty === 'function') onDirty(); }
+  if (G.lvl - up < UNIT_FREE_LV && unitFree()) setTimeout(() => { if (unitFree()) onToast('A free unit: choose a locked one to open.'); }, 1800);   // (after the level's own words)
   const msg = rn >= up ? `Talent points are at the cap (${XP_TP_CAP}): +${rn} Renown instead` : G.lvl >= XP_LV_CAP ? `The level cap. From here XP fills Renown: 1 for every ${XP_RN_EACH} XP` : G.lvl < XP_TAL_LV ? `Talents open at level ${XP_TAL_LV}` : G.lvl - up < XP_TAL_LV ? `Talents open: ${G.tp} point${G.tp > 1 ? 's' : ''} to spend` : up > 1 ? `+${up} talent points to spend` : 'A talent point to spend';
   if (c && (c.def.boss || c.def.lead)) onToast(`Level ${G.lvl}! ${msg}.`);   // (the boss's own banner has the stage)
   else onBanner(`Level ${G.lvl}`, msg);
@@ -37997,11 +38003,14 @@ SOC_DRAW.socsweep = q => {
    ===================================================================================================== */
 // Whirling Flurry (once Shield Fervour): he turns through a whirl of cuts, the blades in turn, each striking every walker in reach
 // and Judging it (so a foe that stays in it bursts); the last cut, both blades together, strikes hardest. Whirling Edge (tpWhirl) fills his Blade Momentum.
+// (owner, 29 Nov 2026: it was weaker than Cross-Cut, "about 600" where Cross-Cut is 453: 1.3x it at tiers III-IV's 6 cuts; a cut was 0.22, the last 0.82)
+const TP_FLURRY = { cut: .42, last: .78 };   // each cut; what the last, with both blades, adds to it
 socDef('so_hallow', { name: 'Whirling Flurry', short: 'Flurry', glyph: 'whirl', hue: '#ffe8a0', mana: 90, cd: 14,
-  by: { n: [5, 5, 6, 6, 7, 7], reach: [0, 0, 0, 0, 0, 0], vk: [.6, .6, .6, .6, .6, .6] },
+  by: { n: [5, 5, 6, 6, 7, 7], reach: [0, 0, 0, 0, 0, 0], vk: Array(6).fill(TP_FLURRY.last) },
   none: 'no ground foe in reach',
   auto: 'two or more ground foes in reach, or a boss or leader',
-  text: (t, st, ab) => { const rk = socBy(ab, 'reach', t); return `${socBy(ab, 'n', t)} spinning cuts over 2s, each hitting every ground foe in reach${rk ? ` (${Math.round(rk * 100)}% farther)` : ''} for ${xD(st, .22)} and a Judgement. The last (both blades) hits for ${xD(st, .22 + socBy(ab, 'vk', t))}.`; },
+  text: (t, st, ab) => { const rk = socBy(ab, 'reach', t); return `${socBy(ab, 'n', t)} spinning cuts over 2s, each hitting every ground foe in reach${rk ? ` (${Math.round(rk * 100)}% farther)` : ''} for ${xD(st, TP_FLURRY.cut)} and a Judgement. The last (both blades) hits for ${xD(st, TP_FLURRY.cut + socBy(ab, 'vk', t))}.`; },
+  sheetTot: (a, t, ab) => a[0] * (Math.round(socBy(ab, 'n', t)) - 1) + a[1],   // (the unit sheet: every cut on one foe, the last the hardest; gearpanel.js)
   pick(t, st, ab, man) { const L = abFoes(t, st, abReach(t, st, ab), abWalker); return L.length && (L.length >= (man ? 1 : 2) || L.some(c => c.def.boss || c.def.lead)) ? t : null; },
   cast(t, st, _, ab) {
     const n = Math.round(socBy(ab, 'n', t)), iv = .3, A = t.ab;
@@ -38011,7 +38020,7 @@ socDef('so_hallow', { name: 'Whirling Flurry', short: 'Flurry', glyph: 'whirl', 
       if (!abLive(t)) return; const s = t.st || effStats(t), R0 = s.range * (1 + socBy(ab, 'reach', t)), last = k === n - 1;
       inSplash(t.x, t.y, R0, true, c => {
         if (!socFoe(c) || !canTarget(t, s, c)) return;
-        soAbHit(t, s, c, .22 + (last ? socBy(ab, 'vk', t) : 0), 'phys'); if (c.dead) return; soJudge(c, 1, t);
+        soAbHit(t, s, c, TP_FLURRY.cut + (last ? socBy(ab, 'vk', t) : 0), 'phys'); if (c.dead) return; soJudge(c, 1, t);
       });
       if (s.caps && s.caps.tpWhirl) t.tpMomT = G.time;   // (the whirl keeps his Momentum up)
       const kind = last ? 2 : k % 2;
@@ -48637,8 +48646,8 @@ if (typeof unsocketAll === 'function') {
    wants (a corridor, a corner, a crowd, beside other kinds), about x1-1.1 elsewhere. See tools/check_tier_parity.js.
 
    Also here (the owner, 9 Nov 2026):
-   - Mana: every tier upgrade raises the unit's mana pool BRC.mana (10%) of its kit's base (tier VI: x1.5); the purchase adds
-     the same to the mana it holds. Shown as "Mana 120 → 132" on the upgrade's numbers (DIFF_KEYS manaShow).
+   - Mana: every tier upgrade raises the unit's mana pool BRC.mana (10%) of its kit's base (tier VI: x1.5); the purchase fills
+     its mana. Shown as "Mana 120 → 132" on the upgrade's numbers (DIFF_KEYS manaShow).
    - Casters (BR_CASTER: units whose damage is mostly spells, measured by tools/check_tier_parity.js): where a tier makes a
      striker attack TIER_RATE faster, a caster's spells come TIER_RATE sooner and its mana regen flows 1/TIER_RATE faster,
      so its spells keep pace with its strike. Their IV-VI upgrades lean on spells (echoes, longer holds, riders).
@@ -48846,12 +48855,11 @@ if (typeof upgrade === 'function') {
   const _brUp = upgrade;
   upgrade = function (t) {
     if (!brOn() || !t || !t.def || !t.def.force || t.def.wall) return _brUp.apply(this, arguments);
-    const mana0 = t.ab ? t.ab.mana : null;
     const ok = _brUp.apply(this, arguments);
     if (!ok) return ok;
-    // the mana pool grows with the tier, and so does what it holds
+    // the mana pool grows with the tier, and the upgrade fills it (owner, 29 Nov 2026: "leveling up a unit should restore mana completely")
     const kit = typeof abilKit === 'function' && abilKit(t);
-    if (kit && t.ab && mana0 != null) { t.st = effStats(t); t.ab.mana = Math.min(abMax(t), mana0 + Math.round(kit.mana.max * BRC.mana)); }
+    if (kit && t.ab) { t.st = effStats(t); t.ab.mana = abMax(t); t._qm = t.ab.mana; }
     return ok;
   };
 }
@@ -101665,7 +101673,7 @@ const SPELL_BRIEFS = {
   so_halo: ({ d, v, full }) => { const m = /(\d+)° arc/.exec(full); return `A beam sweeps a ${m ? m[1] + '°' : 'wide'} arc: ${d(1)} and a Judgement to each foe. Flyers take double and can be hit by every unit for ${v('low')}s.`; },
   so_dawnfall: 'Slams flyers down for {dur}s: {d} and Exposed as long. Ground foes under each crash take {d2}, a Judgement and Exposed {crash}s.',
   so_crush: 'Every ground foe in reach takes {d} and 2 Judgement.',
-  so_hallow: '{n} spinning cuts, each hitting every ground foe in reach for {d} and a Judgement. The last, with both blades, hits hardest.',
+  so_hallow: '{n} spinning cuts, each hitting every ground foe in reach for {d} and a Judgement. The last, with both blades, hits for {d2}.',
   so_hammerfall: 'A sword falls from the sky 1s later: {d} and 3 Judgement. Ground foes within {wave} cells take {d2} and a Judgement.',
   so_sweep: 'Ground foes within 1.5 cells take {d} and a Judgement; incense lingers around him for {dur}s.',
   so_smoke: 'Incense along {n} cells of road: {d} and a Judgement to each ground foe. For {dur}s, ground foes in it are slowed {slowPct} and take a little damage and a Judgement every second.',
@@ -104010,7 +104018,10 @@ function gpMana(t) {
    Only the spell's first figure (owner, 27 Nov 2026: "remove all yellow damage from the character pane": a second hit's figure
    after a ' · ', Quietus's finishing blow on the Nightblade, read as a second, yellow damage); the rest is in its tooltip. */
 // a spell whose text names a flat figure ("2296 damage", as the commander's spell on its Champion) shows that instead (owner: Severing Arc)
-const gpDmgNums = (t, st, ab) => { let s = ''; try { s = abText(t, st, ab); } catch (e) {} const a = [...s.matchAll(/× damage \((\d+)\)/g)].map(m => +m[1]); return a.length ? a : [...s.matchAll(/(?:^|[\s:(])(\d{2,}) damage/g)].map(m => +m[1]); };
+// a spell of several hits whose first figure is one of them adds them up itself (ab.sheetTot: what one foe takes from the whole
+// spell; owner, 29 Nov 2026: "whirling fury is showing as 40 damage", which was one of its five cuts)
+const gpDmgNums = (t, st, ab) => { const a = gpDmgFigs(t, st, ab); return ab.sheetTot && a.length > 1 ? [Math.round(ab.sheetTot(a, t, ab))] : a; };
+const gpDmgFigs = (t, st, ab) => { let s = ''; try { s = abText(t, st, ab); } catch (e) {} const a = [...s.matchAll(/× damage \((\d+)\)/g)].map(m => +m[1]); return a.length ? a : [...s.matchAll(/(?:^|[\s:(])(\d{2,}) damage/g)].map(m => +m[1]); };
 function gpDmgHTML(t, ab, alt) {
   const st = t.st || effStats(t), a = gpDmgNums(t, st, ab).slice(0, 1); if (!a.length) return '';
   const b = alt ? gpDmgNums(t, alt, ab) : null, e = b ? null : gpDmgBase(t, st, ab);
@@ -104023,7 +104034,10 @@ function gpDmgHTML(t, ab, alt) {
 // the spell's first figure without its Spell Damage (null when Spell Damage adds nothing to it): the green number's "from"
 function gpDmgBase(t, st, ab) {
   const sp = st.spDmg || 0; if (!(sp > 0) || typeof abTipLog !== 'function') return null;
-  try { const e = abTipLog(t, st, ab).find(x => x.lbl); return e && e.bonus > 0 ? Math.round(e.base) : null; } catch (x) { return null; }
+  try {
+    const L = abTipLog(t, st, ab).filter(x => x.lbl), e = L[0]; if (!e || !(e.bonus > 0)) return null;
+    return Math.round(ab.sheetTot && L.length > 1 ? ab.sheetTot(L.map(x => x.base), t, ab) : e.base);
+  } catch (x) { return null; }
 }
 // one compact row a spell: its icon, name and key over its mana, recharge and how it casts; its damage large on the right
 function gpAbils(t) {
@@ -105596,7 +105610,7 @@ function infoHTML() {
     else if (!vetOn()) h += `<p class="up">Your keep is fully upgraded.</p>`;
     const L = lockedSchools();
     const nk = keysHeld(), nx = nextKeyWave();
-    if (fk && typeof rnOn === 'function' && rnOn() && !nk) h += L.length ? `<p class="up">Units: <b>${COMBAT_TYPES.length - L.length}</b> of ${COMBAT_TYPES.length} open</p><p class="mut" data-d="2">Open locked units with Renown (${rnCost('unit')}): tap the Renown bar.</p>` : `<p class="up" data-d="1">Every unit is open.</p>`;
+    if (fk && typeof rnOn === 'function' && rnOn() && !nk) h += L.length ? `<p class="up">Units: <b>${COMBAT_TYPES.length - L.length}</b> of ${COMBAT_TYPES.length} open</p><p class="mut" data-d="2">${unitFree() ? 'One locked unit is free to open' : `Open locked units with Renown (${rnCost('unit')})`}: tap the Renown bar.</p>` : `<p class="up" data-d="1">Every unit is open.</p>`;
     else h += L.length ? `<p class="up">Schools: <b>${COMBAT_TYPES.length - L.length}</b> of ${COMBAT_TYPES.length} open${nk ? ` · <b>${nk}</b> School Key${nk > 1 ? 's' : ''}` : ''}</p><p class="mut" data-d="2">${nk ? 'Tap a school below to open its towers and talents.' : `The boss of every 5th wave carries a School Key, and a key opens any school you choose.${nx ? ` Next: wave ${nx}.` : ''}`}</p>`
       : `<p class="up" data-d="1">Every school is open.</p>`;
     if (typeof loreInfoHTML === 'function') h += loreInfoHTML();   // a force's studies (abilities.js)
@@ -133026,7 +133040,7 @@ const rnLootOn = () => typeof G !== 'undefined' && !!G && !!G.force && !G.vs && 
 const rnOn = () => rnLootOn() && !(typeof window !== 'undefined' && window.RN_OFF);
 function rnFresh() { return { v: 0, earned: 0, over: 0, streak: 0, buys: {}, pledge: {}, pgot: {}, bossW: {}, prW: {}, loots: [], log: [], v1: 1 }; }
 function rnS() { if (!G.rn) G.rn = rnFresh(); return G.rn; }
-const rnCost = kind => RN.cost[kind] + (RN.flat.includes(kind) ? 0 : (rnS().buys[kind]) | 0);   // (a force run has no Paths, so no Item Hunter free reroll: meta.js pathsOff)
+const rnCost = kind => kind === 'unit' && unitFree() ? 0 : RN.cost[kind] + (RN.flat.includes(kind) ? 0 : (rnS().buys[kind]) | 0);   // (a force run has no Paths, so no Item Hunter free reroll: meta.js pathsOff)
 const rnCan = kind => rnS().v >= rnCost(kind);
 function rnSpend(kind, what) {
   const R = rnS(), c = rnCost(kind); if (R.v < c) return false;
@@ -133529,7 +133543,7 @@ const rnKindLine = it => `${RARITY[it.rar].name} ${gearKind(it)}${gearFor(it) ? 
 function rnItemCard(it, extra, cls, attrs) {
   return `<div class="sp-card qx-pc rn-ic ${cls || ''}" style="--sc:${RARITY[it.rar].col}" ${attrs || ''}><img alt="" src="${rnArtURL(it)}">${itemCardHTML(it)}${extra || ''}</div>`;
 }
-const rnCostTag = (kind, n) => `<b class="rn-c${rnS().v >= (n != null ? n : rnCost(kind)) ? '' : ' no'}">${n != null ? n : rnCost(kind)} ${RN_LEAF}</b>`;
+const rnCostTag = (kind, n) => kind === 'unit' && n == null && unitFree() ? '<b class="rn-c">Free</b>' : `<b class="rn-c${rnS().v >= (n != null ? n : rnCost(kind)) ? '' : ' no'}">${n != null ? n : rnCost(kind)} ${RN_LEAF}</b>`;
 function rnLootScreen() {
   const L = rnLootCur(); if (!L) return;
   G.paused = true; G.ghost = null;
@@ -133570,7 +133584,7 @@ function rnMenu(tab) {
   const pledged = nb && R.pledge[nb], legN = T && T.leg ? gearName(rnItem({ l: T.leg }, true)) : '';
   const spend = [
     row('pledge', 'Pledge', !!(nb && nb > RN_LEG.after && T && T.leg && !pledged && G.phase === 'build' && rnCan('pledge')), pledged ? `Pledged: <b>${rnEsc(legN)}</b> drops from ${rnEsc(rnBossName(bt))} on wave ${nb}.` : nb && nb < LEG_FROM ? `Legendaries are first found on wave ${LEG_FROM}: the first pledge is for wave ${Math.ceil(LEG_FROM / 5) * 5}'s boss.` : nb ? `Reserve <b>${rnEsc(legN)}</b>, ${rnEsc(rnBossName(bt))}'s legendary (wave ${nb}): it drops for certain.${G.phase === 'build' ? '' : ' Between waves only.'}` : 'No boss ahead.', 'rnPl'),
-    row('unit', 'Open a unit', locked.length > 0 && rnCan('unit'), locked.length ? 'Its units and its talents. Tap one:' : 'Every unit is open.', null,
+    row('unit', 'Open a unit', locked.length > 0 && rnCan('unit'), locked.length ? (unitFree() ? 'One is free. Its units and its talents. Tap one:' : 'Its units and its talents. Tap one:') : 'Every unit is open.', null,
       locked.length ? `<span class="rn-units">${locked.map(t => `<button type="button" class="rn-u" data-ru="${t}"${rnCan('unit') || (G.keys | 0) > 0 ? '' : ' disabled'}>${rnEsc(TOWERS[t].short || TOWERS[t].name)}</button>`).join('')}</span>` : ''),
     row('respec', 'Respec a talent tree', G.phase === 'build' && rnCan('respec'), 'Refund one unit type\'s talent points. Opens the talents: use Reset on a tree.', 'rnRs'),
     row('awaken', 'Awaken an item', rnCan('awaken'), 'Raise an item (not a legendary) to the current wave’s Item Level, at no gold. Opens the bag: pick an item.', 'rnAw'),
@@ -133682,25 +133696,26 @@ function rnIconsHTML(t, attr, n) {   // (n: the wave it is fought on, when known
     if (!rnOn() || (keysHeld() > 0 && !unitsRuled())) return f.apply(this, arguments);   // (a force run: Renown only, a key held opens nothing, meta.js unitsRuled)
     if (schoolOpen(type) || !TOWERS[type]) return false;
     const c = rnCost('unit');
-    if (!rnSpend('unit', type)) { onToast(`Opening a unit takes ${c} Renown (you have ${rnS().v}). Slay bosses early, win contracts, keep the gate clean.`); sfx('nogold'); return false; }
+    if (unitFree()) G.freeU = 1;   // (the one free pick, not a purchase)
+    else if (!rnSpend('unit', type)) { onToast(`Opening a unit takes ${c} Renown (you have ${rnS().v}). Slay bosses early, win contracts, keep the gate clean.`); sfx('nogold'); return false; }
     G.unlocked = G.unlocked.concat(type); unitPaid(type);
     onToast(`${TOWERS[type].name} are open: build them and learn ${TALENTS[type].name}.`); sfx('upgrade'); onDirty(); onSave();
     return true;
   });
   W('schoolSlot', f => function (ty) {
     if (!rnOn() || (keysHeld() > 0 && !unitsRuled())) return f.apply(this, arguments);   // (a force run: Renown only, a key held opens nothing, meta.js unitsRuled)
-    const c = rnCost('unit'), ok = rnS().v >= c, armed = schoolArm === ty && schoolArmT > performance.now();
-    return { key: `L:${ty}${ok ? ':r' : ''}`, lbl: ok ? (armed ? 'Sure?' : 'Open') : 'Locked', on: ok, pulse: false, warn: armed,
-      name: `${TOWERS[ty].name} are locked. Open them for ${c} Renown (you have ${rnS().v}).`, hk: TOWERS[ty].key.toUpperCase(),
+    const free = unitFree(), c = rnCost('unit'), ok = rnS().v >= c, armed = schoolArm === ty && schoolArmT > performance.now();
+    return { key: `L:${ty}${free ? ':f' : ok ? ':r' : ''}`, lbl: ok ? (armed ? 'Sure?' : free ? 'Free' : 'Open') : 'Locked', on: ok, pulse: free && !armed, warn: armed,
+      name: free ? `${TOWERS[ty].name} are locked. Open them free: one unit of your choice.` : `${TOWERS[ty].name} are locked. Open them for ${c} Renown (you have ${rnS().v}).`, hk: TOWERS[ty].key.toUpperCase(),
       act: () => {
         if (!ok) { toast(`Opening ${TOWERS[ty].name} takes ${c} Renown; you have ${rnS().v}.`); sfx('nogold'); return; }
         if (armed) { schoolArm = null; openSchool(ty); return; }
         schoolArm = ty; schoolArmT = performance.now() + 2500; sfx('click');
-        toast(`Tap again to open ${TOWERS[ty].name} for ${c} Renown.`); setTimeout(markDirty, 2600);
+        toast(free ? `Tap again to open ${TOWERS[ty].name} as your free unit.` : `Tap again to open ${TOWERS[ty].name} for ${c} Renown.`); setTimeout(markDirty, 2600);
       } };
   });
-  W('chalBlocks', f => function (type) { const r = f.apply(this, arguments); return r && rnOn() && !schoolOpen(type) ? `Open ${TOWERS[type].name} with Renown first (${rnCost('unit')}).` : r; });
-  W('infoHTML', f => function () { const h = f.apply(this, arguments); return rnOn() && typeof h === 'string' ? h.replace(/<p class="mut" data-d="2">The boss of every 5th wave carries a School Key[^<]*<\/p>/, `<p class="mut" data-d="2">Open locked units with Renown (${rnCost('unit')}): tap the Renown bar.</p>`) : h; });
+  W('chalBlocks', f => function (type) { const r = f.apply(this, arguments); return r && rnOn() && !schoolOpen(type) ? (unitFree() ? `Open ${TOWERS[type].name} first: one unit is free.` : `Open ${TOWERS[type].name} with Renown first (${rnCost('unit')}).`) : r; });
+  W('infoHTML', f => function () { const h = f.apply(this, arguments); return rnOn() && typeof h === 'string' ? h.replace(/<p class="mut" data-d="2">The boss of every 5th wave carries a School Key[^<]*<\/p>/, unitFree() ? '<p class="mut" data-d="2">One locked unit is free to open: tap the Renown bar.</p>' : `<p class="mut" data-d="2">Open locked units with Renown (${rnCost('unit')}): tap the Renown bar.</p>`) : h; });
   // a talent tree's reset costs Renown in a force run (always: Scholar's free resets went with the Paths, meta.js pathsOff)
   W('resetTree', f => function (type) {
     if (!rnOn()) return f.apply(this, arguments);
@@ -133713,7 +133728,7 @@ function rnIconsHTML(t, attr, n) {   // (n: the wave it is fought on, when known
     const r = f.apply(this, arguments);
     if (!rnOn() || typeof talTab === 'undefined' || !TOWERS[talTab] || !TALENTS[talTab]) return r;
     const op = document.getElementById('tOpenSch');
-    if (op && keysHeld() <= 0) { const c = rnCost('unit'); op.innerHTML = `Open <small>${c} Renown</small>`; op.disabled = rnS().v < c; const h = op.previousElementSibling; if (h && h.classList.contains('tc-hint')) h.textContent = `Locked. Open this unit with ${c} Renown (you have ${rnS().v}).`; }
+    if (op && keysHeld() <= 0) { const c = rnCost('unit'), free = unitFree(); op.innerHTML = `Open <small>${free ? 'Free' : `${c} Renown`}</small>`; op.disabled = rnS().v < c; const h = op.previousElementSibling; if (h && h.classList.contains('tc-hint')) h.textContent = free ? 'Locked. One unit of your choice is free to open.' : `Locked. Open this unit with ${c} Renown (you have ${rnS().v}).`; }
     const rs = document.getElementById('tReset');
     if (rs) { const n = talentRank(talTab), c = rnCost('respec'); rs.innerHTML = `Reset${n ? ` <small>${c} Renown</small>` : ''}`; rs.disabled = !(n > 0 && G.phase === 'build' && rnS().v >= c); rs.title = G.phase === 'build' ? `Refund every point in this tree for ${c} Renown` : 'Only between waves'; }
     return r;
@@ -134811,6 +134826,7 @@ function campBandLoad(W, force) {
     B.loot = Array.isArray(W.loot) ? W.loot.filter(okItem) : []; B.gearUid = Math.max(W.gearUid | 0, ...B.loot.map(it => it.id | 0), 0);
     if (W.wpn && typeof W.wpn === 'object') B.wpn = W.wpn;   // (its weapons: campWpnOut)
     B.rn = clamp(W.rn | 0, 0, typeof RN !== 'undefined' ? RN.cap : 10); B.unlocked = Array.isArray(W.unlocked) ? W.unlocked.filter(t => typeof t === 'string') : [];
+    B.freeU = W.freeU ? 1 : 0;   // (its one free unit, taken: meta.js unitFree)
     if (Array.isArray(W.paid)) B.paid = W.paid.filter(t => typeof t === 'string');   // (none: a warband from before paid units were kept, campCarryIn)
   }
   return B;
@@ -134865,7 +134881,7 @@ function campBandFromRun(B, skip) {
     xp: Math.round((G.xp || 0) * 100) / 100, xpRn: G.xpRn | 0, tp: G.tp | 0, tpEarned: G.tpEarned | 0,
     tal: JSON.parse(JSON.stringify(G.tal || {})), tomes: typeof tomesSave === 'function' ? tomesSave() : {}, taln: typeof talNamesNow === 'function' ? talNamesNow() : null, heroTal: (G.heroTal || []).slice(), plan: G.plan ? JSON.parse(JSON.stringify(G.plan)) : null,
     loot, gearUid: G.gearUid | 0, wpn: campWpnOut() || (B && B.wpn) || null, rn: typeof rnS === 'function' && G.rn ? rnS().v | 0 : 0,
-    unlocked: (G.unlocked || []).filter(t => TOWERS[t] && !TOWERS[t].wall), paid: (G.paidU || []).filter(t => TOWERS[t] && !TOWERS[t].wall),
+    unlocked: (G.unlocked || []).filter(t => TOWERS[t] && !TOWERS[t].wall), paid: (G.paidU || []).filter(t => TOWERS[t] && !TOWERS[t].wall), freeU: G.freeU | 0,
   });
 }
 // a new run (a location or a hunt) takes the warband on: called right after newGame
@@ -134894,7 +134910,7 @@ function campCarryIn(B, hero) {
   // the units the warband paid for (a warband from before they were kept had opened units unpaid, a new one each battle: those close,
   // and the Renown it did spend on units comes back, as far as it is known)
   if (!Array.isArray(B.paid)) { B.paid = []; const n = B.rnx && B.rnx.buys ? B.rnx.buys.unit | 0 : 0; if (n > 0 && typeof RN !== 'undefined') { B.rn = Math.min(RN.cap, (B.rn | 0) + n * RN.cost.unit); B.rnx.buys.unit = 0; } }
-  G.paidU = B.paid.slice();
+  G.paidU = B.paid.slice(); G.freeU = B.freeU ? 1 : 0;
   if (typeof unitsClamp === 'function') unitsClamp();
   if (typeof rnS === 'function' && typeof rnOn === 'function' && rnOn()) rnS().v = clamp(B.rn | 0, 0, RN.cap);
   G.legN = 0;   // legendary pacing is per run (a hunt is its own run): what the warband brought does not count
@@ -136733,9 +136749,75 @@ function rgMapSVG(R) {
     return `<g class="${cls}" data-id="${n.id}" data-tip-at="above" transform="translate(${n.x} ${n.y})" role="button" tabindex="${rgSel === n.id ? 0 : -1}" aria-pressed="${rgSel === n.id}" aria-label="${rgEsc(n.name)}, ${stw}${wv ? ', ' + wv : ''}${gn ? `, garrison ${gn}` : ''}${sg ? `, besieged: falls in ${sg.left}` : ''}${cutf ? ', cut off' : ''}${here ? ', your host is here' : ''}">
       <circle class="rg-hit" r="34"/><circle class="rg-halo" r="29"/>${here ? '<circle class="rg-here-ring" r="31"/>' : ''}<circle class="rg-sh" r="23"/><circle class="rg-in" r="19"/>${g}
       <g class="rg-badge" transform="translate(17 -17)"><circle r="8"/>${badge}</g>${pips}${siege}${rgPrizeAt(R, n.id) ? '<g class="rg-prz" transform="translate(19 16)"><title>A prize here</title><circle r="9"/><path d="M0,-6L5,0L0,6L-5,0Z"/></g>' : ''}${help ? '<text class="rg-help" x="-30" y="-14">☗</text>' : ''}
-      ${here ? '<g class="rg-here-t" transform="translate(0 -44)"><rect x="-41" y="-8" width="82" height="15" rx="2"/><text y="3.5">YOU ARE HERE</text></g>' : ''}<text class="rg-nm" y="40">${rgEsc(n.name)}</text>${sg ? `<text class="rg-w sieged" y="56">Besieged · falls in ${sg.left}</text>` : wv ? `<text class="rg-w rg-wd${sd.k}" y="56">${wv}</text>` : n.kind === 'town' && st.s === 'held' ? '<text class="rg-w held" y="56">Held town</text>' : ''}${cutf ? '<text class="rg-w cut" y="70">cut off</text>' : ''}</g>`;
+      <text class="rg-nm" y="40">${rgEsc(n.name)}</text>${sg ? `<text class="rg-w sieged" y="56">Besieged · falls in ${sg.left}</text>` : wv ? `<text class="rg-w rg-wd${sd.k}" y="56">${wv}</text>` : n.kind === 'town' && st.s === 'held' ? '<text class="rg-w held" y="56">Held town</text>' : ''}${cutf ? '<text class="rg-w cut" y="70">cut off</text>' : ''}</g>`;
   }).join('');
-  return `<svg class="rg-svg" viewBox="0 0 1000 620" role="group" aria-label="${rgEsc(D.name)}: the places and roads"><defs><clipPath id="rgClipC" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/></clipPath><radialGradient id="rgHalo"><stop offset=".45" stop-color="#2a0505" stop-opacity=".85"/><stop offset=".75" stop-color="#5a0b08" stop-opacity=".35"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient><marker id="rgArr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z"/></marker></defs>${roads}${nodes}${rgArmySVG(R)}</svg>`;
+  return `<svg class="rg-svg" viewBox="0 0 1000 620" role="group" aria-label="${rgEsc(D.name)}: the places and roads"><defs><clipPath id="rgClipC" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/></clipPath><radialGradient id="rgHalo"><stop offset=".45" stop-color="#2a0505" stop-opacity=".85"/><stop offset=".75" stop-color="#5a0b08" stop-opacity=".35"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient><marker id="rgArr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z"/></marker></defs>${roads}${nodes}${rgArmySVG(R)}${rgHostSVG(R)}</svg>`;
+}
+// where each army's token stands: [army, x, y, radius]
+function rgArmySpots(R) {
+  const seen = {}, out = [];
+  for (const a of rgArmies(R).slice().sort((x, y) => (x.main - y.main) || (x.pips - y.pips))) {
+    const n = rgNode(R, a.at); if (!n) continue;
+    const r = Math.round((a.main ? 19 : 14) + 2 * Math.min(6, a.pips)), k = seen[a.at] = (seen[a.at] | 0) + 1;
+    out.push([a, n.x - 30 - r - (k - 1) * (r * 1.7), n.y - 16, r]);   // (up and to the left of its place: clear of the place's name under it)
+  }
+  return out;
+}
+// the host on the map (owner, 29 Nov 2026: "maybe have a circle image of aurelian on the map you can click on to show stats"): the
+// run's commander in a round gold and force-coloured ring beside the place the host stands at; a click, a tap, Enter or Space
+// opens the host's panel (rgHostWire). Its spot is the clearest one round its place (rgHostSpot)
+const RG_HOST = { r: 27, hit: 30, zoom: 1.2, dist: [65, 70, 76, 86, 98, 112], dial: [0, 0, 222, 178] };   // hit: the tap target, 40 px on a phone's 720 px map
+// each commander's head in their painting (COMMANDER_ART): its middle across and down, the crop's side (across), and the painting's
+// height over its width; from the reviewed face boxes of tools/check_portrait_faces.py. One with a face of its own (COMMANDER_FACES) uses that
+const RG_HEAD = {
+  rootmother: [.535, .18, .236, 1.25], thornbow: [.535, .135, .338, 1.25], hivemother: [.445, .26, .304, 1.25],
+  cc_arch: [.51, .196, .261, .6667], cc_chrono: [.54, .175, .422, 1.25], ih_thane: [.515, .223, .446, 1], ih_brewer: [.485, .225, .446, 1],
+  so_lion: [.535, .189, .389, 1.0288], so_dawn: [.505, .27, .257, .5604], so_judge: [.515, .175, .412, 1.3278],
+  sb_caller: [.505, .236, .473, 1], sb_wind: [.55, .236, .473, 1], sb_beast: [.505, .225, .446, 1],
+  wb_isaura: [.53, .155, .42, 1.25], wb_aedric: [.515, .165, .42, 1.25],
+};
+// talent points waiting to be spent (the warband's, as the Talents button of a battle counts them)
+const rgTpWait = R => (R.band && R.band.raised ? R.band.tp | 0 : 0);
+function rgHostSpot(R) {
+  const n = rgNode(R, R.at), H = RG_HOST, D = rgDef(R), W = R.war || { gar: {}, siege: {}, cut: {} }, rects = [], discs = [], live = [];
+  for (const q of D.nodes) {
+    const st = R.st[q.id] || {}, w = q.name.length * 4.9, S = q.w && st.s !== 'held' ? rgSpec(R, q.id, 'trouble') : null;
+    discs.push([q.x, q.y, 34, 12]);
+    rects.push([q.x - w, q.y + 25, q.x + w, q.y + 46, 10]);
+    if (S || W.siege[q.id] || (q.kind === 'town' && st.s === 'held')) rects.push([q.x - 62, q.y + 44, q.x + 62, q.y + 61, 10]);
+    if (W.cut[q.id]) rects.push([q.x - 24, q.y + 59, q.x + 24, q.y + 75, 8]);
+    const g = st.s !== 'held' ? W.gar[q.id] | 0 : 0; if (g) rects.push([q.x - g * 7.5 - 1, q.y - 49, q.x + g * 7.5 + 1, q.y - 33, 10]);
+    if (R.helpers.some(h => h.node === q.id && st.s !== 'held')) rects.push([q.x - 42, q.y - 32, q.x - 18, q.y - 10, 10]);
+  }
+  if (R.war) for (const [, x, y, r] of rgArmySpots(R)) { discs.push([x, y, r + 3, 12]); discs.push([x + r * .78, y - r * .78, 9, 12]); rects.push([x - 22, y + r, x + 22, y + r + 11, 10]); }
+  for (const r of R.roads) { const A = rgNode(R, r.a), B = rgNode(R, r.b);
+    if (r.ev && !r.evDone) discs.push([A.x + (B.x - A.x) * .3, A.y + (B.y - A.y) * .3, 11, 12]);
+    if (r.d) discs.push([(A.x + B.x) / 2, (A.y + B.y) / 2, 5 * r.d + 2, 3]);
+    if (r.a === R.at || r.b === R.at) live.push(Math.atan2((r.a === R.at ? B : A).y - n.y, (r.a === R.at ? B : A).x - n.x)); }
+  rects.push([...H.dial, 12]);
+  let best = null;
+  for (const d of H.dist) for (let k = 0; k < 24; k++) {
+    const th = (k * 15 - 30) * Math.PI / 180, x = n.x + d * Math.cos(th), y = n.y + d * Math.sin(th);   // (from up and to the right, clockwise)
+    if (x < H.hit + 4 || y < H.hit + 4 || x > 996 - H.hit || y > 616 - H.hit) continue;
+    let c = (d - H.dist[0]) * .3 + Math.min(k, 24 - k) * .12;
+    for (const t of live) c += .25 * Math.max(0, H.r - d * Math.abs(Math.sin(th - t))) * (Math.cos(th - t) > 0);   // (off the roads out of its place, when there is room)
+    for (const [a, b, r, w] of discs) c += w * Math.max(0, H.hit + r - Math.hypot(x - a, y - b));
+    for (const [x0, y0, x1, y1, w] of rects) c += w * Math.max(0, H.hit + 1 - Math.hypot(x - clamp(x, x0, x1), y - clamp(y, y0, y1)));
+    if (!best || c < best[2]) best = [Math.round(x), Math.round(y), c];
+  }
+  return best || [n.x + H.dist[0], n.y, 0];
+}
+function rgHostImg(h, r) {
+  const own = typeof COMMANDER_FACES !== 'undefined' && COMMANDER_FACES[h.id], art = !own && typeof COMMANDER_ART !== 'undefined' && COMMANDER_ART[h.id], c = art && RG_HEAD[h.id], f = v => v.toFixed(1);
+  if (c) { const w = 2 * r * RG_HOST.zoom / c[2], t = w * c[3]; return `<image href="${art}" x="${f(-c[0] * w)}" y="${f(-c[1] * t)}" width="${f(w)}" height="${f(t)}" preserveAspectRatio="none"/>`; }
+  return `<image href="${own || rgFace(h)}" x="${-r}" y="${-r}" width="${2 * r}" height="${2 * r}" preserveAspectRatio="xMidYMin slice"/>`;
+}
+function rgHostSVG(R) {
+  const h = HERO_BY[R.hero], n = rgNode(R, R.at); if (!h || !n) return '';
+  const [x, y] = rgHostSpot(R), r = RG_HOST.r, tp = rgTpWait(R), L = Math.hypot(x - n.x, y - n.y) || 1, hue = (FORCES[R.force] && FORCES[R.force].hue) || '#c8a050';
+  // (a short gold tail from the token to its place: whose it is, where two places stand close)
+  const ux = (n.x - x) / L, uy = (n.y - y) / L, tail = `M${(ux * r).toFixed(1)},${(uy * r).toFixed(1)}L${(ux * (L - 32)).toFixed(1)},${(uy * (L - 32)).toFixed(1)}`;
+  return `<g class="rg-host" id="rgHost" data-at="${n.id}" transform="translate(${x} ${y})" style="--hh:${hue}" role="button" tabindex="0" aria-haspopup="dialog" aria-expanded="false" aria-controls="rgHostP" aria-label="${rgEsc(h.name)}, your host, at ${rgEsc(n.name)}${tp ? `, ${tp} talent point${tp === 1 ? '' : 's'} to spend` : ''}"><g class="rg-hostg"><path class="rg-htail" d="${tail}"/><circle class="rg-hhit" r="${RG_HOST.hit}"/><circle class="rg-hbg" r="${r}"/><clipPath id="rgClipH"><circle r="${r}"/></clipPath><g clip-path="url(#rgClipH)">${rgHostImg(h, r)}</g><circle class="rg-hcol" r="${r - 2}"/><circle class="rg-hring" r="${r}"/>${tp ? `<g class="rg-htp" transform="translate(20 -19)"><circle r="10"/><text y="4.2">${tp > 99 ? '99' : tp}</text></g>` : ''}</g></g>`;
 }
 // the warlord's armies on the map: a token beside its place (its strength in pips, its plan's icon) and an arrow to the place
 // it marches to next turn
@@ -136744,10 +136826,9 @@ function rgArmySVG(R) {
   // (owner, 27 Nov 2026: "commander portraits to show enemies ... need more of a sense of the threat"): each army its commander's
   // portrait in a dark ring on a red-black halo, bigger for a stronger army (the Main Host the biggest), its strength in pips
   // under it and its plan's icon at its shoulder; hovered (or tapped) it shows what it is made of (region_boss.js rgArmyCard)
-  const seen = {}, arrows = [], toks = [];
-  for (const a of rgArmies(R).slice().sort((x, y) => (x.main - y.main) || (x.pips - y.pips))) {
-    const n = rgNode(R, a.at); if (!n) continue;
-    const r = Math.round((a.main ? 19 : 14) + 2 * Math.min(6, a.pips)), k = seen[a.at] = (seen[a.at] | 0) + 1, x = n.x - 30 - r - (k - 1) * (r * 1.7), y = n.y - 16;   // (up and to the left of its place: clear of the place's name under it)
+  const arrows = [], toks = [];
+  for (const [a, x, y, r] of rgArmySpots(R)) {
+    const n = rgNode(R, a.at);
     const P = RG_PLAN[a.plan ? a.plan.k : 'hold'] || RG_PLAN.hold, cmd = typeof rgArmyCmd === 'function' ? rgArmyCmd(R, a) : null, img = cmd && typeof rgFoeImg === 'function' ? rgFoeImg(cmd) : '';
     if (a.next) { const B = rgNode(R, a.next), dx = B.x - n.x, dy = B.y - n.y, L = Math.hypot(dx, dy) || 1; arrows.push(`<path class="rg-amv${a.main ? ' main' : ''}" marker-end="url(#rgArr)" d="M${(n.x + dx / L * 30).toFixed(1)},${(n.y + dy / L * 30).toFixed(1)}L${(B.x - dx / L * 34).toFixed(1)},${(B.y - dy / L * 34).toFixed(1)}"/>`); }
     const pp = Array.from({ length: a.pips }, (_, i) => `<circle cx="${((i - (a.pips - 1) / 2) * 7).toFixed(1)}" cy="${r + 7}" r="2.8"/>`).join('');
@@ -136787,6 +136868,7 @@ function rgLegendHTML() {
   // (an army: its commander's portrait in a ring; the legend draws the ring and its strength dots)
   const army = (main, dots) => { const r = main ? 8 : 6; return ic(20, 24, `<g class="lg-army${main ? ' main' : ''}" transform="translate(10 ${r + 1})"><circle class="rg-abg" r="${r}"/><circle class="rg-aring" r="${r}"/><g class="rg-ap">${Array.from({ length: dots }, (_, i) => `<circle cx="${((i - (dots - 1) / 2) * 4).toFixed(1)}" cy="${r + 4}" r="1.6"/>`).join('')}</g></g>`); };
   return `<div class="rg-legend" role="list" aria-label="Map key">
+    ${item('<i class="lg host"></i>', 'Your host')}
     ${item('<i class="lg held"></i>', 'Held')}${item('<i class="lg open"></i>', 'Contested')}${item('<i class="lg lost"></i>', 'Lost')}${item('<i class="lg lair"></i>', 'Warlord')}
     ${item(army(true, 4), 'Main Host (the warlord)')}${item(army(false, 2), 'Band · dots = strength')}
     ${item(ic(26, 10, '<path class="rg-amv main" marker-end="url(#rgArrK)" d="M2,5L19,5"/><defs><marker id="rgArrK" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0L10,5L0,10z" fill="#ffcf8a"/></marker></defs>'), 'Next step')}
@@ -136909,37 +136991,55 @@ function rgTallyHTML(R) {
   return `<details class="rg-tally"${rgTallyOpen ? ' open' : ''}><summary><span>Supplies <b>+${I.total}</b>/turn</span><span><b>${sup}</b> banked</span></summary>
     <ul class="rg-trows">${rows}</ul><p class="rg-ttot"><span>Each turn</span><b>+${I.total}</b></p><p class="rg-ttot"><span>Banked</span><b>${sup}</b></p></details>${next}`;
 }
-function rgNodeHTML(R, id) {
+// the pinned block (owner, 29 Nov 2026: "can you have the place image and the travel here button at the top always visible"): the
+// banner (or a plain title), the state's action button (or buttons, or why there is none) and the next battle's start gold. On a
+// desktop it sticks to the top of the side; on a tablet or a phone it is a slim bar at the bottom of the screen, with the host's
+// four figures on it (the map's header bar has them on a desktop). n: how many buttons
+const rgTitleHTML = (state, name) => `<h3 class="rg-pt"><span>${state}</span>${rgEsc(name)}</h3>`;
+function rgStatHTML(R, cls) {
+  const B = R.band, lv = B && B.raised ? xpLevelOf(B.xp || 0) : 1, cell = (w, v, of) => `<span>${w} <b>${v}${of ? `<small>/${of}</small>` : ''}</b></span>`;
+  return `<p class="rg-stat ${cls}" role="group" aria-label="Your host">${cell('Lives', R.lives, RG_LIVES)}${cell('War chest', R.chest)}${cell('Level', lv)}${cell('Renown', rgRnPool(R), typeof RN !== 'undefined' ? RN.cap : 10)}</p>`;
+}
+function rgPinHTML(R, top, btns, n, alarm) {
+  const N = rgNextBattle(R), next = R.battle ? '' : N ? `<p class="rg-pnext"><span>Next battle starts with</span><b>${N.T.start} gold</b></p>` : `<p class="rg-pnext"><span>Banked for the next battle</span><b>+${R.supply | 0} supplies</b></p>`;
+  return `<section class="rg-pin rg-card n${n}${alarm ? ' rg-alarm' : ''}" aria-label="Your next move"><div class="rg-pinc">${rgStatHTML(R, 'dock')}<div class="rg-pb">${top}</div><div class="rg-cta">${btns}</div>${next}</div></section>`;
+}
+// what the side shows: the pinned block and, under the warlord's intent, the rest
+const rgSideParts = R => (R.battle ? rgResumeParts(R) : R.pending ? rgPendingParts(R) : rgNodeParts(R, rgSel));
+const rgNodeHTML = (R, id) => { const p = rgNodeParts(R, id); return p.pin + p.body; }, rgPendingHTML = R => { const p = rgPendingParts(R); return p.pin + p.body; };
+function rgNodeParts(R, id) {
   const n = rgNode(R, id), st = R.st[id], here = R.at === id, i = rgRoadIx(R, R.at, id), P = rgPrimary(R, id);
   const state = st.s === 'held' ? (n.kind === 'town' ? 'Held town' : 'Settled') : st.s === 'lost' ? 'Lost to the enemy' : n.kind === 'town' ? 'Enemy-held town' : n.kind === 'lair' ? 'The warlord’s lair' : 'Trouble';
   const S = rgPlaceSpec(R, id);
   const wl = rgWarLine(R, id), warl = (wl ? `<p class="rg-warl">${rgEsc(wl)}</p>` : '') + (S ? rgDepthHTML(S) + rgTroopsHTML(R, S) : '');
-  const btn = P.can ? `<button class="btn rg-go" id="rgAct">${rgEsc(P.label)}<small>${rgEsc(P.sub)}</small></button>` : `<p class="rg-note">${rgEsc(P.why)}</p>`;
+  // (the host in its own town with nothing to fight: Rest is the main action; with a battle to fight there, Rest stays in the Overview)
+  const tOpts = n.kind === 'town' && here && st.s === 'held' ? rgTownOpts(R) : [], tBtn = (o, cls) => `<button class="btn ${cls}" data-town="${o[0]}" ${o[3] ? '' : 'disabled'}>${o[1]}<small>${rgEsc(o[2])}</small></button>`;
+  const rest = !P.can && !R.battle && !R.pending ? tOpts.find(o => o[0] === 'rest') : null;
+  const btn = P.can ? `<button class="btn rg-go" id="rgAct">${rgEsc(P.label)}<small>${rgEsc(P.sub)}</small></button>` : rest ? tBtn(rest, 'rg-go') : `<p class="rg-note">${rgEsc(P.why)}</p>`;
   let more = `<p class="cm-say">${rgEsc(n.say)}</p>${here ? '<p class="rg-here">Your host is here.</p>' : ''}`;
   if (!here && i >= 0) { const r = R.roads[i]; more += `<p class="rg-road-card"><b>The road from ${rgEsc(rgNode(R, R.at).name)}:</b> danger ${r.d} of 3 · ${Math.round(RG_WAY[r.d] * 100)}% to be waylaid${r.d ? ` by ${rgEsc(CAMP_FAMILIES[r.fam].name)} (a 2-wave skirmish)` : ''}${r.ev && !r.evDone ? ` · <b>${RG_EVENTS[r.ev].name}</b> on the way (a choice)` : ''}.</p>`; }
   if (n.kind === 'lair' && st.s !== 'held') more += `<p><b>Helpers:</b> ${R.helpers.map(h => `${rgEsc(CAMP_FAMILIES[h.fam].name)} at ${rgEsc(rgNode(R, h.node).name)} ${R.st[h.node].s === 'held' ? '<i>(stripped)</i>' : '<i>(standing)</i>'}`).join(' · ')}</p>`;
   const h = st.s !== 'held' && R.helpers.find(x => x.node === id); if (h) more += `<p class="rg-grew">The warlord’s helper is here: settle it and ${rgEsc(CAMP_FAMILIES[h.fam].name)} leave his lair.</p>`;
   if (S) more += rgBattleMore(R, S);
-  const town = n.kind === 'town' && here && st.s === 'held' ? `<div class="rg-town">${rgTownOpts(R).map(o => `<button class="btn ghost rg-sec" data-town="${o[0]}" ${o[3] ? '' : 'disabled'}>${o[1]}<small>${rgEsc(o[2])}</small></button>`).join('')}</div>` : '';
+  const tRest = tOpts.filter(o => o !== rest), town = tRest.length ? `<div class="rg-town">${tRest.map(o => tBtn(o, 'ghost rg-sec')).join('')}</div>` : '';
   // the selected place's card (the owner's campaign map redesign, 26 Nov 2026): its painting with its name over it, then two tabs.
   // Overview: how hard, the reward and start gold, the one big button, the town's services, the rest behind Details.
   // Encounters & drops: the foes' portrait cards (the boss first), a few plain lines, and the boss's own loot (rgLootMore: the
   // boss's table and themed weapons only, never the shared table every foe rolls on).
-  // The one big button is in one place, above both tabs (owner, 27 Nov 2026: "just have the button in one spot above both tabs"; before that, 27 Nov 2026: "dont like the free the town call to
+  // The one big button is in one place, above both tabs, pinned with the painting since 29 Nov 2026 (rgPinHTML) (owner, 27 Nov 2026: "just have the button in one spot above both tabs"; before that, 27 Nov 2026: "dont like the free the town call to
   // action button being in a tab, when looking at items i couldnt figure out where it was")
   const E = S && typeof rgEncParts === 'function' ? rgEncParts(R, S) : null;
-  const ban = rgPlaceBanner(id, n.name, E ? E.img : '', state, E && E.field), hd = ban || `<h3><span>${state}</span>${rgEsc(n.name)}</h3>`;
+  const ban = rgPlaceBanner(id, n.name, E ? E.img : '', state, E && E.field), hd = ban || rgTitleHTML(state, n.name);
   const prz = rgPrizeHTML(R, id);
   const ovw = E ? `<div class="rg-hd">${rgBattleHead(R, S, true)}</div>${warl}${prz}<div class="rg-gl">${rgBattleGold(R, S)}</div>${town}`
     : `${S ? rgBattleHead(R, S) : `<p class="rg-lede">${rgEsc(n.say)}</p>`}${warl}${prz}${town}`;
   const enc = E ? `<p class="rg-scout"><span>Scouting report</span><b>${rgWvN(S)} waves</b></p>${E.cards}${E.say}${prz}${E.loot}`
     : `<div class="rg-empty"><b>${st.s === 'held' ? `${rgEsc(n.name)} is yours` : 'Nothing to scout'}</b><p>${st.s === 'held' ? (n.kind === 'town' ? 'No foes here: rest and re-spec, then march on.' : 'Its trouble is settled and patrolled out: no foes left here.') : 'No battle here.'}</p></div>`;
   const tab = (k, t) => `<button type="button" role="tab" class="rg-tab" id="rgTab-${k}" data-tab="${k}" aria-controls="rgPan-${k}" aria-selected="${rgTab === k}" tabindex="${rgTab === k ? 0 : -1}">${t}</button>`;
-  return `<section class="cm-loc rg-card rg-place" data-place="${rgEsc(id)}">${hd}
-    <div class="rg-cta">${btn}</div>
+  return { pin: rgPinHTML(R, hd, btn, 1), body: `<section class="cm-loc rg-card rg-place" data-place="${rgEsc(id)}">
     <div class="rg-tabs" role="tablist" aria-label="${rgEsc(n.name)}">${tab('ov', 'Overview')}${tab('enc', 'Encounters &amp; drops')}</div>
     <div class="rg-pan" id="rgPan-ov" role="tabpanel" aria-labelledby="rgTab-ov"${rgTab === 'ov' ? '' : ' hidden'}>${ovw}<details class="rg-more"><summary>Details</summary>${more}</details></div>
-    <div class="rg-pan" id="rgPan-enc" role="tabpanel" aria-labelledby="rgTab-enc"${rgTab === 'enc' ? '' : ' hidden'}>${enc}</div></section>`;
+    <div class="rg-pan" id="rgPan-enc" role="tabpanel" aria-labelledby="rgTab-enc"${rgTab === 'enc' ? '' : ' hidden'}>${enc}</div></section>` };
 }
 // a place's banner (owner, 26 Nov 2026: their own paintings of the places, tools/make_placeart.py): its painting when it has one,
 // else its field's still (a battle place's), with its name over it. A painting not yet here is fetched (its own lazy asset,
@@ -136952,25 +137052,27 @@ function rgPlaceBanner(id, name, still, state, field) {
   const src = art || still; if (!src && !(lz != null && lz < 2)) return '';
   return `<figure class="rg-eimg" data-place="${rgEsc(id)}"><img alt="" src="${src || 'data:,'}"><figcaption><span>${state}${field ? ` · ${rgEsc(field)}` : ''}</span>${rgEsc(name || '')}</figcaption></figure>`;
 }
-function rgPendingHTML(R) {
+function rgPendingParts(R) {
   const P = R.pending;
   if (P.kind === 'assault') {
     const a = rgArmy(R, P.army), n = rgNode(R, P.at), S = rgSpec(R, P.at, 'defend'); S.line = rgLineOf(R, S);
     const fb = rgNearest(R, P.at, id => rgHeldTown(R, id) && id !== P.at);
-    return `<section class="cm-loc rg-card rg-alarm"><h3><span>${P.breach ? 'The walls are breached' : 'Caught on the march'}</span>${rgEsc(a ? a.name : 'An army')} falls on ${rgEsc(n.name)}</h3>${rgBattleHead(R, S)}<p class="rg-warl">${rgEsc(rgWarLine(R, P.at))}</p>
-      <button class="btn rg-go" id="rgFight">Stand and fight<small>${S.line} lives · beat it and its pips are gone for good</small></button><button class="btn ghost rg-sec" id="rgAbandon">${n.kind === 'town' ? 'Abandon the town' : 'Fall back'}<small>no fight · ${rgEsc(n.name)} is lost${fb ? ` · back to ${rgEsc(rgNode(R, fb).name)}` : ' · no town to fall back to'}</small></button>
-      <details class="rg-more"><summary>Details</summary>${rgBattleMore(R, S)}</details></section>`;
+    const E = typeof rgEncParts === 'function' ? rgEncParts(R, S) : null, st = P.breach ? 'The walls are breached' : 'Caught on the march', nm = `${a ? a.name : 'An army'} falls on ${n.name}`;
+    return { pin: rgPinHTML(R, rgPlaceBanner(P.at, nm, E ? E.img : '', st) || rgTitleHTML(st, nm), `<button class="btn rg-go" id="rgFight">Stand and fight<small>${S.line} lives · beat it and its pips are gone for good</small></button><button class="btn ghost rg-sec" id="rgAbandon">${n.kind === 'town' ? 'Abandon the town' : 'Fall back'}<small>no fight · ${rgEsc(n.name)} is lost${fb ? ` · back to ${rgEsc(rgNode(R, fb).name)}` : ' · no town to fall back to'}</small></button>`, 2, true),
+      body: `<section class="cm-loc rg-card">${rgBattleHead(R, S)}<p class="rg-warl">${rgEsc(rgWarLine(R, P.at))}</p>
+      <details class="rg-more"><summary>Details</summary>${rgBattleMore(R, S)}</details></section>` };
   }
+  const to = rgNode(R, P.to), road = `On the road to ${rgEsc(to.name)}`;
   if (P.kind === 'waylay') {
     const S = rgSpec(R, null, 'waylay', P.road); S.line = rgLineOf(R, S);
-    return `<section class="cm-loc rg-card rg-alarm"><h3><span>Ambush</span>Waylaid on the road</h3>${rgBattleHead(R, S)}
-      <button class="btn rg-go" id="rgFight">Fight through<small>${S.line} lives · then on to ${rgEsc(rgNode(R, P.to).name)}</small></button><button class="btn ghost rg-sec" id="rgBackOff">Fall back to ${rgEsc(rgNode(R, P.from).name)}<small>no fight · threat clock +1</small></button>${typeof rgEncParts === 'function' ? (E => E ? E.cards : '')(rgEncParts(R, S)) : ''}
-      <details class="rg-more"><summary>Details</summary><p class="cm-say">${rgEsc(CAMP_FAMILIES[S.fam].name)} fall on the column on the road to ${rgEsc(rgNode(R, P.to).name)}.</p>${rgBattleMore(R, S)}</details></section>`;
+    const E = typeof rgEncParts === 'function' ? rgEncParts(R, S) : null;
+    return { pin: rgPinHTML(R, rgPlaceBanner(P.to, 'Waylaid on the road', E ? E.img : '', 'Ambush') || rgTitleHTML('Ambush', 'Waylaid on the road'), `<button class="btn rg-go" id="rgFight">Fight through<small>${S.line} lives · then on to ${rgEsc(to.name)}</small></button><button class="btn ghost rg-sec" id="rgBackOff">Fall back to ${rgEsc(rgNode(R, P.from).name)}<small>no fight · threat clock +1</small></button>`, 2, true),
+      body: `<section class="cm-loc rg-card">${rgBattleHead(R, S)}${E ? E.cards : ''}
+      <details class="rg-more"><summary>Details</summary><p class="cm-say">${rgEsc(CAMP_FAMILIES[S.fam].name)} fall on the column on the road to ${rgEsc(to.name)}.</p>${rgBattleMore(R, S)}</details></section>` };
   }
-  const E = RG_EVENTS[P.ev];
-  return `<section class="cm-loc rg-card rg-evcard"><h3><span>On the road to ${rgEsc(rgNode(R, P.to).name)}</span>${E.name}</h3>
-    <p class="cm-say">${rgEsc(P.ev === 'refugees' ? rgDef(R).refugees || 'Families from the burned farms, with what they could carry. They ask for bread and safe roads.' : rgDef(R).shrine || 'A moss-grown shrine of the old wood, a bowl of rainwater before it.')}</p>
-    <div class="rg-town">${rgEventOpts(R, P).map((o, k) => `<button class="btn${k ? ' ghost' : ''} rg-sec" data-ev="${k}" ${o[2] ? '' : 'disabled'}>${o[0]}<small>${rgEsc(o[1])}</small></button>`).join('')}</div></section>`;
+  const E = RG_EVENTS[P.ev], O = rgEventOpts(R, P);
+  return { pin: rgPinHTML(R, rgPlaceBanner(P.to, E.name, '', road) || rgTitleHTML(road, E.name), O.map((o, k) => `<button class="btn${k ? ' ghost' : ''} rg-sec" data-ev="${k}" ${o[2] ? '' : 'disabled'}>${o[0]}<small>${rgEsc(o[1])}</small></button>`).join(''), O.length),
+    body: `<section class="cm-loc rg-card rg-evcard"><p class="cm-say">${rgEsc(P.ev === 'refugees' ? rgDef(R).refugees || 'Families from the burned farms, with what they could carry. They ask for bread and safe roads.' : rgDef(R).shrine || 'A moss-grown shrine of the old wood, a bowl of rainwater before it.')}</p></section>` };
 }
 const rgFace = h => (typeof COMMANDER_ART !== 'undefined' && COMMANDER_ART[h.id]) || (typeof HERO_ART !== 'undefined' && HERO_ART[h.id]) || heroFaceURL(h);
 function rgBandHTML(R) {
@@ -136978,7 +137080,7 @@ function rgBandHTML(R) {
   return `<section class="cm-band"><img class="cm-face" alt="" src="${rgFace(h)}"><div class="cm-bi"><h3>${rgEsc(h.name)}<small>${rgEsc(FORCES[R.force].name)}${R.hard ? ' · Hardcore' : ''}</small></h3>
     <p class="cm-stats"><span><b>${R.lives}<small>/${RG_LIVES}</small></b>Lives</span><span><b>${R.chest}</b>War chest</span><span><b>${lv}</b>Level</span><span title="Renown carries from battle to battle: what you hold when a battle ends, won or lost, comes with you (at most ${typeof RN !== 'undefined' ? RN.cap : 10})"><b>${rgRnPool(R)}<small>/${typeof RN !== 'undefined' ? RN.cap : 10}</small></b>Renown</span><span><b>${rgSettled(R)}</b>Settled</span></p></div>
     <p class="cm-at rg-inc"><span title="Every march or battle is a turn: then each of the warlord's armies takes a road step.">Turn <b>${W.turn}</b> · warlord <b>${RG_STANCE[W.stance] || 'Watchful'}</b>${R.war ? ` <b>${rgWarTotal(R)}</b> pips` : ''}</span></p>${rgTallyHTML(R)}</section>
-    <div class="rg-prepbar"><button type="button" class="btn ghost rg-sec" id="rgPrep">Talents<small>respec ${RG_RESPEC} Renown · you hold ${B && B.raised ? B.rn | 0 : 0}</small></button><!--rgprep-->${rgLifeBtnHTML(R)}</div>`;
+    <div class="rg-prepbar"><button type="button" class="btn ghost rg-sec" id="rgPrep">Talents${rgTpWait(R) ? `<i class="rg-tpn" aria-label="${rgTpWait(R)} to spend">${rgTpWait(R)}</i>` : ''}<small>respec ${RG_RESPEC} Renown · you hold ${B && B.raised ? B.rn | 0 : 0}</small></button><!--rgprep-->${rgLifeBtnHTML(R)}</div>`;
 }
 // the +1 life button (RG_RN_LIFE): its cost, or why not, on the small line; not while a battle is under way or the run is over
 function rgLifeBtnHTML(R) {
@@ -136986,10 +137088,11 @@ function rgLifeBtnHTML(R) {
   const why = rgLifeWhy(R), c = rgLifeCost(R);
   return `<button type="button" class="btn ghost rg-sec rg-life${why ? ' off' : ''}" id="rgLife" aria-disabled="${why ? 'true' : 'false'}" title="${why ? rgEsc(why) : `One more life for the host, up to ${RG_LIVES}. Each one bought costs 1 Renown more`}">+1 life<small>${why ? rgEsc(why) : `${c} Renown · you hold ${rgRnPool(R)}`}</small></button>`;
 }
-function rgResumeHTML(R) {
-  const has = savesGet().some(x => x.id === R.battle.runId);
-  return `<section class="cm-loc rg-card rg-alarm"><h3><span>A battle is under way</span>${rgEsc(R.battle.name)}</h3><p class="cm-say">Waves ${R.battle.w0}-${R.battle.w1}. ${has ? 'It was saved between waves.' : 'No save of it was found.'}</p>
-    ${has ? '<button class="btn rg-go" id="rgResume">Resume the battle</button>' : ''}<button class="btn ghost rg-sec" id="rgForfeit">${has ? 'Retreat instead' : 'Count it as a retreat'}<small>the host falls back · it counts as a lost turn</small></button></section>`;
+function rgResumeParts(R) {
+  const has = savesGet().some(x => x.id === R.battle.runId), n = R.battle.node && rgNode(R, R.battle.node), st = 'A battle is under way';
+  return { pin: rgPinHTML(R, (n && rgPlaceBanner(n.id, R.battle.name, typeof mapThumb === 'function' ? mapThumb(rgField(n)) : '', st)) || rgTitleHTML(st, R.battle.name),
+    `${has ? '<button class="btn rg-go" id="rgResume">Resume the battle</button>' : ''}<button class="btn ghost rg-sec" id="rgForfeit">${has ? 'Retreat instead' : 'Count it as a retreat'}<small>the host falls back · it counts as a lost turn</small></button>`, has ? 2 : 1, true),
+    body: `<section class="cm-loc rg-card"><p class="cm-say">Waves ${R.battle.w0}-${R.battle.w1}. ${has ? 'It was saved between waves.' : 'No save of it was found.'}</p></section>` };
 }
 // the homeland's painting, a wide banner at the top of the setup screen (owner, 25 Nov 2026: "a big hero image of the homeland at
 // the top for each"). All six are the owner's
@@ -137076,6 +137179,72 @@ function rgStartHTML(force) {
         <button type="button" class="hx-go" id="rgBegin"><span>Muster the host at <b>${rgEsc(town)}</b></span><kbd aria-hidden="true">Enter</kbd></button></footer>
       </div></article></div></div>`;
 }
+// the host's panel (opened from its token): all the commander's panel showed, with the Talents, Forge and +1 life buttons. Beside
+// the token on a desktop or a tablet, a sheet from the bottom on a phone; a click outside, Escape or its X shuts it and the token
+// has the focus again. It stays open when the map is drawn anew under it (a life bought), and opens again when Talents or the
+// Forge, opened from it, closes (rgHostBack)
+let rgHostBack = null, rgHostAt = null, rgHostOff = null;
+function rgHostHTML(R) {
+  const h = HERO_BY[R.hero]; if (!h) return '';
+  return `<div class="rg-hostw" hidden><section class="rg-hostp" id="rgHostP" role="dialog" aria-modal="true" aria-label="${rgEsc(h.name)}, your host" tabindex="-1"><button type="button" class="tx" id="rgHostX" aria-label="Close">${X_SVG}</button>${rgBandHTML(R)}</section></div>`;
+}
+// the map screen as it stands, before it is drawn anew: where it was scrolled to, the picked place, the host's panel
+function rgViewNow(R) {
+  const el = !ov.hidden && ovp.querySelector('.cm.rg[data-seed]'); if (!el || el.dataset.seed !== String(R.seed)) return null;
+  const mv = ovp.querySelector('.rg-mapv'), w = ovp.querySelector('.rg-hostw'), a = document.activeElement, body = ovp.querySelector('.cm-body'), wide = !!body && getComputedStyle(body).display === 'grid';
+  return { sel: el.dataset.sel, top: ovp.scrollTop, x: mv ? mv.scrollLeft : 0, wide, map: wide ? body.getBoundingClientRect().top - ovp.getBoundingClientRect().top + ovp.scrollTop : 0, host: !!w && !w.hidden, focus: w && a && w.contains(a) ? a.id : null };
+}
+// ... and put back: the same place, just as it was; another, its card from the top with the map where it is
+function rgViewBack(was, show) {
+  const sc = ovp.querySelector('.rg-mapv'), same = !!was && was.sel === ovp.querySelector('.cm.rg').dataset.sel;
+  ovp.scrollTop = !was ? 0 : same || !was.wide ? was.top : Math.min(was.top, was.map);
+  if (same && sc) sc.scrollLeft = was.x; else show(rgSel, false);
+}
+function rgHostWire(R, was) {
+  const tok = ovp.querySelector('.rg-host'), w = ovp.querySelector('.rg-hostw'), p = ovp.querySelector('.rg-hostp');
+  if (rgHostOff) rgHostOff();
+  const back = rgHostBack && rgHostBack.seed === R.seed ? rgHostBack : null; rgHostBack = null;
+  if (!tok || !w || !p) return;
+  // (the token walks from where it stood: a march, or a battle's fall back)
+  const [x, y] = tok.getAttribute('transform').match(/-?[\d.]+/g).map(Number), at = rgHostAt, g = tok.firstElementChild; rgHostAt = { seed: R.seed, at: R.at, x, y };
+  if (at && at.seed === R.seed && at.at !== R.at && g.animate && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+    g.animate([{ transform: `translate(${at.x - x}px, ${at.y - y}px)` }, { transform: 'translate(0px, 0px)' }], { duration: 700, easing: 'cubic-bezier(.4,0,.2,1)' });
+  const place = () => {
+    if (!p.isConnected) { if (rgHostOff) rgHostOff(); return; }
+    if (w.hidden) return;
+    if (innerWidth <= 700) { p.style.left = p.style.top = ''; return; }   // (a sheet: region.css)
+    const r = tok.querySelector('.rg-hring').getBoundingClientRect(), W = p.offsetWidth, H = p.offsetHeight, m = 12;
+    let px = r.right + m; if (px + W > innerWidth - m) px = r.left - m - W;
+    p.style.left = Math.max(m, Math.min(px, innerWidth - m - W)) + 'px'; p.style.top = Math.max(m, Math.min(r.top - 24, innerHeight - m - H)) + 'px';
+  };
+  let t0 = -1e3;   // when the token was clicked (a redraw with the panel open does not count)
+  const close = () => {
+    if (w.hidden) return;
+    w.hidden = true; tok.setAttribute('aria-expanded', 'false'); ovp.menuBack = null; rgHostBack = null; if (rgHostOff) rgHostOff();
+    tok.focus({ preventScroll: true });
+  };
+  const focus = id => { const f = (id && document.getElementById(id)) || document.getElementById('rgHostX'); if (f) f.focus({ preventScroll: true }); };
+  const open = id => {
+    if (typeof itipHide === 'function') itipHide();
+    w.hidden = false; tok.setAttribute('aria-expanded', 'true'); ovp.menuBack = () => { sfx('click'); close(); };
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(place) : null; if (ro) ro.observe(p);   // (the Supplies list opens, the panel grows)
+    addEventListener('resize', place); ovp.addEventListener('scroll', place, { passive: true });
+    rgHostOff = () => { removeEventListener('resize', place); ovp.removeEventListener('scroll', place); if (ro) ro.disconnect(); rgHostOff = null; };
+    place(); focus(id);
+  };
+  tok.onclick = () => { t0 = performance.now(); sfx('click'); open(); };
+  tok.onkeydown = e => { if (e.key !== 'Enter' && e.key !== ' ') return; e.preventDefault(); if (e.repeat) return; sfx('click'); open(); };
+  w.onclick = e => { if (e.target === w && performance.now() - t0 > 350) { sfx('click'); close(); } };   // (not the second click of a double-click on the token)
+  document.getElementById('rgHostX').onclick = () => { sfx('click'); close(); };
+  const fb = document.getElementById('fgOpenB'); if (fb) fb.addEventListener('click', () => { rgHostBack = { seed: R.seed, id: 'fgOpenB' }; }, true);
+  p.onkeydown = e => {   // Tab goes round inside the panel
+    if (e.key !== 'Tab') return; e.stopPropagation();
+    const L = [...p.querySelectorAll('button:not(:disabled), summary')].filter(q => q.getClientRects().length), i = L.indexOf(document.activeElement);
+    if (!L.length || (e.shiftKey ? i > 0 : i >= 0 && i < L.length - 1)) return;
+    e.preventDefault(); (e.shiftKey ? L[L.length - 1] : L[0]).focus();
+  };
+  if (back || (was && was.host)) { const id = back ? back.id : was.focus; open(id); queueMicrotask(() => { if (p.isConnected && !w.hidden) focus(id); }); }   // (after showOverlay's own first-button focus)
+}
 function rgOpen(force) {
   rgEnsure(); force = force && RG_REGIONS[force] ? force : rgLastForce(); rgSetForce(force);
   if (typeof twStop === 'function') twStop();
@@ -137111,20 +137280,22 @@ function rgOpen(force) {
     return;
   }
   if (!rgSel || !rgNode(R, rgSel)) rgSel = R.at;
-  const side = R.battle ? rgResumeHTML(R) : R.pending ? rgPendingHTML(R) : rgNodeHTML(R, rgSel), D = rgDef(R);
+  const side = rgSideParts(R), D = rgDef(R), was = rgViewNow(R);
   const who = FORCES[force] ? FORCES[force].name : '';
   // (the owner's campaign map redesign, 26 Nov 2026): a panoramic header (the homeland's painting; its words are HTML), the map
-  // on the painted terrain with the threat dial, a legend and Locate, and the side: the commander, the Forge, the place's card
-  showOverlay(`<div class="cm rg" data-f="${force}"><header class="rg-head" data-f="${force}"><p class="rg-eye">${rgEsc(who)}’s homeland<span>${rgEsc(D.act || 'Act I')}</span></p><h2 class="ttl">${rgEsc(D.name)}</h2><p class="rg-lead">Choose your next destination. Pick a place, then act; double-click (double-tap) a place to go straight there.</p><button type="button" class="tx" id="rgX" aria-label="Back">${X_SVG}</button></header>
+  // on the painted terrain with the threat dial, a legend and Locate, and the side: the picked place's
+  // painting and its button pinned at the top, the warlord's intent, the place's tabs. The commander's panel opens from the host's
+  // token on the map (rgHostWire)
+  showOverlay(`<div class="cm rg" data-f="${force}" data-seed="${R.seed}" data-sel="${R.battle ? 'battle' : R.pending ? 'pending' : rgSel}"><header class="rg-head" data-f="${force}"><p class="rg-eye">${rgEsc(who)}’s homeland<span>${rgEsc(D.act || 'Act I')}</span></p><h2 class="ttl">${rgEsc(D.name)}</h2><p class="rg-lead">Choose your next destination. Pick a place, then act; double-click (double-tap) a place to go straight there.</p><button type="button" class="tx" id="rgX" aria-label="Back">${X_SVG}</button></header>
     ${R.notice ? `<p class="rg-notice" role="status"><i aria-hidden="true">!</i><span>${rgEsc(R.notice)}</span></p>` : ''}
-    <div class="cm-body"><section class="rg-mapc" aria-label="The map"><div class="rg-mtb"><span><i aria-hidden="true"></i>The ${rgEsc(D.name.split(' ').pop())}</span><button type="button" id="rgLocate">Locate your host<span aria-hidden="true">⌖</span></button></div>
+    <div class="cm-body"><section class="rg-mapc" aria-label="The map"><div class="rg-mtb"><span><i aria-hidden="true"></i>The ${rgEsc(D.name.split(' ').pop())}</span>${rgStatHTML(R, 'bar')}<button type="button" id="rgLocate">Locate your host<span aria-hidden="true">⌖</span></button></div>
       <div class="rg-mapf"><div class="cm-map rg-mapv"><div class="rg-mapin" data-f="${force}">${rgMapSVG(R)}</div></div>${rgThreatHTML(R)}</div>
       ${rgLegendHTML()}
       <p class="rg-hint">Select a place to see it. Double-click or double-tap to march. Arrow keys move between places.</p></section>
-    <aside class="cm-side">${rgBandHTML(R)}${rgIntentHTML(R)}${side}
+    <aside class="cm-side">${side.pin}${rgIntentHTML(R)}${side.body}
     ${rgArmiesHTML(R)}
     <details class="rg-log"><summary>The march so far${R.log[0] ? `: <span>${rgEsc(R.log[0])}</span>` : ''}</summary><ul>${R.log.slice(0, 14).map(t => `<li>${rgEsc(t)}</li>`).join('')}</ul></details></aside></div>
-    <footer class="cm-ft">${rgForceTabs(force)}<button type="button" class="btn ghost rg-sec" id="rgDropB">Abandon this run</button><button type="button" class="btn ghost rg-sec" id="rgTitleB">Title screen<small>the run is saved</small></button></footer></div>`, 'campaign rg-ov');
+    <footer class="cm-ft">${rgForceTabs(force)}<button type="button" class="btn ghost rg-sec" id="rgDropB">Abandon this run</button><button type="button" class="btn ghost rg-sec" id="rgTitleB">Title screen<small>the run is saved</small></button></footer>${rgHostHTML(R)}</div>`, 'campaign rg-ov');
   ov.style.setProperty('--t2bg', typeof TITLE_BG !== 'undefined' ? `url(${TITLE_BG})` : 'none');
   rgBannerSet(force); rgMapArtSet(force, D.mapArt || force);
   // a place: a click picks it; a second click on it within RG_DBL ms (a double-click, or a double-tap on touch: the map is drawn
@@ -137146,11 +137317,14 @@ function rgOpen(force) {
       if (best) { rgSel = best.id; rgKeyFocus = true; sfx('click'); rgOpen(force); }
     };
   }
+  const tok = ovp.querySelector('.rg-host'), hostNd = nds.find(q => q.dataset.id === R.at);
   // keep the keyboard where it was after the map is drawn anew, and the picked place in view on a narrow (scrolling) map
   const sc = ovp.querySelector('.rg-mapv'), show = (id, smooth) => { const n = rgNode(R, id); if (!sc || !n || sc.scrollWidth <= sc.clientWidth + 2) return; const x = n.x / 1000 * sc.scrollWidth - sc.clientWidth / 2; sc.scrollTo({ left: Math.max(0, x), behavior: smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto' }); };
   if (rgKeyFocus) { rgKeyFocus = false; queueMicrotask(() => { const f = ovp.querySelector(`.rg-n[data-id="${rgSel}"]`); if (f) f.focus({ preventScroll: true }); }); }   // (after showOverlay's own first-button focus)
-  show(rgSel, false);
-  const lc = document.getElementById('rgLocate'); if (lc) lc.onclick = () => { sfx('click'); show(R.at, true); const f = ovp.querySelector(`.rg-n[data-id="${R.at}"]`); if (f) { f.classList.add('ping'); setTimeout(() => f.classList.remove('ping'), 1400); } };
+  rgViewBack(was, show);
+  rgHostWire(R, was);
+  if (tok && hostNd) { const own = tok.onkeydown; tok.onkeydown = e => { own(e); if (/^Arrow/.test(e.key)) hostNd.onkeydown(e); }; }   // (the arrows move between places from the host's token too)
+  const lc = document.getElementById('rgLocate'); if (lc) lc.onclick = () => { sfx('click'); show(R.at, true); for (const f of ovp.querySelectorAll(`.rg-n[data-id="${R.at}"], .rg-host`)) { f.classList.add('ping'); setTimeout(() => f.classList.remove('ping'), 1400); } };
   // the place card's tabs (Overview, Encounters & drops): kept across selections; arrows, Home and End move between them
   const tly = ovp.querySelector('.rg-tally'); if (tly) tly.ontoggle = () => { rgTallyOpen = tly.open; };
   const tabs = [...ovp.querySelectorAll('.rg-tab')], pick = (b, focus) => { rgTab = b.dataset.tab; for (const t of tabs) { const on = t === b; t.setAttribute('aria-selected', on); t.tabIndex = on ? 0 : -1; const pn = document.getElementById(t.getAttribute('aria-controls')); if (pn) pn.hidden = !on; } if (focus) b.focus(); };
@@ -137159,7 +137333,7 @@ function rgOpen(force) {
   on('rgAct', () => rgDo(R, rgSel, force, false));
   on('rgFight', () => rgStart(R, R.pending && R.pending.kind === 'waylay' ? rgSpec(R, null, 'waylay', R.pending.road) : R.pending && R.pending.kind === 'assault' ? rgSpec(R, R.pending.at, 'defend') : rgSpec(R, R.at, 'trouble')));
   on('rgAbandon', () => { rgAbandon(R); rgSel = R.at; rgOpen(force); });
-  on('rgPrep', () => rgPrep(R, force));
+  on('rgPrep', () => { if (R.band && R.band.raised) rgHostBack = { seed: R.seed, id: 'rgPrep' }; rgPrep(R, force); });
   { const lb = document.getElementById('rgLife'); if (lb) lb.onclick = () => { AudioSys.init(); if (rgBuyLife(R)) { sfx('upgrade'); rgOpen(force); } else { sfx('nogold'); const w = rgLifeWhy(R); if (w && typeof onToast === 'function') onToast(w); } }; }
   on('rgBackOff', () => { rgLog(R, `Fell back to ${rgNode(R, R.pending.from).name} (no fight)`); R.pending = null; rgPut(R); rgOpen(force); });
   on('rgResume', () => { const x = savesGet().find(q => q.id === R.battle.runId); if (!x) return rgOpen(force); restore(x.s); G.runId = x.id; afterStart(`Wave ${G.wave}`, `${R.battle.name}: the maze stands as you left it.`); });
