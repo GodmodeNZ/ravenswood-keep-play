@@ -1,4 +1,4 @@
-const BUILD_TAG = '2de299a1@2026-11-29';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'a8635412@2026-11-29';   // the play log's build version (playlog.js)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
 /* ================= CORE: constants, data, pathing ================= */
@@ -23486,6 +23486,86 @@ function sbDrawRegalia(t, u, x, z, yaw, K) {
 }
 function sbFieldHost() { for (const t of G.towers) if (t.def && t.def.force === SB_ID && !t.wrecked && FORCE_EXTRA[t.def.unit]) return t; return null; }
 let SB_FIELD_AT = -1;
+/* The Thunder Caller's forked staff, alive (owner, 29 Nov 2026: "cant see the lightning on his staff in the character screen"):
+   small blue lightning in the fork. Two or three arcs at different heights between the horns' inner edges, each its own quick strike
+   and fade; a thin, very bright blue-white core in an electric-blue edge; now and then a short spark off a horn's point.
+   ONE drawing for the battlefield and the unit sheet, so both place the arcs the same way: the sculpt's runtime
+   (unitmodels_thundercaller2.js extras) hands the horns' points and the fork's crotch where its draw put them (SB_FORK), and
+   sbExtra's branch for him calls this in place of the pale glow.
+   The shapes are lightning's, not a wavy line's: each arc is split again and again at an uneven point and each new point thrown
+   aside by a share of its piece's length (sharp kinks, pieces of every length), 1-3 short thinner forks leave it, its width and
+   brightness change from piece to piece, it is brightest and thinnest where it touches the horns, with a small bright point there.
+   It is depth-tested, so an arc passes behind a horn or before it. On the battlefield it goes through QADD, a little calmer (its own
+   sparks and bloom are already there). On the unit sheet it goes into the sheet's light layer (gearpanel.js GP_GLOW), drawn alone
+   and added over the finished cut-out: the cut-out itself reads an additive light's see-through off its green and divides the
+   colour by it, which turned the blue edge a pale grey.
+   Nothing here touches the game: no G.bolts, no sound, no game random numbers (every shape is hashed off the clock handed in: the
+   sheet's own clock on the sheet, which runs while the game waits under it; the game's on the battlefield). No orb, no halo, no
+   flash, nothing above the horns' points but a spark: the top arc never goes fully dark, so the fork does not strobe. With the
+   system's reduced-motion setting the arcs change twice a second without the strike's flicker and no sparks fly; on Low graphics
+   a single arc with at most one fork. */
+let SB_FORK = null;
+let SB_FORK_RM = false; try { const mq = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)'); if (mq) { SB_FORK_RM = mq.matches; if (mq.addEventListener) mq.addEventListener('change', e => { SB_FORK_RM = e.matches; }); } } catch (e) {}
+const sbFkH = (i, k) => { const s = Math.sin(i * 127.1 + k * 311.7 + 17.3) * 43758.5453; return s - Math.floor(s); };
+const SB_FORK_SLOTS = [[7.3, 1, .04, .2], [5.3, .78, .3, .47], [9.1, .62, .5, .66]];   // an arc: strikes a second, how often it is there, how far down the horns it may sit (from, to)
+function sbForkArcs(F, clock, seed, lv) {
+  const R_ = RD, a = F.a, b = F.b, m = F.m; if (!R_ || !a || !b || !m || !R_.cam) return;
+  const sheet = typeof GP_ON_SHEET !== 'undefined' && GP_ON_SHEET && typeof GP_GLOW !== 'undefined', Q = sheet ? GP_GLOW : QADD;
+  const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], len = Math.hypot(ab[0], ab[1], ab[2]); if (!(len > 1e-4)) return;
+  const ax = [ab[0] / len, ab[1] / len, ab[2] / len], mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+  // out of the fork (from its crotch past the horns' points), how deep the fork is, and across it
+  let up = [mid[0] - m[0], mid[1] - m[1], mid[2] - m[2]]; { const d = up[0] * ax[0] + up[1] * ax[1] + up[2] * ax[2]; up = [up[0] - ax[0] * d, up[1] - ax[1] * d, up[2] - ax[2] * d]; }
+  const dep = Math.hypot(up[0], up[1], up[2]) || len; up = [up[0] / dep, up[1] / dep, up[2] / dep];
+  const sd = [ax[1] * up[2] - ax[2] * up[1], ax[2] * up[0] - ax[0] * up[2], ax[0] * up[1] - ax[1] * up[0]];
+  // a spot on a horn's inner edge, s of the way down from its point to the crotch (the horns bow apart below their points, then close)
+  const horn = (o, sg, s) => { const w = sg * len * .5 * ((1 + s) * (1 - s * s * s) - 1), d = -dep * s; return [o[0] + ax[0] * w + up[0] * d, o[1] + ax[1] * w + up[1] * d, o[2] + ax[2] * w + up[2] * d]; };
+  // a pixel here, in world units (the sheet's close camera and the battlefield's far one both draw a thin line that still reads)
+  const ch = (R_.canvas && R_.canvas.height) || 640, p5 = (R_.proj && R_.proj[5]) || 2, ortho = R_.nf && R_.nf[2], zz = R_.zoom ? R_.zoom.z : 1;
+  const px = (ortho ? 1 : Math.hypot(R_.cam[0] - mid[0], R_.cam[1] - mid[1], R_.cam[2] - mid[2])) * 2 / (p5 * ch * zz);
+  const wc = Math.min(len * .1, Math.max(px * 2.1, len * .026)), wg = Math.min(len * .3, Math.max(px * 5, len * .1));
+  const low = typeof GFX !== 'undefined' && GFX === 'low', rm = SB_FORK_RM, sv = (seed || 0) * 7.31, k0 = (sheet ? 1 : .7) * (1 + .1 * Math.min(4, lv || 0));
+  const deep = len / px > 110 ? 4 : 3, top = .05 * len;   // (more kinks where there are the pixels to show them; `top`: how far past the horns' points an arc may reach)
+  // a bolt from A to B: split `n` times over, each piece at an uneven point, the new point thrown aside by a share of the piece's length
+  const bolt = (A, B, n, rough, h) => {
+    let P = [A, B];
+    const d0 = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], dl = Math.hypot(d0[0], d0[1], d0[2]) || 1, dx = d0[0] / dl, dy = d0[1] / dl, dz = d0[2] / dl;
+    const pu = [sd[1] * dz - sd[2] * dy, sd[2] * dx - sd[0] * dz, sd[0] * dy - sd[1] * dx];   // (aside from it, in the fork's own plane)
+    for (let q = 0; q < n; q++) { const N = [P[0]];
+      for (let i = 0; i < P.length - 1; i++) { const p0 = P[i], p1 = P[i + 1], t = .3 + .4 * h(), L = Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]), o = (h() - .5) * 2 * L * rough * (q ? 1 : .6), os = (h() - .5) * L * rough * .7;
+        N.push([p0[0] + (p1[0] - p0[0]) * t + pu[0] * o + sd[0] * os, p0[1] + (p1[1] - p0[1]) * t + pu[1] * o + sd[1] * os, p0[2] + (p1[2] - p0[2]) * t + pu[2] * o + sd[2] * os], p1); }
+      P = N; }
+    return P;
+  };
+  // drawn. `both`: an arc between the horns (thin and bright at both ends, where it touches them); else a fork or a spark, dying away to its tip
+  const draw = (P, al, wk, both, h) => { const n = P.length - 1;
+    for (let i = 0; i < n; i++) { const v = (i + .5) / n, e = both ? Math.min(v, 1 - v) : 1 - v, tw = wk * (.45 + .55 * Math.min(1, e / .16)) * (.72 + .56 * h()), br = al * (both ? .7 + .3 * Math.abs(2 * v - 1) : 1 - .75 * v) * (.75 + .5 * h());
+      const p0 = P[i], p1 = P[i + 1], L = Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]) || 1, k = wc * tw * .1 / L, A = [p0[0] - (p1[0] - p0[0]) * k, p0[1] - (p1[1] - p0[1]) * k, p0[2] - (p1[2] - p0[2]) * k], B = [p1[0] + (p1[0] - p0[0]) * k, p1[1] + (p1[1] - p0[1]) * k, p1[2] + (p1[2] - p0[2]) * k];   // (each piece reaches a hair into the next: no notch at a kink, and no bead of doubled light either)
+      Q.beam(R_, A, B, wg * tw, [.08, .34, 1.5, .8 * br]); Q.beam(R_, A, B, wc * tw, [.92, .98, 1.1, Math.min(1.7, 1.6 * br)]); } };
+  const inFork = p => { const u = (p[0] - mid[0]) * up[0] + (p[1] - mid[1]) * up[1] + (p[2] - mid[2]) * up[2]; if (u > top) { p[0] -= up[0] * (u - top); p[1] -= up[1] * (u - top); p[2] -= up[2] * (u - top); } return p; };
+  const nSlot = low ? 1 : SB_FORK_SLOTS.length;
+  for (let slot = 0; slot < nSlot; slot++) {
+    const S = SB_FORK_SLOTS[slot], u = clock * (rm ? 2 : S[0]) + sv + slot * 3.7, st = Math.floor(u), f = u - st; let hc = slot * 400; const h = () => sbFkH(st, hc++);
+    if (h() > S[1]) continue;
+    // its own strike and fade: up in a blink, a flicker or two, gone (the top arc keeps a glimmer between strikes)
+    const env = rm ? 1 - .25 * f : Math.max(slot ? 0 : .32, (f < .07 ? .5 + .5 * f / .07 : Math.pow(1 - (f - .07) / .93, 1.25)) * (.78 + .22 * sbFkH(st, hc + 300 + Math.floor(f * 4))));
+    if (env < .04) continue;
+    const s0 = S[2] + h() * (S[3] - S[2]), s1 = Math.max(.02, Math.min(.68, s0 + (h() - .5) * .16)), A = horn(a, -1, s0), B = horn(b, 1, s1);
+    const P = bolt(A, B, deep, .34, h); for (let i = 1; i < P.length - 1; i++) inFork(P[i]);
+    draw(P, env * k0, 1, true, h);
+    if (!low) { Q.bill(R_, A[0], A[1], A[2], wc * 2.1, wc * 2.1, [.7, .9, 1, .9 * env * k0], 1, 0); Q.bill(R_, B[0], B[1], B[2], wc * 2.1, wc * 2.1, [.7, .9, 1, .9 * env * k0], 1, 0); }   // (a small bright point where it touches each horn)
+    // 1-3 short, thinner forks off it
+    const nf = low ? (h() < .5 ? 1 : 0) : 1 + Math.floor(h() * 2.99), cl = Math.hypot(B[0] - A[0], B[1] - A[1], B[2] - A[2]);
+    for (let k = 0; k < nf; k++) { const i = 1 + Math.floor(h() * (P.length - 2)), o = P[i], q = P[i + 1], L0 = Math.hypot(q[0] - o[0], q[1] - o[1], q[2] - o[2]) || 1, dx = (q[0] - o[0]) / L0, dy = (q[1] - o[1]) / L0, dz = (q[2] - o[2]) / L0;
+      const pu = [sd[1] * dz - sd[2] * dy, sd[2] * dx - sd[0] * dz, sd[0] * dy - sd[1] * dx], an = (.45 + .7 * h()) * (h() < .5 ? -1 : 1), ca = Math.cos(an), sa = Math.sin(an), L = cl * (.16 + .24 * h());
+      const E = inFork([o[0] + (dx * ca + pu[0] * sa) * L, o[1] + (dy * ca + pu[1] * sa) * L, o[2] + (dz * ca + pu[2] * sa) * L]);
+      draw(bolt(o, E, 2, .32, h), env * k0 * .7, .6, false, h); }
+  }
+  if (!rm && !low) {   // a short spark off a horn's point, now and then
+    const u = clock * 4.7 + sv + 1.9, st = Math.floor(u), f = u - st; let hc = 2000; const h = () => sbFkH(st, hc++);
+    if (h() < .3) { const o = h() < .5 ? a : b, sg = o === a ? -1 : 1, L = len * (.26 + .26 * h()), cu = .35 + .5 * h(), ca = sg * (.35 + .6 * h()), cs = (h() - .5) * .5;
+      const E = [o[0] + (up[0] * cu + ax[0] * ca + sd[0] * cs) * L, o[1] + (up[1] * cu + ax[1] * ca + sd[1] * cs) * L, o[2] + (up[2] * cu + ax[2] * ca + sd[2] * cs) * L];
+      draw(bolt(o, E, 2, .34, h), Math.pow(1 - f, 1.4) * k0 * .9, .7, false, h); } }
+}
 function sbExtra(t, tier, x, z, yaw, K) {
   const u = t.def.unit, live = !inIcon && typeof G !== 'undefined' && G.time != null && G.towers && G.towers.includes(t), now = live ? G.time : null, n = sbNow(), a = live ? sbAnim(t) : (t.ab && t.ab.last ? sbAnim(t) : null);
   if (u !== 'sb_standingstone') sbDrawRegalia(t, u, x, z, yaw, K);
@@ -23542,7 +23622,8 @@ function sbExtra(t, tier, x, z, yaw, K) {
     }
   } else if (u === 'sb_thundercaller') {
     const s3 = sbS3(tier) * K, [px, pz] = sbLocal(x, z, yaw, .19 * s3, .17 * s3), lv = S ? sbLevel() : 0, fl = .5 + .5 * Math.sin(n * 23 + (t.anim || 0));
-    QADD.bill(RD, px, (SB_SH + .6) * s3, pz, (.14 + .04 * lv) * (.7 + .3 * fl), (.14 + .04 * lv) * (.7 + .3 * fl), [.6, .8, 1.4, .35 + .08 * lv], 1, 0);   // the staff crackles, more as the storm builds (small: at the staff's head)
+    if (SB_FORK) sbForkArcs(SB_FORK, inIcon && typeof vt !== 'undefined' ? vt : n, t.anim || 0, lv);   // (the sculpt's forked staff: arcs between its horns, the same on the sheet and the field)
+    else QADD.bill(RD, px, (SB_SH + .6) * s3, pz, (.14 + .04 * lv) * (.7 + .3 * fl), (.14 + .04 * lv) * (.7 + .3 * fl), [.6, .8, 1.4, .35 + .08 * lv], 1, 0);   // the staff crackles, more as the storm builds (small: at the staff's head)
     if (live && VLIVE && Math.random() < .08 + .05 * lv) G.bolts.length < 60 && G.bolts.push({ pts: [[px, (SB_SH + .6) * s3, pz], [px + R(-.25, .25), (SB_SH + .4) * s3, pz + R(-.25, .25)]], life: .08, max: .08, w: .4, col: SB_COL.bolt });
     if (a && a.id === 'sb_calllightning' && a.u < .5) { const k = 1 - a.u / .5, sd = Math.floor(n * 18); vfxBolt(VX, px + .35 * Math.sin(sd), 4.5, pz + .35 * Math.cos(sd), px, (SB_SH + .75) * s3, pz, .05, [1.5, 1.6, 1.9], [.55, .75, 1.4], .85 * k, sd, .14, 12, 2, 1); vfxSprite(VX, px, (SB_SH + .75) * s3, pz, .28 * k, .28 * k, 0, vfxC('#b8d4ff'), .5 * k, VT.GLOW, 1); }   // a forked bolt down to the staff, re-struck every few frames (not a straight beam)
     if (a && a.id === 'sb_stormtotem') { const k = sbBell(a.u, .4, .6);  }
@@ -103763,6 +103844,11 @@ let gpRef = 0, gpPpu = 100;   // (gpRef: how far apart the white and the black b
 let gpClock = 0, gpClockAt = 0;
 // true while the sheet draws its unit: the shop icons' own marks over a unit (the Conclave's Arcane Charge motes) stay off it
 let GP_ON_SHEET = false;
+/* a light of its own over the cut-out: what a unit's drawing puts in GP_GLOW while the sheet draws it (the Thunder Caller's fork lightning,
+   forces_stormborn_e.js sbForkArcs) is not cut out with the body but drawn alone on black, the body black before it so it hides what
+   passes behind it, and laid over the finished unit as light (its see-through its own brightest channel). The cut-out reads an additive light's see-through off its green and divides its
+   colour by it, so a blue edge came out a pale grey. Empty for every other unit: nothing more is drawn for them. */
+const GP_GLOW = new QB(900);
 function gpDraw() {
   const cv = document.getElementById('gpCv'), R = gpRenderer(); if (!cv || !R || !gpT) return;
   const keep = IR; IR = R;
@@ -103797,7 +103883,7 @@ function gpDraw() {
     // ones breathe on vt, so vt follows the same clock while the unit is drawn
     const now = performance.now() / 1000; gpClock += Math.min(.1, Math.max(0, now - (gpClockAt || now))); gpClockAt = now;
     const keepVt = vt; vt = gpClock;
-    dlN = 0; QADD.reset(); QA.reset(); IR.time = vt;
+    dlN = 0; QADD.reset(); QA.reset(); GP_GLOW.reset(); IR.time = vt;
     try { UM_SHOW = gpClock; MESH_NOBASE = true; GP_ON_SHEET = true; irDrawTower(gpT.type, gpT.tier, { ang: gpAng, windup: 0, shotT: 9, anim: gpT.anim || 1.3, hawkDive: null, chg: null, form: gpT.form, shiftAt: null }, vt, null); }
     finally { UM_SHOW = null; MESH_NOBASE = false; GP_ON_SHEET = false; vt = keepVt; }   // (MESH_NOBASE: drawn with no ground of its own, on the painted platform: models.js)
     /* its own base (the flagstone, the moss pad, the ring: a flat part on the ground under a rigged body) is not drawn on the sheet: it
@@ -103828,6 +103914,12 @@ function gpDraw() {
       R.sty = Q.sty != null ? Q.sty : 0; R.sunDir = LT.back[1]; R.sunCol = LT.back[0]; R.sky = Q.sky || GP_BLACK; R.gnd = Q.gnd || GP_BLACK; R.rim = Q.rim != null ? Q.rim : 0;
       irRender(GP_BLACK, null); ax.globalCompositeOperation = Q.only ? 'copy' : 'screen'; ax.drawImage(R.canvas, 0, 0, S, S); }
     R.sty = 1;
+    const GL = GP_GLOW.n ? gpWork('g', S) : null;   // (the light layer, if this unit drew into it: the body unlit, so black, hiding what is behind it)
+    if (GL) { const e0 = R.expo, gx = GL.getContext('2d', { willReadFrequently: true }); R.expo = 0; R.sunCol = GP_BLACK; R.clear = GP_BLACK; R.render(DL.slice(0, dlN), { add: GP_GLOW }); R.expo = e0; gx.globalCompositeOperation = 'copy'; gx.drawImage(R.canvas, 0, 0, S, S);
+      // its see-through is its own brightest channel (its blue, for a blue light), its colour kept whole: laid over the unit it adds its light and hides nothing dark
+      const gi = gx.getImageData(0, 0, S, S), gd = gi.data;
+      for (let i = 0, n = gd.length; i < n; i += 4) { const m = Math.max(gd[i], gd[i + 1], gd[i + 2]); if (m < 5) { gd[i + 3] = 0; continue; } const k = 255 / m; gd[i] *= k; gd[i + 1] *= k; gd[i + 2] *= k; gd[i + 3] = m; }
+      gx.putImageData(gi, 0, 0); }
     const img = ax.getImageData(0, 0, S, S), px = img.data, df = dx.getImageData(0, 0, S, S).data;
     gpRef = Math.max(gpRef, df[1], df[4 * (S - 1) + 1]);   // (the background's own difference, read at the top corners: the most seen, so a zoomed-in unit over a corner does not lose it)
     const ref = Math.max(40, gpRef);
@@ -103885,7 +103977,8 @@ function gpDraw() {
             for (let xx = xa; xx < xb; xx += 2) if (px[o + xx * 4 + 3] > 90) {   // (a see-through spirit wolf counts too)
               xs += xx; xn++; if (xx < lo) lo = xx; if (xx > hi) hi = xx; }
             if (xn >= 3) { const r2 = Math.max(.1 * Ps, (hi - lo) * .75) * k; blob(ox + xs / xn * k - ex * r2 * .3, oy + (y + 1) * k, r2, r2 * .3, .5, .26); break; } } } } }
-    if (!measuring) x.drawImage(T, ((W - Sq) / 2 + dxF) * rr, (H - Sq) / 2 * rr, Sq * rr, Sq * rr);
+    if (!measuring) { x.drawImage(T, ((W - Sq) / 2 + dxF) * rr, (H - Sq) / 2 * rr, Sq * rr, Sq * rr);
+      if (GL) x.drawImage(GL, ((W - Sq) / 2 + dxF) * rr, (H - Sq) / 2 * rr, Sq * rr, Sq * rr); }
   } catch (e) {} finally { IR = keep; }
 }
 function gpLoop() {
@@ -123905,6 +123998,8 @@ const TC2 = (() => {
   const EASE = .2, SPD_MAX = 1.8;
   const MV = { sb_calllightning: 'call', sb_thunderbird: 'bird', sb_stormtotem: 'totem' }, CAST0 = { call: 0, bird: 8 / 30, totem: 0 };
   const BASE_H = .047, BLOW = .3;
+  let CROTCH = [-.296, .528, .358];
+  const HORN_A = [-.357, .513, .508], HORN_B = [-.236, .546, .52];   // (the fork's two horns' points on the staff's bone, if the model carries no marks for them)
   const S = { on: true, err: null, wound: false };
   try { S.on = !/[?&]tc=old\b/.test(location.search); } catch (e) {}
   let D = null, R = null, MESH_ = null, img = null, NB = 0, H = null, PAR = null, HIPS = 0, XB = 0, HEADY = .875, MK = null;
@@ -123979,6 +124074,7 @@ const TC2 = (() => {
       cl[nm] = Object.assign({}, c, { q, t, tx, len: (c.n - (c.loop ? 0 : 1)) / 30 });
     }
     D = data; R = R_; NB = nb; MK = mk; Object.assign(CL, cl);
+    CROTCH = [2 * mk.blade[0] - mk.tip[0], 2 * mk.blade[1] - mk.tip[1], 2 * mk.blade[2] - mk.tip[2]];   // (the fork's crotch: as far below its mouth, `blade`, as the horns' points are above it)
     H = new Float32Array(NB * 3); PAR = new Int8Array(NB); HIPS = R.bix.hips; XB = R.bix.spear; HEADY = R.bones[R.bix.head].h[1];
     R.bones.forEach((b, i) => { H[i * 3] = b.h[0]; H[i * 3 + 1] = b.h[1]; H[i * 3 + 2] = b.h[2]; PAR[i] = b.p; });
     const idx = R.groups.body.idx, nc = idx.length;
@@ -124052,6 +124148,8 @@ const TC2 = (() => {
     const w = (b, m) => { const q = at(OUT, b, m); return M4.xf(_c, q[0], q[1], q[2]); };
     if (live) { t.tipW = w(XB, MK.blade); t.tipYaw = yaw; t.tipAt = G.time; t._tcDrawn = G.time; t._tcClip = P.c; t._tcClipS = P.s; t._tcBlade = w(XB, MK.blade); }
     t._tcTipD = w(XB, MK.blade); t._tcYawD = yaw;   // (the crystal where this draw put it, the unit sheet's too: extras() below)
+    // the fork's two horns and its mouth where this draw put them: the arcs between them (forces_stormborn_e.js sbForkArcs), on the field and the sheet alike
+    t._tcFork = { a: w(XB, MK.hornA || HORN_A), b: w(XB, MK.hornB || HORN_B), m: w(XB, CROTCH) };
     return true;
   }
   /* what the kit draws round him (forces_stormborn_e.js sbExtra: the staff's crackle and sparks, Call Lightning's bolt down
@@ -124066,10 +124164,11 @@ const TC2 = (() => {
     try {
       const p = t._tcTipD, yaw = t._tcYawD != null ? t._tcYawD : (t.ang == null ? 0 : t.ang);
       if (p && typeof sbS3 === 'function' && typeof SB_SH !== 'undefined' && FORCE_EXTRA[U]) {
+        if (typeof SB_FORK !== 'undefined') SB_FORK = t._tcFork || null;
         const s3 = p[1] / (SB_SH + .6), K = s3 / sbS3(tier), lx = .19 * s3, lz = .17 * s3, c = Math.cos(yaw), s = Math.sin(yaw);
         FORCE_EXTRA[U](t, tier, p[0] - (lx * c + lz * s), p[2] - (-lx * s + lz * c), yaw, K);
       } else forceExtra(t, tier, t.x, t.y, t.ang == null ? 0 : t.ang, UNIT_K(U));
-    } finally { SKIP_REG = false; if (typeof FX_PM !== 'undefined') FX_PM.main = pm; }
+    } finally { SKIP_REG = false; if (typeof SB_FORK !== 'undefined') SB_FORK = null; if (typeof FX_PM !== 'undefined') FX_PM.main = pm; }
   }
   /* his bolts and spells leave the crystal: the kit and its later layers start them over the middle of his post
      ([t.x, towerTop(t) (+ a little), t.y]: sbChain for his strike, v2Bolt for Arc Bridge's first stroke, v2Proj for
