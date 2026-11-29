@@ -1,4 +1,4 @@
-const BUILD_TAG = 'fc347de7@2026-11-29';   // the play log's build version (playlog.js)
+const BUILD_TAG = '08477ded@2026-11-29';   // the play log's build version (playlog.js)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
 /* ================= CORE: constants, data, pathing ================= */
@@ -77359,6 +77359,309 @@ const AudioSys = (() => {
   };
 })();
 
+/* ================= EMBER'S LIGHT ON A 3D BATTLEFIELD =================
+   Owner, 28 Nov 2026: "can you build that so the settings match exactly, ensure both use the same technique". A battlefield made
+   in Ember Engine carries the light Ember draws it with (its export's `lighting`, through tools/make_map3d.py: the data's
+   `lighting`), and its scenery is lit here with Ember's own equations, from its unlit colours to the screen. Nothing here is
+   tuned by eye: the numbers come from the map, the constants from Ember's shaders (Ember's docs/EMBER-LIGHTING-EXPORT.md
+   says which). A map without the block is drawn as it always was (uEmM 0).
+
+   A mesh's kind (mesh.em, gl.js uEmM): 1 ground, props; 2 Tree Forge leaves; 3 their bark, twigs and snow; 4 the rock skin;
+   5 the ground: as 1, but where its picture's alpha says it is loose ground (snow: .5 none, 1 all), Ember's own light on that.
+   Trees have two lights in Ember, by its Tree Forge lighting switch (the block's trees.model): its own velvet one for every
+   part, or Tree Forge's.
+   Everything else in the battle (units, heroes, foes, towers, walls, gear, the map's water) takes the same light: each shader
+   sends its own surface's colour through emProp and shows it with emberShow (owner, 29 Nov 2026: "so all receives the same
+   lighting"). What glows of itself keeps the game's own display (finU, gl.js), so spells, eyes and runes look as they did.
+   emberUnitLight is only for what still asks for the map's sun and sky by colour: footprints, the units' rims. */
+const EMBER_KIND = { off: 0, prop: 1, leaf: 2, bark: 3, rock: 4, ground: 5 };
+const EMBER_OFF = new Float32Array(96);
+/* uEm: the block as twenty vec4s, and four of the lighting panel's adjustments (read only where 20 w is 1).
+   0 the way to the sun; rock's share of the sky light   1 the sun (colour x intensity); props' wrap   2 the hemispheres' sky; shadow floor
+   3 their ground; the floor's fill   4 ambient; leaves' wrap   5-7 the sky cube by the normal's height; exposure, dark lift, ACES
+   8 the sky light in shade; its share in sun   9 the floor's hue; tree brightness   10-11 its sky and ground (10 w: the velvet sun's strength)
+   12 the velvet sun's colour; its ambient   13 its sky; its camera fill   14 its ground; its wrap   15 its shadow floor, sky sheen, sheen roughness; 1 velvet trees, 0 Tree Forge's
+   16 what the cloud's shadow leaves of the light   17 snow light on; its exposure, share of the indirect light, backscatter   18 its bounce, translucency, rim, snowiness   19 its wetness; the block on; units' light (1 the map's own); the shade at their feet (1 all, 0 none)
+   20 what the shade leaves of the sky's light; adjustments on   21 the sky's gain on trees; pale ground   22 the ground's gain on trees   23 contrast, saturation, warmth */
+function emberPack(L, A) {
+  A = emberAdjClean(A); L = emberAdjust(L, A);
+  const o = new Float32Array(96), at = (i, v, w) => { for (let c = 0; c < 3; c++) o[i * 4 + c] = v[c]; o[i * 4 + 3] = w; };
+  const sum = k => L.hemispheres.reduce((s, h) => s.map((v, c) => v + h[k][c]), [0, 0, 0]), N = L.neverBlack, E = L.environment, D = L.display;
+  at(0, L.sun.direction, L.rock.skyFill); at(1, L.sun.radiance, N.wrap * N.propWrapShare); at(2, sum('sky'), N.shadowFloor); at(3, sum('ground'), N.fill);
+  at(4, L.ambient, N.foliageWrap); at(5, E.c0.map(v => v * E.intensity), D.exposure); at(6, E.c1.map(v => v * E.intensity), D.darkLift);
+  at(7, E.c2.map(v => v * E.intensity), D.toneMapping === 'ACESFilmic' ? 1 : 0); at(8, L.skyLight.colour, L.skyLight.inSun);
+  const T = L.trees, Q = T.velvet;
+  if (T.model !== 'velvet' && T.model !== 'treeForge') throw new Error('Ember lighting: unknown tree light ' + T.model);
+  at(9, N.hue, T.brightness); at(10, N.sky, Q.sunStrength); at(11, N.ground, 0);
+  at(12, Q.sun, Q.ambient); at(13, Q.sky, Q.fill); at(14, Q.ground, Q.wrap); at(15, [Q.shadowFloor, Q.skySheen, Q.sheenRoughness], T.model === 'velvet' ? 1 : 0);
+  // PhysicalSkyPass.ts: what the cloud overhead leaves of everything drawn (lit: how much sun its shadow map lets through)
+  const C = L.cloudShadow, h = Math.max(0, Math.min(1, L.sun.direction[1] / .12));
+  o[64] = C && L.sun.direction[1] > 0 ? 1 - .55 * (1 - C.lit) * C.strength * C.dayBlend * h * h * (3 - 2 * h) : 1;
+  // groundShading.ts: the light on loose ground (the map's snow material)
+  const S = L.groundLook;
+  o[77] = 1; o[78] = 1; o[79] = 1;
+  if (S) { at(17, [1, S.exposure, S.indirect], S.backscatter * (1 - S.wetness * .85)); at(18, [S.bounce, S.translucency, S.rim], S.snowiness); o[76] = S.wetness; }
+  if (Object.keys(A).some(k => k !== 'units' && !EMBER_CTL.find(c => c.k === k).fog)) {
+    const g = k => 1 + (A[k] || 0), t = k => emberTint([1, 1, 1], A[k]);
+    at(20, t('shCol').map(v => v * (1 - (A.sh || 0))), 1); at(21, t('skyCol').map(v => v * g('sky')), g('snow')); at(22, t('gndCol').map(v => v * g('gnd')), 0);
+    at(23, [g('con'), g('sat'), A.warm || 0], 0);
+  }
+  o[78] = 1 + (A.units || 0);
+  return o;
+}
+/* ---- the lighting panel's adjustments (lightlab.js) ----
+   A small layer over the map's light, applied just before it is packed: { control: value }, only what differs from Ember's
+   (0 or white). It is the game's alone: the map's data is never written to, and with none the packed numbers are the map's
+   own, bit for bit, and the shaders take none of the branches below. Where the final grade sits: exposure and warmth are
+   light, so they go before Ember's display curve and its highlights roll off as Ember's do; contrast and saturation are the
+   finished picture's, so they go after the curve and its dark lift, on what the screen shows. They are on every surface the
+   shared light is on, and not on the fog, the spells, what glows of itself, or the interface.
+   How two that sound alike differ: the sun against exposure (the sun alone; all the light); shadow darkness against the
+   least light (the sky's light where the sun does not reach; what no surface goes under, Ember's never-black); the cloud
+   against exposure (the map's light, not a spell's; everything). Numbers are added to 1 (or to Ember's number), so 0 is Ember.
+   t, tip: its words. unit: how its value is shown ('%', a degree, stops, cells). more: under More. fog: the fog's, not the light's. */
+const EMBER_CTL = [
+  { k: 'sunAz', t: 'Sun direction', min: -179, max: 180, step: 1, unit: '°', tip: 'Turns the sun, and every shadow with it.' },
+  { k: 'sunEl', t: 'Sun height', min: -40, max: 45, step: 1, unit: '°', tip: 'Lower gives longer shadows.' },
+  { k: 'sun', t: 'Sun strength', min: -1, max: 1.5, step: .02, unit: '%', tip: 'The sun alone. Ember’s least light follows it.' },
+  { k: 'sh', t: 'Shadow darkness', min: -1, max: .9, step: .02, unit: '%', tip: 'How dark it is where the sun does not reach. It never goes under the minimum brightness.' },
+  { k: 'floor', t: 'Minimum brightness', min: -.5, max: .5, step: .02, unit: '%', tip: 'An adjustment: Ember’s never-black, the least light any surface gets.' },
+  { k: 'sky', t: 'Sky light', min: -1, max: 1.5, step: .02, unit: '%', tip: 'The light from the sky and all round.' },
+  { k: 'gnd', t: 'Ground light', min: -1, max: 2, step: .02, unit: '%', tip: 'The light bounced up from the ground.' },
+  { k: 'expo', t: 'Exposure', min: -2, max: 2, step: .05, unit: ' stops', tip: 'All the light, before Ember’s display curve.' },
+  { k: 'con', t: 'Contrast', min: -.5, max: .5, step: .01, unit: '%', tip: 'The finished picture, after Ember’s display curve.' },
+  { k: 'sat', t: 'Saturation', min: -1, max: 1, step: .02, unit: '%', tip: 'The finished picture, after Ember’s display curve.' },
+  { k: 'warm', t: 'Warmth', min: -1, max: 1, step: .02, unit: '', tip: 'Cooler or warmer light, before Ember’s display curve.' },
+  { k: 'snow', t: 'Snow brightness', min: -.6, max: .6, step: .02, unit: '%', tip: 'The pale ground, rocks and props. Snow on trees goes with the trees; units are left alone.' },
+  { k: 'trees', t: 'Tree brightness', min: -.8, max: 1, step: .02, unit: '%', tip: 'Every part of the trees, their snow too.' },
+  { k: 'fog', t: 'Fog amount', min: -1, max: 1, step: .02, unit: '%', fog: 1, tip: 'How thick the drifting fog is. -100% is none.' },
+  { k: 'cloud', t: 'Cloud shadow', min: -1, max: 1, step: .02, unit: '%', more: 1, tip: 'A cloud over the whole map: it dims the map’s light, but not a spell’s.' },
+  { k: 'sunCol', t: 'Sun colour', col: 1, more: 1, tip: 'Tints the sun and keeps its strength. White is Ember’s.' },
+  { k: 'shCol', t: 'Shadow tint', col: 1, more: 1, tip: 'Tints the light where the sun does not reach. White is Ember’s.' },
+  { k: 'skyCol', t: 'Sky colour', col: 1, more: 1, tip: 'Tints the sky’s light. White is Ember’s.' },
+  { k: 'gndCol', t: 'Ground colour', col: 1, more: 1, tip: 'Tints the light bounced up from the ground. White is Ember’s.' },
+  { k: 'fogCol', t: 'Fog colour', col: 1, more: 1, fog: 1, tip: 'Tints the fog. White is Ember’s.' },
+  { k: 'fogSpeed', t: 'Fog drift speed', min: -1, max: 3, step: .05, unit: '%', more: 1, fog: 1, tip: '-100% holds it still.' },
+  { k: 'fogClear', t: 'Clear area', min: -2, max: 4, step: .1, unit: ' cells', more: 1, fog: 1, tip: 'How far past the battlefield the fog is kept back.' },
+  { k: 'units', t: 'Units', min: -.5, max: .5, step: .02, unit: '%', more: 1, tip: 'All the light on units, foes and bosses, alike. 0 is the same light as the map. Walls, towers, scenery, spells and what glows are left alone.' },
+];
+// approved adjustments that are in the game, for everyone: { snowpass: { sun: .1 } } (the panel's Copy settings says which). None yet.
+const EMBER_SHIP = {};
+// the controls that do something on this map
+const emberCtls = L => EMBER_CTL.map(c => c.k === 'cloud' && !L.cloudShadow ? Object.assign({}, c, { min: 0 }) : c);
+// only controls, in their ranges and steps, that differ from Ember's
+function emberAdjClean(a) {
+  const o = {}; if (!a || typeof a !== 'object') return o;
+  for (const c of EMBER_CTL) {
+    if (!Object.prototype.hasOwnProperty.call(a, c.k)) continue; const v = a[c.k];
+    if (c.col) { if (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) && v.toLowerCase() !== '#ffffff') o[c.k] = v.toLowerCase(); continue; }
+    if (typeof v !== 'number' || !isFinite(v)) continue;
+    const n = +(Math.round(Math.max(c.min, Math.min(c.max, v)) / c.step) * c.step).toFixed(4); if (n) o[c.k] = n;
+  }
+  return o;
+}
+// a light in a colour's hue, as bright as it was
+function emberTint(v, hex) {
+  if (!hex) return v.slice();
+  const lum = c => .2126 * c[0] + .7152 * c[1] + .0722 * c[2], t = [1, 3, 5].map((i, c) => v[c] * Math.max(.002, Math.pow(parseInt(hex.slice(i, i + 2), 16) / 255, 2.2))), l = lum(t);
+  return l > 0 ? t.map(x => x * lum(v) / l) : t;
+}
+// the map's light with the adjustments that are light on it: a copy, or the map's own block when there are none
+function emberAdjust(L, A) {
+  A = emberAdjClean(A); if (!Object.keys(A).length) return L;
+  const o = JSON.parse(JSON.stringify(L)), g = k => 1 + (A[k] || 0), V = o.trees.velvet, N = o.neverBlack;
+  if (A.sunAz || A.sunEl) {
+    const d = o.sun.direction, r = Math.PI / 180, az = Math.atan2(d[0], d[2]) + (A.sunAz || 0) * r, el = Math.max(5 * r, Math.min(85 * r, Math.asin(d[1] / Math.hypot(...d)) + (A.sunEl || 0) * r));
+    o.sun.direction = [Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)];
+  }
+  o.sun.radiance = emberTint(o.sun.radiance, A.sunCol).map(v => v * g('sun')); V.sun = emberTint(V.sun, A.sunCol); V.sunStrength *= g('sun');
+  const by = (v, hex, k) => { const t = emberTint([1, 1, 1], hex); return v.map((x, c) => x * t[c] * k); }, sky = v => by(v, A.skyCol, g('sky'));
+  for (const h of o.hemispheres) { h.sky = sky(h.sky); h.ground = by(h.ground, A.gndCol, g('gnd')); }
+  o.ambient = sky(o.ambient); o.skyLight.colour = sky(o.skyLight.colour);
+  for (const k of ['c0', 'c1', 'c2']) o.environment[k] = sky(o.environment[k]);
+  if (A.floor) {   // (both are a share of the sun left in the shade)
+    const f = Math.max(0, N.shadowFloor + A.floor); N.fill = N.shadowFloor > 0 ? N.fill * f / N.shadowFloor : f; N.shadowFloor = f; V.shadowFloor = Math.max(0, V.shadowFloor + A.floor);
+  }
+  o.display.exposure *= Math.pow(2, A.expo || 0); o.trees.brightness *= g('trees');
+  if (A.cloud) { const C = o.cloudShadow || { strength: 0, dayBlend: 1, lit: 0 }; o.cloudShadow = Object.assign({}, C, { strength: Math.max(0, Math.min(1, C.strength + A.cloud)) }); }
+  return o;
+}
+// the drifting fog (gl.js drawFog) with the adjustments on it: a copy, or the fog itself when there are none
+function emberAdjFog(f, A) {
+  A = emberAdjClean(A); if (!f || !EMBER_CTL.some(c => c.fog && A[c.k] != null)) return f;
+  const o = Object.assign({}, f, { tint: emberTint([1, 1, 1], A.fogCol).concat(1 + (A.fog || 0)) }), m = A.fogClear || 0, c = f.clear;
+  if (A.fogSpeed) o.drift = f.drift.map(v => v * (1 + A.fogSpeed));
+  if (m && c) o.clear = [c[0] - m, c[1] - m, c[2] + m, c[3] + m].concat(c.slice(4));
+  return o;
+}
+/* as text, to carry from one browser to another or into EMBER_SHIP: "ember-light v1 snowpass sun=0.24 sunCol=#ffeedd".
+   Read word by word and cleaned as above, never run: { a, say }, a null when the text is not for this build and map. */
+const EMBER_TEXT_V = 1;
+function emberAdjText(map, A) { A = emberAdjClean(A); return [`ember-light v${EMBER_TEXT_V}`, map].concat(Object.keys(A).map(k => k + '=' + A[k])).join(' '); }
+function emberAdjRead(text, map) {
+  const no = say => ({ a: null, say });
+  if (typeof text !== 'string' || text.length > 4000) return no('That is not a lighting setting.');
+  const [head, v, to, ...rest] = text.trim().split(/\s+/), n = /^v\d{1,4}$/.test(v || '') ? +v.slice(1) : NaN;
+  if (head !== 'ember-light' || isNaN(n) || !to) return no('That is not a lighting setting: paste the whole line Copy settings gave.');
+  if (n > EMBER_TEXT_V) return no('Those settings are from a newer build of the game than this one.');
+  if (n < EMBER_TEXT_V) return no('Those settings are from an old build, and this one cannot read them.');
+  if (to !== map) return no(`Those settings are for another map (${to.slice(0, 30).replace(/[^\w-]/g, '')}).`);
+  const raw = Object.create(null); let left = 0;
+  for (const w of rest) {
+    const i = w.indexOf('='), k = w.slice(0, i), s = w.slice(i + 1), c = EMBER_CTL.find(q => q.k === k);
+    if (i > 0 && c && (c.col ? /^#[0-9a-f]{6}$/i.test(s) : /^-?(\d+\.?\d*|\.\d+)(e-?\d+)?$/i.test(s))) raw[k] = c.col ? s : +s; else left++;
+  }
+  return { a: emberAdjClean(raw), say: left ? `Pasted. ${left} of its parts could not be read and were left out.` : 'Pasted.' };
+}
+// undo and redo over whole sets of adjustments: changes of one control (by) until seal() are one step
+function emberHistory(start, keep = 100) {
+  let now = start, by = null; const back = [], on = [];
+  return {
+    get now() { return now; }, get canUndo() { return back.length > 0; }, get canRedo() { return on.length > 0; },
+    set(a, k) { if (!(k && k === by)) { back.push(now); if (back.length > keep) back.shift(); } by = k; on.length = 0; return now = a; },
+    seal() { by = null; },
+    undo() { by = null; if (back.length) { on.push(now); now = back.pop(); } return now; },
+    redo() { by = null; if (on.length) { back.push(now); now = on.pop(); } return now; },
+  };
+}
+// the adjustments a map is drawn with: this browser's own where the tools are unlocked (even none), else what is in the game
+function emberUse(map, own, unlocked, ship = EMBER_SHIP) {
+  const has = o => !!o && Object.prototype.hasOwnProperty.call(o, map);
+  return emberAdjClean(unlocked && has(own) ? own[map] : has(ship) ? ship[map] : null);
+}
+/* The units' light (LIGHT_DEF) in Ember's sun and sky: its direction and colours, and its balance between sun and sky. Their
+   shader is not Ember's and expects the game's brightness, so the whole is scaled to what `base` gives a surface facing up. */
+function emberUnitLight(L, base) {
+  const lum = c => .2126 * c[0] + .7152 * c[1] + .0722 * c[2], lin = h => [1, 3, 5].map(i => Math.pow(parseInt(h.slice(i, i + 2), 16) / 255, 2.2));
+  const hex = c => { const m = Math.max(...c, 1e-6); return '#' + c.map(v => Math.round(255 * Math.pow(Math.max(0, v) / m, 1 / 2.2)).toString(16).padStart(2, '0')).join(''); };
+  const peak = c => Math.max(...c), d = L.sun.direction, up = y => [0, 1, 2].map(c => { const E = L.environment;
+    return L.hemispheres.reduce((s, h) => s + h.ground[c] + (h.sky[c] - h.ground[c]) * (y * .5 + .5), L.ambient[c]) / Math.PI + E.intensity * (E.c0[c] + E.c1[c] * y + E.c2[c] * y * y); });
+  const sun = L.sun.radiance.map(v => v / Math.PI), sky = up(1), gnd = up(-1), want = lum(lin(base.sun)) * base.sunI * Math.sin(base.el * Math.PI / 180) + lum(lin(base.sky)) * base.skyI;
+  const k = want / Math.max(1e-6, lum(sun) * d[1] + lum(sky));
+  return { az: Math.atan2(d[0], d[2]) * 180 / Math.PI, el: Math.asin(d[1]) * 180 / Math.PI, sun: hex(sun), sunI: peak(sun) * k, sky: hex(sky), skyI: peak(sky) * k, gnd: hex(gnd), gndI: peak(gnd) * k };
+}
+// which of Ember's materials a mesh is drawn with, by its name and material as Ember exports them
+function emberKind(name, mat) {
+  if (/rock skin/i.test(name)) return EMBER_KIND.rock;
+  if (/battle ground/i.test(name)) return EMBER_KIND.ground;
+  if (/tree forge leaf/i.test(mat || '')) return EMBER_KIND.leaf;
+  if (/tree forge/i.test(mat || '')) return EMBER_KIND.bark;
+  return EMBER_KIND.prop;
+}
+const EMBER_GLSL = `
+uniform vec4 uEm[24]; uniform float uEmM;
+const vec3 EMW = vec3(.2126, .7152, .0722); const float EMPI = 3.14159265;
+bool emOn(){ return uEm[19].y > .5; }   // a map made in Ember
+bool emAdj(){ return uEm[20].w > .5; }   // the lighting panel has changed something
+vec3 emShade(vec3 N, float sh){ return mix(uEm[20].rgb, vec3(1.), sh*clamp(dot(N, uEm[0].xyz)*4., 0., 1.)); }   // what it leaves of the sky's light where the sun does not reach
+vec3 emHemi(float y){ return mix(uEm[3].rgb, uEm[2].rgb, y*.5 + .5); }
+vec3 emCube(float y){ return max(uEm[5].rgb + uEm[6].rgb*y + uEm[7].rgb*y*y, 0.); }
+// NeverBlack.ts velvetNeverBlackLight, Raise and Apply: the least light a surface gets, a share of its sun in the shade's hue
+vec3 emFloor(vec3 A, vec3 N, float ndl, float wrap, float lift){
+  float sun = dot(uEm[1].rgb, EMW)/EMPI, w = max((ndl + wrap)/(1. + wrap), 0.);
+  vec3 h = mix(uEm[11].rgb, uEm[10].rgb, clamp(N.y*.5 + .5, 0., 1.)); h = .5 + .5*clamp(h/max(dot(h, EMW), 1e-3), vec3(.6), vec3(1.4));
+  vec3 light = sun*max(uEm[2].w*w*uEm[9].rgb, uEm[3].w*h);
+  float lum = dot(A, EMW), top = max(A.r, max(A.g, A.b)), sat = (top - min(A.r, min(A.g, A.b)))/max(top, 1e-4);
+  vec3 sA = mix(A, vec3(lum), .2*smoothstep(.55, .85, sat));
+  vec3 lifted = sA*mix(1., max(1., .15/max(lum, 1e-3)), lift)*light;
+  return max(sA*light, min(lifted, A*sun*.9));
+}
+vec3 emRaise(vec3 lit, vec3 fl){ float lf = dot(fl, EMW), la = dot(lit, EMW); return la >= lf || lf <= 0. ? lit : mix(lit, fl, (lf - la)/lf); }
+// the sky cube on a rough dielectric (three's computeMultiscattering at F0 .04): x what it reflects once, y again, z the share left to the diffuse
+vec3 emScatter(float nv, float rough){
+  vec4 r = rough*vec4(-1., -.0275, -.572, .022) + vec4(1., .0425, 1.04, -.04);
+  vec2 ab = vec2(-1.04, 1.04)*(min(r.x*r.x, exp2(-9.28*nv))*r.x + r.y) + r.zw;
+  float fss = .04*ab.x + ab.y, ems = 1. - ab.x - ab.y, fa = .04 + .96*.047619, fms = fss*fa/(1. - ems*fa);
+  return vec3(fss, fms*ems, 1. - fss - fms*ems);
+}
+// TreeForgeLeafLight.ts tfLeafGlow: the sun through a leaf (its crown's rim is left out: it needs the sun in the camera's view)
+vec3 emGlow(vec3 A, float trans){
+  vec3 sun = uEm[1].rgb; float al = max(dot(A, EMW), 1e-4);
+  vec3 shown = pow(max(A, 0.), vec3(1./2.2)); float top = max(shown.r, max(shown.g, shown.b));
+  float pale = 1. - smoothstep(.35, .45, (top - min(shown.r, min(shown.g, shown.b)))/max(top, 1e-4));
+  vec3 thr = A*pow(max(A, vec3(1e-4))/al, vec3(.3 + .9*pale)), green = vec3(.45, 1.12, .2)/dot(vec3(.45, 1.12, .2), EMW);
+  vec3 leaf = mix(thr/max(dot(thr, EMW), 1e-4), green, pale*.6), warm = A*sun; warm /= max(dot(warm, EMW), 1e-6);
+  float st = max(sun.r, max(sun.g, sun.b)), chroma = 1. - min(sun.r, min(sun.g, sun.b))/max(st, 1e-6);
+  float l = al*dot(sun, EMW)*trans*8.;
+  return max(mix(leaf, warm, smoothstep(.78, .95, chroma)*.6)*(l/(1. + l/.8)), 0.);
+}
+// VelvetLightingShader.ts, Ember's own light on trees (velvetHemiTint, velvetVegetationSun, Indirect, Bounce and SkySheen). Its baked
+// terrain shade (velvetShadeAt) is not here: the shadow map alone says how much sun there is.
+vec3 emTint(vec3 c){ return clamp(c/max(dot(c, EMW), .08), vec3(.65), vec3(1.35)); }
+vec3 emVelvetTree(vec3 A, vec3 N, vec3 N0, vec3 V, float sh){
+  vec3 sunC = uEm[12].rgb, skyC = uEm[13].rgb, gnd = uEm[14].rgb; float amb = uEm[12].w, wrap = uEm[14].w, dark = 1. - sh;
+  vec3 direct = A*clamp((dot(N, uEm[0].xyz) + wrap)/(1. + wrap), 0., 1.)*uEm[10].w*mix(uEm[15].x, 1., sh)*sunC;
+  float open = mix(1., mix(.12, 1., sh), .7);
+  vec3 tint = mix(vec3(1.), emTint(mix(gnd, skyC, N.y*.5 + .5)), .38 + .6*dark*.62);
+  vec3 sky = amb*.32*tint*mix(vec3(1.), skyC/max(dot(skyC, EMW), .08), .6*dark)*open;
+  vec3 fill = uEm[13].w*.45*(dot(N, V)*.5 + .5)*sunC*open;
+  vec3 bounce = emTint(gnd)*amb*.7*(clamp(-N.y, 0., 1.) + .4*(1. - abs(N.y)))*mix(1., mix(.45, 1., sh), .25);
+  if(emAdj()){ sky *= uEm[21].rgb; fill *= uEm[21].rgb; bounce *= uEm[22].rgb; }
+  float top = smoothstep(-.05, .85, N.y);
+  vec3 irr = (sky + fill + bounce)*(2.4/2.6) + uEm[8].rgb*top*top*mix(1., uEm[8].w, sh);
+  vec3 k = emScatter(clamp(dot(N, V), 0., 1.), .85), cube = emCube(N.y);
+  float fr = .04 + .96*pow(1. - abs(dot(N0, V)), 5.);
+  vec3 sheen = A*emTint(mix(gnd, skyC, N0.y*.5 + .5))*fr*uEm[15].y*amb*mix(.12, .035, clamp(uEm[15].z, 0., 1.));
+  if(emAdj()){ vec3 s = emShade(N, sh); irr *= s; cube *= s; sheen *= uEm[21].rgb*s; }
+  return (direct + A/EMPI*irr + A*k.z*cube + k.x*emCube(reflect(-V, N).y) + k.y*cube + sheen)*uEm[9].w;
+}
+// groundShading.ts, Ember's own light on loose ground (snow), over the light above. Left out: its sparkle, and what trodden ground
+// adds (packed, cavities, loose piles). lit: the ordinary light; ind: the sky's share of it, before the floor.
+vec3 emSnow(vec3 lit, vec3 ind, vec3 A, vec3 N, vec3 V, float sh){
+  vec3 S = uEm[0].xyz, sun = uEm[1].rgb/EMPI; float ndl = max(dot(N, S), 0.), snow = uEm[18].w;
+  float w = mix(.12, .55, snow), wrapped = clamp((dot(N, S) + w)/((1. + w)*(1. + w)), 0., 1.);
+  vec3 add = A*sun*max(0., wrapped - ndl)*sh;
+  add += A*sun*pow(clamp(dot(V, S)*.5 + .5, 0., 1.), 6.)*ndl*uEm[17].w*.8*sh;
+  add += A*mix(vec3(1., .98, .95), vec3(.72, .85, 1.), snow)*pow(clamp(dot(V, -S)*.5 + .5, 0., 1.), 2.5)*uEm[18].y*.5*sun*sh;
+  add += sun*pow(1. - max(dot(N, V), 0.), 5.)*uEm[18].z*(.18 + .82*uEm[19].x)*sh;
+  add += A*sun*uEm[18].x*.15;
+  return (lit + add + ind*(uEm[17].z - 1.))*uEm[17].y;
+}
+/* A surface's light out, linear. A: its colour; raw: its texture alone (what glows of itself); loose: how far it is loose ground; N: its normal (N0: before it is turned to the eye), sh: how much of the sun
+   reaches it (no floor), V: to the eye. */
+vec3 emberLit(vec3 A, vec3 raw, vec3 N, vec3 N0, vec3 V, float sh, float loose){
+  if(uEmM > 1.5 && uEmM < 3.5 && uEm[15].w > .5) return emVelvetTree(A, N, N0, V, sh)*uEm[16].x;
+  vec3 S = uEm[0].xyz, sun = uEm[1].rgb; float ndl = dot(N, S);
+  vec3 direct = A/EMPI*sun*max(ndl, 0.)*sh;
+  if(uEmM > 1.5 && uEmM < 3.5){   // a Tree Forge tree (TreeForgeLeafMaterial.ts): the sun and the hemispheres, no sky cube
+    bool leaf = uEmM < 2.5; vec3 irr = emHemi(N.y), glow = raw*.035;
+    if(leaf) direct += emGlow(A, pow(max(-ndl, 0.), 1.4)*(.35 + .65*max(dot(-V, S), 0.))*.33);
+    else { irr += vec3(.3005, .4910, .0648)*.55*(.6 + .4*(N.y*.5 + .5)) + uEm[4].rgb*.6; glow = raw*vec3(.1845, .1981, .1779)*.075; }
+    if(emAdj()) irr *= emShade(N, sh);
+    vec3 d = direct + A/EMPI*irr;
+    d = mix(d, emRaise(d, emFloor(A, N, ndl, uEm[4].w, 0.)), .35);   // (TREE_FORGE_FLOOR_SHARE)
+    return (d + glow)*uEm[9].w*uEm[16].x;
+  }
+  float sky = clamp(N.y*.5 + .5, 0., 1.), nv = clamp(dot(N, V), 0., 1.);
+  vec3 irr = emHemi(N.y) + uEm[4].rgb + uEm[8].rgb*sky*sky*mix(1., uEm[8].w, sh), k = emScatter(nv, .85), cube = emCube(N.y);
+  if(emAdj()){ vec3 s = emShade(N, sh); irr *= s; cube *= s; }
+  vec3 ind = A/EMPI*irr + A*k.z*cube;
+  if(uEmM > 3.5 && uEmM < 4.5) ind *= uEm[0].w;   // the rock skin's own share of the sky light (rockShaders.ts uRockSkyFill)
+  vec3 lit = emRaise(direct + ind, emFloor(A, N, ndl, uEm[1].w, 1.)) + k.x*emCube(reflect(-V, N).y) + k.y*cube;
+  if(emAdj() && uEmM > .5) lit *= mix(1., uEm[21].w, smoothstep(.3, .55, min(A.r, min(A.g, A.b))));   // (pale ground, rock and props: snow)
+  return (uEmM > 4.5 && uEm[17].x > .5 ? mix(lit, emSnow(lit, ind, A, N, V, sh), loose) : lit)*uEm[16].x;
+}
+// the same light on anything that is not scenery (its uEmM is 0: the light of a prop)
+vec3 emProp(vec3 A, vec3 N, vec3 V, float sh){ return emberLit(A, A, N, N, V, sh, 0.); }
+// a light of the game's (a spell's, a flash's) beside Ember's: as bright on the screen through Ember's exposure as through the game's
+float emAdd(){ return .9*.6/uEm[5].w; }
+// Ember's display: three's ACESFilmic (Hill's fit, 1/.6 before it) at its exposure, NeverBlack's dark lift, the sRGB curve
+vec3 emberShow(vec3 c){
+  c *= uEm[5].w;
+  if(emAdj()){ float w = uEm[23].z; c *= vec3(1. + .25*w, 1., 1. - .25*w); }
+  if(uEm[7].w > .5){
+    c = mat3(.59719, .07600, .02840, .35458, .90834, .13383, .04823, .01566, .83777)*(c/.6);
+    c = (c*(c + .0245786) - .000090537)/(c*(.983729*c + .4329510) + .238081);
+    c = mat3(1.60475, -.10208, -.00327, -.53108, 1.10813, -.07276, -.07367, -.00605, 1.07602)*c;
+  }
+  c = clamp(c, 0., 1.); vec3 q = 1. - c; c += uEm[6].w*.03*q*q*q*q;
+  c = mix(1.055*pow(c, vec3(1./2.4)) - .055, c*12.92, lessThanEqual(c, vec3(.0031308)));
+  if(emAdj()){ c = (c - .5)*uEm[23].x + .5; c = clamp(mix(vec3(dot(c, EMW)), c, uEm[23].y), 0., 1.); }
+  return c;
+}
+vec3 emberTex(vec3 c){ return mix(pow((c + .055)/1.055, vec3(2.4)), c/12.92, lessThanEqual(c, vec3(.04045))); }
+`;
+
 /* ================= GL: tiny WebGL2 engine (math, geometry builder, renderer) ================= */
 const M4 = {
   I() { const m = new Float32Array(16); m[0] = m[5] = m[10] = m[15] = 1; return m; },
@@ -77816,7 +78119,18 @@ vec3 finishK(vec3 col, vec3 W, float fk){   // (fk: how much of the fog; the tre
   col = mix(col*vec3(.86,.93,1.12), col*vec3(1.06,1.0,.9), smoothstep(.15,.75,lum));
   return mix(vec3(lum), col, 1.06);
 }
-vec3 finish(vec3 col, vec3 W){ return finishK(col, W, 1.); }`;
+vec3 finish(vec3 col, vec3 W){ return finishK(col, W, 1.); }
+${EMBER_GLSL}
+// the light of the spells and flashes near a point (lightAt's point lights alone)
+vec3 pointAt(vec3 n, vec3 W){ vec3 light = vec3(0.); for(int i=0;i<6;i++){ if(i>=uNPL) break; vec3 d=uPL[i].xyz-W; float l=length(d); float a=clamp(1.-l/uPL[i].w,0.,1.); a*=a; light += uPLc[i]*a*(.35+.65*max(dot(n,d/l),0.)); } return light; }
+// on a map made in Ember: how much sun reaches here (shadowAt without its floor: Ember has its own), and everything's light
+float emVis(float sh){ return uShK.x < .999 ? clamp((sh - uShK.x)/(1. - uShK.x), 0., 1.) : 1.; }
+vec3 emSurf(vec3 A, vec3 n, vec3 V, vec3 W, float sh){ return emProp(A, n, V, emVis(sh)) + A*pointAt(n, W)*emAdd(); }
+// iX.y: 1 the ground, 0 scenery, -1 a unit or foe, -2 one of ours; a quarter more for a wall or tower drawn as one, -.25 a fallen foe
+bool emChar(float y){ return y < -.5 ? fract(-y) < .1 : y < -.1; }
+float emUnits(float y){ return emChar(y) ? uEm[19].z : 1.; }   // the units' own adjustment: all their light alike, not what glows
+float emFeet(float y, float k){ return emChar(y) && y < -.5 ? mix(1., k, uEm[19].w) : 1.; }   // the shade where a character stands: it only darkens
+vec3 finU(vec3 col, vec3 W){ return emOn() ? emberShow(col) : finish(col, W); }`;
 const FS_LIT = `#version 300 es
 precision highp float; precision highp sampler2DShadow;
 in vec3 vNor, vCol, vW, vOP, vON; in vec4 vL; in float vEm; flat in float vMat, vMatP;
@@ -78122,9 +78436,10 @@ void main(){
     if(hw > 0. && abs(det) > 1e-12) n = normalize(abs(det)*n - sign(det)*(hx*r1 + hy*r2));
   }
   float sh = uShadowOn>.5 ? shadowAt(vL) : 1.;
+  bool EM = emOn(); float ek = EM ? emAdd() : 1.;
   vec3 light = lightAt(n, vW, sh, 0.);
   // units (towers, creeps) get a soft fill in the key light's colour from the viewer's side, so they read at night
-  if(vX.y < -.5 && uFill > 0.){ vec3 Vf = normalize(vec3(uCam.x - vW.x, (uCam.y - vW.y)*.45, uCam.z - vW.z)); light += uSunCol*uFill*(.3 + .7*max(dot(n, Vf), 0.)); }
+  if(vX.y < -.5 && uFill > 0. && !EM){ vec3 Vf = normalize(vec3(uCam.x - vW.x, (uCam.y - vW.y)*.45, uCam.z - vW.z)); light += uSunCol*uFill*(.3 + .7*max(dot(n, Vf), 0.)); }
   if(uGPOn>.5 && uGPS.x>.5 && vX.y<.5){
     // on a painted map that asks for it, what stands on the painting takes the light painted under it: the trees'
     // shadows darken a tower, a sunny patch lifts it, and a foe in the dark wood is only a shape until it steps out
@@ -78134,7 +78449,9 @@ void main(){
   }
   vec3 V = normalize(uCam-vW); float rim = pow(1.-max(dot(n,V),0.), 3.); float own = 0.;
   // rim light in the key light's colour; partly independent of albedo so dark units still catch a cold moonlit edge
-  vec3 col = base*light + rim*uSunCol*uRim*mix(.45, 1., sh)*(base*2. + .035*step(.5, uRim));
+  if(EM && UQ) base = max(mix(vec3(dot(base, vec3(.3, .59, .11))), base, 1.14 + (vX.y < -1.5 ? .06*uOwn : 0.)), 0.);   // (the units' little more colour, on their own colour: on the lit one, as below, it would colour the light)
+  vec3 emL = EM ? emSurf(base, n, V, vW, sh) : vec3(0.);   // (on a map made in Ember: its light, as on everything)
+  vec3 col = EM ? emL : base*light + rim*uSunCol*uRim*mix(.45, 1., sh)*(base*2. + .035*step(.5, uRim));
   if(UQ){
     /* a unit on Medium or High, lit the way a hero is in a painted top-down game: its material's own roughness and
        metal (a sharp glint and the sky in polished plate, a broad sheen on leather, none on wool), a key light from the
@@ -78150,10 +78467,11 @@ void main(){
     vec3 Lk = normalize(-uCamR*.62 + vec3(0., .85, 0.) + V*.55), kc = mix(uSunCol, vec3(dot(uSunCol, vec3(.33))), .35)*.34;
     float ndlk = dot(n, Lk), kd = smoothstep(-.2, .8, ndlk);
     vec3 spec = vec3(0.);
-    for(int i = 0; i < 2; i++){   // the sun, then the key
+    for(int i = 0; i < 2; i++){   // the sun, then the key (on a map made in Ember the sun alone)
+      if(EM && i == 1) break;
       vec3 Ld = i == 0 ? uSunDir : Lk; vec3 Hh = normalize(Ld + V); float ndh = max(dot(n, Hh), 0.), dd = ndh*ndh*(a2 - 1.) + 1.;
       vec3 Fs = F0 + (1. - F0)*pow(1. - max(dot(Hh, V), 0.), 5.);
-      spec += (i == 0 ? uSunCol*mix(.12, 1., sh) : kc*1.6)*min(a2/(3.14159*dd*dd), 40.)*Fs*max(dot(n, Ld), 0.)*.25;
+      spec += (i == 0 ? (EM ? uEm[1].rgb*emVis(sh)*uEm[16].x*met : uSunCol*mix(.12, 1., sh)) : kc*1.6)*min(a2/(3.14159*dd*dd), 40.)*Fs*max(dot(n, Ld), 0.)*.25;
     }
     vec3 Fv = F0 + (1. - F0)*pow(1. - ndv, 5.)*(1. - rough);
     vec3 Rr = reflect(-V, n), env = mix(uGnd*1.2, uSky*1.8 + uSunCol*.1, smoothstep(-.3, .7, Rr.y));
@@ -78161,25 +78479,33 @@ void main(){
     // and bright at the head and shoulders, on the diffuse light only (metal's glint and the glows keep theirs), and a
     // deeper contact shadow where they stand
     own = vX.y < -1.5 ? uOwn : 0.;
+    if(EM){   // Ember's light; the texture's own crevices, and what polished metal mirrors, are the model's
+      float cv = min(1., mix(.75, 1., smoothstep(.55, 1.2, hgt))/mix(.75, 1., smoothstep(.55, 1.2, 1.)));
+      col = emL*cv*(1. - met*.6) + spec*uGlint.x + (emHemi(Rr.y) + uEm[4].rgb)/EMPI*uEm[16].x*Fv*(1. - rough)*cv*.75*met;
+      col *= emFeet(vX.y, mix(.5, 1., smoothstep(.0, .5, vW.y)));   // (as ao has it)
+    } else
     col = base*(light + kc*kd)*ao*(1. - met*.6) + spec*uGlint.x + env*Fv*(1. - rough)*ao*(.3 + .45*met);
-    if(uGlint.z > 0.) col += uSunCol*pow(max(dot(n, normalize(uSunDir + V)), 0.), 90.)*uGlint.z*sh*(.25 + .75*met)*(1. - rough*.6);   // a sharp sun glint
-    if(uGlint.w > 0.) col += env*pow(1. - ndv, 4.)*uGlint.w*.6*ao;   // the sky caught at grazing edges
+    if(uGlint.z > 0. && !EM) col += uSunCol*pow(max(dot(n, normalize(uSunDir + V)), 0.), 90.)*uGlint.z*sh*(.25 + .75*met)*(1. - rough*.6);   // a sharp sun glint
+    if(uGlint.w > 0. && !EM) col += env*pow(1. - ndv, 4.)*uGlint.w*.6*ao;   // the sky caught at grazing edges
     float rimE = pow(1. - ndv, 2.4)*smoothstep(-.35, .8, n.y);
-    col += rimE*(uSunCol*.28 + uSky*.7)*(base*1.6 + .045)*(.55 + uRim*2.2)*mix(.55, 1., sh);
+    if(EM) col *= 1. + rimE*(.5 + uRim*1.4);   // (the rim in the light that falls there)
+    else col += rimE*(uSunCol*.28 + uSky*.7)*(base*1.6 + .045)*(.55 + uRim*2.2)*mix(.55, 1., sh);
     col *= 1. - .38*smoothstep(.8, .98, 1. - ndv)*smoothstep(.5, -.4, n.y);
-    float cl = dot(col, vec3(.3, .59, .11)); col = max(mix(vec3(cl), col, 1.14 + .06*own), 0.);   // a little more colour: units read as painted, the ground as ground
-  } else if(metal > .5){ vec3 R = reflect(-V, n); col += (uSunCol*pow(max(dot(R, uSunDir), 0.), 18./max(uGlint.y, .2))*.55*sh + uSky*.12*max(n.y, 0.))*uGlint.x; }
+    if(!EM){ float cl = dot(col, vec3(.3, .59, .11)); col = max(mix(vec3(cl), col, 1.14 + .06*own), 0.); }   // a little more colour: units read as painted, the ground as ground
+  } else if(metal > .5){ vec3 R = reflect(-V, n); col += ek*(uSunCol*pow(max(dot(R, uSunDir), 0.), 18./max(uGlint.y, .2))*.55*sh + uSky*.12*max(n.y, 0.))*uGlint.x; }
   else if(mtl > 0.){ vec3 R = reflect(-V, n); vec3 tn = mix(vec3(1.), base/max(max(base.r, max(base.g, base.b)), .02), .65);
-    col += tn*mtl*(uSunCol*(pow(max(dot(R, uSunDir), 0.), 22./max(uGlint.y, .2))*.75 + pow(max(dot(R, uSunDir), 0.), 4.)*.08)*mix(.2, 1., sh) + uSky*.1*max(R.y, 0.))*uGlint.x; }
+    col += ek*tn*mtl*(uSunCol*(pow(max(dot(R, uSunDir), 0.), 22./max(uGlint.y, .2))*.75 + pow(max(dot(R, uSunDir), 0.), 4.)*.08)*mix(.2, 1., sh) + uSky*.1*max(R.y, 0.))*uGlint.x; }
   if(uBack.a > 0. && vX.y < .5){ float bf = pow(1. - max(dot(n, V), 0.), 2.2)*max(dot(n, uBackD) + .25, 0.); col += uBack.rgb*bf*(base*1.5 + .04)*mix(.6, 1., sh); }   // the back light's rim
-  if(uURim.x > 0. && vX.y < -1.5) col += unitBackRim(n, V, base, sh);   // our units' back rim in the map's light
+  if(uURim.x > 0. && vX.y < -1.5) col += unitBackRim(n, V, base, sh)*ek;   // our units' back rim in the map's light
   col *= moodOf(n, smoothstep(-.12, .55, dot(n, uSunDir))*sh, vX.y < .5 ? 1. : uMoodE);   // the map's mood (models whole, the ground its share)
-  col = mix(col, base*2.6, vEm);
-  col = col*vTint.rgb + vTint.a * vTint.rgb / max(1., max(vTint.r, max(vTint.g, vTint.b)));   // emission takes the tint's hue (white for a plain hit flash)
-  vec3 fc = finish(col, vW);
+  if(!EM) col = mix(col, base*2.6, vEm);
+  vec3 flash = vTint.a * vTint.rgb / max(1., max(vTint.r, max(vTint.g, vTint.b)));
+  col = col*vTint.rgb*(EM ? emUnits(vX.y) : 1.) + flash*ek;   // emission takes the tint's hue (white for a plain hit flash)
+  vec3 fc = finU(col, vW);
+  if(EM && vEm > 0.) fc = mix(fc, finish(base*2.6*vTint.rgb + flash, vW), vEm);   // (what glows of itself, shown as the game always shows it)
   // our own units: the gradient up the body, laid on after the tone curve so it reads on bright colours too (a white robe
   // darkens toward the feet as a sculpt's does); the glows are left as they are
-  if(own > 0.) fc *= mix(1., mix(uOwnK.x, uOwnK.y, smoothstep(uOwnK.z, uOwnK.w, vW.y)), own*(1. - vEm));
+  if(own > 0. && !EM) fc *= mix(1., mix(uOwnK.x, uOwnK.y, smoothstep(uOwnK.z, uOwnK.w, vW.y)), own*(1. - vEm));
   if(uBgOn>.5 && vX.y>.5){
     // the ground melts into the painted backdrop past the edge of the clearing (ragged, not a straight line)
     vec2 d2 = max(max(uFR.xy - vW.xz, vW.xz - uFR.zw), 0.);
@@ -78297,13 +78623,19 @@ uniform sampler2D uGPT; uniform float uGPOn; uniform vec4 uGP; uniform vec2 uGPS
 out vec4 o;
 ${LIGHT_GLSL}
 void main(){
-  vec3 n = normalize(vNor); if(!gl_FrontFacing) n = -n;
+  bool EM = emOn();
+  bool emLeaf = uEmM > 1.5 && uEmM < 2.5, emCrown = emLeaf && uEm[15].w < .5;
+  vec3 n = normalize(vNor); vec3 n0 = n; if(!gl_FrontFacing && !emCrown) n = -n;   // (under Tree Forge's light a leaf carries its crown's normal, whichever side is seen)
   vec4 tx4 = texture(uTex, vUV); vec3 tx = pow(tx4.rgb, vec3(2.2));
-  if(vEm < -.5 && vEm > -2.5 && tx4.a < .5) discard;   // (a 3D battlefield's alpha-cut cards: tree leaves, scene3d.js; its other textures are opaque)
+  if(vEm < -.5 && vEm > -2.5 && uEmM < 4.5 && tx4.a < (emLeaf ? .45 : .5)) discard;   // (a 3D battlefield's alpha-cut cards: tree leaves, scene3d.js; its other textures are opaque)
   vec3 base = tx*vCol;
   float sh = uShadowOn>.5 ? shadowAt(vL) : 1.;
   vec3 V = normalize(uCam - vW);
   float h = clamp(vOP.y, 0., 1.);   // the model stands 0..1 tall in its own space
+  if(vEm < -.5 && uEmM > .5){   // a map made in Ember (emberlight.js): its scenery in Ember's light, to the screen; its shadows have no floor but Ember's
+    vec3 et = emberTex(tx4.rgb);
+    o = vec4(emberShow(emberLit(et*vCol, et, n, n0, V, emVis(sh), clamp(tx4.a*2. - 1., 0., 1.)) + et*vCol*pointAt(n, vW)*emAdd()), vX.x); return;
+  }
   if(vEm < -.5){   // scenery (a mesh's ext.x -1: a 3D battlefield, scene3d.js): the engine's own light, so cast shadows fall on it at full strength; none of the units' stylising
     if(vEm < -2.5){ o = vec4(finish(base*mix(uShK.x, 1., sh), vW), vX.x); return; }   // (ext.x -3: a floor that carries its own baked light: only the units' shadows are laid on it)
     vec3 c = base*lightAt(n, vW, sh, 0.)*moodOf(n, smoothstep(-.12, .55, dot(n, uSunDir))*sh, uMoodE);
@@ -78321,9 +78653,9 @@ void main(){
   if(uOwn > .5){   // (the shared look: vibrance, and deeper lows, so every sculpt keeps its shading as the Briarwardens' does)
     float mx = max(base.r, max(base.g, base.b)), sat = (mx - min(base.r, min(base.g, base.b)))/max(mx, 1e-3);
     base = max(mix(vec3(tl), base, mix(1.32, 1.04, smoothstep(.25, .7, sat))), 0.);
-    base *= pow(clamp(tl/.1, .05, 4.), .14);
+    if(!EM) base *= pow(clamp(tl/.1, .05, 4.), .14);
   } else base = max(mix(vec3(tl), base, 1.3), 0.);
-  base = base*1.25*(1. - vX.w) + .02*vec3(.9, 1., .8);   // (iX.w: a unit's own trim, for a light texture the boost would blow out)
+  if(!EM) base = base*1.25*(1. - vX.w) + .02*vec3(.9, 1., .8);   // (iX.w: a unit's own trim, for a light texture the boost would blow out)
   base = max(mix(vec3(dot(base, vec3(.3, .59, .11))), base, uSheet.w), 0.);
   // the sun, wrapped: light reaches round to the far side, so forms stay soft and painted
   float ndl = dot(n, uSunDir), wrap = clamp((ndl + uSheet.y)/(1. + uSheet.y), 0., 1.);
@@ -78338,25 +78670,27 @@ void main(){
   if(uGPOn>.5 && uGPS.x>.5){ vec2 pu = clamp((vW.xz - uGP.xy)*uGP.zw, 0., 1.); float pl = dot(textureLod(uGPT, pu, 4.5).rgb, vec3(.3,.59,.11)); light *= clamp(pow(pl/uGPS.y, .85), .25, 1.3); }
   // dark feet, bright head and shoulders: the eye goes up the body to the face
   float grad = mix(.62, 1.18, smoothstep(.02, .85, h));
-  vec3 col = base*light*grad;
+  vec3 col = EM ? emSurf(base, n, V, vW, sh) : base*light*grad;   // (on a map made in Ember: its light, as on everything)
   // a broad soft sheen (the leather and leaves), never a sharp glint
-  vec3 Hh = normalize(Lk + V); col += base*pow(max(dot(n, Hh), 0.), 10./max(uGlint.y*uGlint.y, .05))*.35*key*uGlint.x;
+  vec3 Hh = normalize(Lk + V); if(!EM) col += base*pow(max(dot(n, Hh), 0.), 10./max(uGlint.y*uGlint.y, .05))*.35*key*uGlint.x;
   // the rim: its upper edges catch a cool sky light and warm sun, which lifts it off the grass
   float ndv = max(dot(n, V), 0.), fr = 1. - ndv;
   float rim = pow(fr, 2.6)*smoothstep(-.3, .7, n.y);
-  col += rim*(uSky*.9 + uSunCol*.35)*(base*1.4 + .06)*(1.1 + uRim*2.5)*mix(.65, 1., sh);
+  if(EM) col *= 1. + rim*(.6 + uRim*1.4);   // (the rim in the light that falls there)
+  else col += rim*(uSky*.9 + uSunCol*.35)*(base*1.4 + .06)*(1.1 + uRim*2.5)*mix(.65, 1., sh);
   // the Light Lab's extras (all off by default): a sharp sun glint on the texture's bright, polished parts, the sky at its
   // grazing edges, a back light's rim
-  if(uGlint.z > 0.){ vec3 Hs = normalize(uSunDir + V); col += uSunCol*pow(max(dot(n, Hs), 0.), 70./max(uGlint.y, .2))*uGlint.z*sh*smoothstep(.15, .6, tl)*1.5; }
-  if(uGlint.w > 0.) col += pow(fr, 4.)*mix(uGnd, uSky*1.4, smoothstep(-.3, .7, reflect(-V, n).y))*uGlint.w*.5;
+  if(uGlint.z > 0. && !EM){ vec3 Hs = normalize(uSunDir + V); col += uSunCol*pow(max(dot(n, Hs), 0.), 70./max(uGlint.y, .2))*uGlint.z*sh*smoothstep(.15, .6, tl)*1.5; }
+  if(uGlint.w > 0. && !EM) col += pow(fr, 4.)*mix(uGnd, uSky*1.4, smoothstep(-.3, .7, reflect(-V, n).y))*uGlint.w*.5;
   if(uBack.a > 0.) col += uBack.rgb*pow(fr, 2.2)*max(dot(n, uBackD) + .25, 0.)*(base*1.5 + .04)*mix(.6, 1., sh);
   // and a soft dark contour on the edges turned down and away, so the silhouette holds against a light ground
   col *= 1. - .32*smoothstep(.62, .95, fr)*smoothstep(.45, -.5, n.y);
-  col *= mix(.72, 1., smoothstep(0., .12, h));   // contact: the boots sink into their shadow
+  float feet = mix(.72, 1., smoothstep(0., .12, h)); col *= EM ? emFeet(vX.y, feet) : feet;   // contact: the boots sink into their shadow
   vec3 mood = moodOf(n, sun, 1.); col *= mood;   // the map's mood
-  if(uURim.x > 0. && vX.y < -1.5) col += unitBackRim(n, V, base, sh);   // our units' back rim in the map's light (LIGHT_GLSL)
+  float ek = EM ? emAdd() : 1.;   // (what the game adds to the light, through Ember's exposure)
+  if(uURim.x > 0. && vX.y < -1.5) col += unitBackRim(n, V, base, sh)*ek;   // our units' back rim in the map's light (LIGHT_GLSL)
   // the emissive group (the eyes) stays bright: above the light, and brighter at the higher tiers
-  col = mix(col, vCol*(3. + vX.z*3.), max(vEm, 0.));
+  if(!EM) col = mix(col, vCol*(3. + vX.z*3.), max(vEm, 0.));
   // a glowing blade (a mesh's triangles marked ext -2 pink, -3 red: Maren Vey's twin blades, unitmodels_maren.js): the painted
   // blade as the owner's asset is, its texture lit (the bevel's facets catch the light differently, the etching shows, a
   // sharper glint than cloth), drawn a little toward its own hue; then its own light over that, after the tone curve: a
@@ -78370,10 +78704,10 @@ void main(){
     float rune = smoothstep(.3, .6, bl)*smoothstep(.55, .25, (bmx - bmn)/max(bmx, .01));
     float shim = .88 + .12*sin(uTime*6.5 - vOP.z*38. + vOP.x*20.);
     vec3 pb = mix(base, hue*(.3 + .9*bl), red ? .85 : .3);
-    vec3 lit = (pb*light*grad)*mood + mix(pb, vec3(1., .8, .95), .4)*pow(max(dot(n, Hh), 0.), 28.)*.8*key;
+    vec3 lit = EM ? emSurf(pb, n, V, vW, sh)*emUnits(vX.y) : (pb*light*grad)*mood + mix(pb, vec3(1., .8, .95), .4)*pow(max(dot(n, Hh), 0.), 28.)*.8*key;
     float facet = .45 + .55*abs(dot(n, V));
     float fa = clamp(((red ? -3. : -2.) - vEm)/.4, 0., 1.), core = (1. - fa)*(1. - fa);   // (how far along the blade: 0 at its base by the grip; owner: "a lighter light coming from the base of each end")
-    vec3 fb = finish(lit, vW) + (hue*(.3 + .35*vX.z + .25*core)*facet + mix(hue, vec3(1., .72, .94), .5)*rune*(.3 + .35*vX.z))*shim
+    vec3 fb = finU(lit, vW) + (hue*(.3 + .35*vX.z + .25*core)*facet + mix(hue, vec3(1., .72, .94), .5)*rune*(.3 + .35*vX.z))*shim
             + mix(hue, red ? vec3(1., .8, .72) : vec3(1., .9, .96), .55)*core*(.45 + .35*vX.z)*shim;   // (the white-hot light at each blade's base, fading toward the point)
     o = vec4(fb, vX.x); return;
   }
@@ -78381,9 +78715,14 @@ void main(){
   // glow in their own colour, brighter by the instance's glow (vX.z); the steel round them is lit as usual
   float rk = 0.;
   if(vEm < -.5){ float mx = max(tx.r, max(tx.g, tx.b)), mn = min(tx.r, min(tx.g, tx.b)); float lo = vEm < -3.5 ? .4 : .16; rk = smoothstep(.12, .3, mx - mn)*smoothstep(lo, lo + .24, mx)*smoothstep(.16, .3, tx.g/max(tx.r, .01))*step(tx.b, tx.g);   // (orange to gold only: not a red fuller or leather)
-    col = mix(col, tx/max(mx, .02)*(1.4 + 2.6*vX.z), rk); }
-  col = col*vTint.rgb + vTint.a*vTint.rgb/max(1., max(vTint.r, max(vTint.g, vTint.b)));
-  vec3 fc = finish(col, vW);
+    if(!EM) col = mix(col, tx/max(mx, .02)*(1.4 + 2.6*vX.z), rk); }
+  vec3 flash = vTint.a*vTint.rgb/max(1., max(vTint.r, max(vTint.g, vTint.b)));
+  col = col*vTint.rgb*(EM ? emUnits(vX.y) : 1.) + flash*ek;
+  vec3 fc = finU(col, vW);
+  if(EM && max(vEm, rk) > 0.){   // what glows of itself, shown as the game always shows it
+    if(rk > 0.) fc = mix(fc, finish(tx/max(max(tx.r, max(tx.g, tx.b)), .02)*(1.4 + 2.6*vX.z)*vTint.rgb + flash, vW), rk);
+    fc = mix(fc, finish(vCol*(3. + vX.z*3.)*vTint.rgb + flash, vW), max(vEm, 0.));
+  }
   fc = mix(fc, max(fc, vCol*(.75 + .25*vX.z)), max(vEm, 0.));
   if(rk > 0.) fc = mix(fc, max(fc, tx/max(max(tx.r, max(tx.g, tx.b)), .02)*(.8 + .2*vX.z)), rk);   // (the eyes keep their green through the tone curve)
   if(uGPOn > .5 && vX.y < .5) fc = mix(fc, dot(fc, vec3(.2126, .7152, .0722))*uGrade.rgb, uGrade.a*.6);   // (on a painted map: its grade, a little lighter on the units so they read)
@@ -78939,8 +79278,9 @@ void main(){
   vW = uRect.xy + vUV * uRect.zw;
   gl_Position = uVP * vec4(bendW(vec3(vW.x, 0., vW.y)), 1.);
 }`;
+const ONE4 = [1, 1, 1, 1];
 const FS_FOG = `#version 300 es
-precision highp float; in vec2 vUV; in vec2 vW; uniform sampler2D uFog; uniform float uTime, uNoise, uAmount; uniform vec2 uDrift; out vec4 o;
+precision highp float; in vec2 vUV; in vec2 vW; uniform sampler2D uFog; uniform float uTime, uNoise, uAmount; uniform vec2 uDrift; uniform vec4 uTint; out vec4 o;   // (uTint: a colour and how much of the fog, the lighting panel's; 1 as it is)
 uniform vec4 uClear; uniform vec2 uClearK;   // (the field kept clear: world box x0 z0 x1 z1; K.x the soft margin past it (0: none), K.y how thick the fog grows past that, toward the painting's edges)
 ${NOISE_GLSL}
 void main(){
@@ -78954,7 +79294,7 @@ void main(){
     fa = max(fa, uClearK.y * smoothstep(uClearK.x, uClearK.x * 4., d)) * smoothstep(0., uClearK.x, d);
   }
   float a = clamp(fa * mix(1. - uAmount, 1. + uAmount, n), 0., 1.);
-  o = vec4(f.rgb, a);
+  o = vec4(f.rgb*uTint.rgb, clamp(a*uTint.a, 0., 1.));
 }`;
 
 /* ---- renderer ---- */
@@ -79033,7 +79373,7 @@ function createRenderer(canvas, opt = {}) {
       for (const it of its) {
         const o = k * IF; instData.set(it.m, o); const t = it.tint || ONE_TINT;
         instData[o + 16] = t[0]; instData[o + 17] = t[1]; instData[o + 18] = t[2]; instData[o + 19] = t[3];
-        instData[o + 20] = it.alpha == null ? 1 : it.alpha; instData[o + 21] = it.ground ? 1 : it.unit ? -(+it.unit) : 0; instData[o + 22] = it.sec ? it.sec[0] : 0; instData[o + 23] = it.sec ? it.sec[1] : 0; k++;
+        instData[o + 20] = it.alpha == null ? 1 : it.alpha; instData[o + 21] = it.ground ? 1 : it.unit ? -(+it.unit) - (it.bld ? .25 : 0) : it.body ? -.25 : 0; instData[o + 22] = it.sec ? it.sec[0] : 0; instData[o + 23] = it.sec ? it.sec[1] : 0; k++;
       }
       out.push([mesh, start, its.length, its]);
     }
@@ -79075,7 +79415,7 @@ function createRenderer(canvas, opt = {}) {
       for (let c = 0; c < 4; c++) for (const it of g.c[c]) {
         const o = k * IF; instData.set(it.m, o); const t = it.tint || ONE_TINT;
         instData[o + 16] = t[0]; instData[o + 17] = t[1]; instData[o + 18] = t[2]; instData[o + 19] = t[3];
-        instData[o + 20] = it.alpha == null ? 1 : it.alpha; instData[o + 21] = it.ground ? 1 : it.unit ? -(+it.unit) : 0; instData[o + 22] = it.sec ? it.sec[0] : 0; instData[o + 23] = it.sec ? it.sec[1] : 0; k++;
+        instData[o + 20] = it.alpha == null ? 1 : it.alpha; instData[o + 21] = it.ground ? 1 : it.unit ? -(+it.unit) - (it.bld ? .25 : 0) : it.body ? -.25 : 0; instData[o + 22] = it.sec ? it.sec[0] : 0; instData[o + 23] = it.sec ? it.sec[1] : 0; k++;
       }
     }
     for (let gi = FBN; gi < FBG.length; gi++) { const g = FBG[gi]; if (!g.mesh) break; g.mesh = null; for (const a of g.c) a.length = 0; }   // (let go of last frame's meshes)
@@ -79307,6 +79647,7 @@ function createRenderer(canvas, opt = {}) {
       if (u.uCookie) gl.uniform4fv(u.uCookie, this.cookie || COOKIE_OFF);
       if (u.uPLT) { const ps = this.psun; gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, ps ? ps.tex : blank); gl.uniform1i(u.uPLT, 14); gl.uniform4fv(u.uPLK, ps ? ps.k : PSUN_OFF); if (ps) gl.uniform4f(u.uPLR, ps.rect[0], ps.rect[1], 1 / ps.rect[2], 1 / ps.rect[3]); }   // (a painted field's sun and shade: view.js applyLight)   // (a map's canopy dapple: view.js applyLight)
       if (u.uTMo) gl.uniform1f(u.uTMo, this.tmo || 0);
+      if (u.uEm && u._em !== (this.ember || EMBER_OFF)) { u._em = this.ember || EMBER_OFF; gl.uniform4fv(u.uEm, u._em); }   // (a map made in Ember: emberlight.js. A new array each time it changes, so it is sent only then; uEmM is 0 but for the scenery, drawSculpted)
       if (u.uURim) gl.uniform2f(u.uURim, this.urim == null ? URIM_DEF : this.urim, 0);   // (our units' back rim)
       if (u.uGlint) gl.uniform4fv(u.uGlint, this.glintK || GLINTK_DEF);
       if (u.uSheet) gl.uniform4fv(u.uSheet, this.sheetLt || SHEETLT_DEF);   // (the unit sheet's stage light: gearpanel.js)
@@ -79448,6 +79789,7 @@ function createRenderer(canvas, opt = {}) {
             const af = gl.getExtension('EXT_texture_filter_anisotropic'); if (af) gl.texParameterf(gl.TEXTURE_2D, af.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(mesh.texWrap ? 8 : 4, gl.getParameter(af.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
           }
           gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, h.tex); gl.activeTexture(gl.TEXTURE0);
+          if (P.u.uEmM) gl.uniform1f(P.u.uEmM, this.ember && mesh.em || 0);
           gl.bindVertexArray(h.vao);
           if (mesh.bone) {   // a rigged model: each its own pose, one draw each
             gl.uniform1f(P.u.uSkinOn, 1);
@@ -79467,6 +79809,7 @@ function createRenderer(canvas, opt = {}) {
       gl.useProgram(FG.p); gl.uniformMatrix4fv(u.uVP, false, this.vp); gl.uniform3fv(u.uBend, this.bend);
       gl.uniform4f(u.uRect, f.rect[0], f.rect[1], f.rect[2], f.rect[3]); gl.uniform1f(u.uTime, this.time);
       gl.uniform2f(u.uDrift, f.drift[0], f.drift[1]); gl.uniform1f(u.uNoise, f.noise); gl.uniform1f(u.uAmount, f.amount);
+      gl.uniform4fv(u.uTint, f.tint || ONE4);
       const cb = f.clear || [0, 0, 0, 0, 0, 0]; gl.uniform4f(u.uClear, cb[0], cb[1], cb[2], cb[3]); gl.uniform2f(u.uClearK, cb[4] || 0, cb[5] || 0);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, f.tex); gl.uniform1i(u.uFog, 0);
       gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.disable(gl.DEPTH_TEST);
@@ -85344,16 +85687,17 @@ const scene3dData = C => { let D = null; try { D = (0, eval)('typeof ' + C.data 
   return D; };
 const S3W = { by: {}, prog: null, bad: false, hooked: false };   // the water pass: each scene's water, by its map (a map's scenery is built once and kept: view.js THENV)
 function scene3dBuild(C) {
-  const D = scene3dData(C), S = D.fit.S, DX = D.fit.DX, DZ = D.fit.DZ, RE = C.re, K_ = C.K;
+  const D = scene3dData(C), S = D.fit.S, DX = D.fit.DX, DZ = D.fit.DZ, RE = C.re, K_ = C.K, EM = !!D.lighting;   // (EM: lit by Ember's equations, emberlight.js: its colours as they are, no shade or brightness of the game's)
   const b64 = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u.buffer; };
   // each mesh once, unpacked
   const MS = D.meshes.map(m => {
     const q = new Int16Array(b64(m.pos)), n8 = new Int8Array(b64(m.nor)), uv = new Float32Array(b64(m.uv)), idx = m.nv > 65535 ? new Uint32Array(b64(m.idx)) : new Uint16Array(b64(m.idx)), P = new Float32Array(m.nv * 3);
     for (let i = 0; i < m.nv; i++) for (let e = 0; e < 3; e++) P[i * 3 + e] = m.min[e] + (q[i * 3 + e] + 32768) / 65535 * (m.max[e] - m.min[e]);
-    return { m, P, n8, uv, idx, vc: m.vc ? new Uint8Array(b64(m.vc)) : null, glow: m.glow ? new Uint8Array(b64(m.glow)) : null };
+    return { m, P, n8, uv, idx, vc: m.vc16 ? Float32Array.from(new Uint16Array(b64(m.vc16)), v => v / 65535 * m.vcK * 255) : m.vc ? new Uint8Array(b64(m.vc)) : null,   // (vc16: colours above 1, in the same 0..255 = 0..1 units)
+      glow: m.glow ? new Uint8Array(b64(m.glow)) : null };
   });
   const FB = D.floor || null;   // the owner's own lighting baked onto the floor (tools/make_map3d.py BAKE): the floor is drawn with it, and the props cast no shadow of the game's on it (theirs are in it)
-  const key = m => m.img || 'flat', G_ = {}, floorOf = m => RE.floor.test(m.name), waterOf = m => !!RE.water && RE.water.test(m.name), bigOf = m => RE.big.test(m.name);
+  const kind = m => EM ? emberKind(m.name, m.mat) : 0, key = m => (m.img || 'flat') + (EM ? '|' + kind(m) : ''), G_ = {}, floorOf = m => RE.floor.test(m.name), waterOf = m => !!RE.water && RE.water.test(m.name), bigOf = m => RE.big.test(m.name);
   const small = m => !floorOf(m) && !waterOf(m) && !RE.keep.test(m.name), onField = o => { const x = o[4] * S + DX, z = o[12] * S + DZ; return x > -.4 && x < COLS + .4 && z > -.3 && z < ROWS + .6; };
   const SH = [];
   for (const o of D.objs) { const m = MS[o[0]].m; if (!bigOf(m)) continue; const sc = Math.hypot(o[1], o[5], o[9]) * S;
@@ -85366,16 +85710,16 @@ function scene3dBuild(C) {
   for (const o of D.objs) { const M = MS[o[0]], k = key(M.m); if (small(M.m) && onField(o)) continue;
     if (waterOf(M.m)) { const fall = RE.fall && RE.fall.test(M.m.name) ? 1 : 0;
       for (let t = 0; t < M.idx.length; t++) { const v = M.idx[t], x = M.P[v * 3], y = M.P[v * 3 + 1], z = M.P[v * 3 + 2], X = (o[1] * x + o[2] * y + o[3] * z + o[4]) * S + DX, Y = (o[5] * x + o[6] * y + o[7] * z + o[8]) * S, Z = (o[9] * x + o[10] * y + o[11] * z + o[12]) * S + DZ;
-        WAT.pos.push(X, Y, Z); WAT.k.push(fall); const c = M.vc; WAT.col.push(c ? c[v * 3] / 255 : .2, c ? c[v * 3 + 1] / 255 : .36, c ? c[v * 3 + 2] / 255 : .3, shadeAt(X, Z)); if (!fall) { WAT.c[0] += X; WAT.c[1] += Z; WAT.n++; } }
-      continue; } (G_[k] = G_[k] || { n: 0, objs: [], img: M.m.img, cut: M.m.cut != null }).n += M.idx.length; G_[k].objs.push(o); }
+        WAT.pos.push(X, Y, Z); WAT.k.push(fall); const c = M.vc; WAT.col.push(c ? c[v * 3] / 255 : .2, c ? c[v * 3 + 1] / 255 : .36, c ? c[v * 3 + 2] / 255 : .3, EM ? 1 : shadeAt(X, Z)); if (!fall) { WAT.c[0] += X; WAT.c[1] += Z; WAT.n++; } }
+      continue; } (G_[k] = G_[k] || { n: 0, objs: [], img: M.m.img, cut: M.m.cut != null, em: kind(M.m) }).n += M.idx.length; G_[k].objs.push(o); }
   if (WAT.n) { WAT.c[0] /= WAT.n; WAT.c[1] /= WAT.n; }
   const out = [];
   for (const k in G_) {
     const g = G_[k], n = g.n, pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), col = new Float32Array(n * 3), uv = new Float32Array(n * 2), ext = new Float32Array(n * 2); let w = 0, mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9], isFloor = false;
     for (const o of g.objs) {
-      const M = MS[o[0]], m = M.m, floor = floorOf(m), big = bigOf(m), tall = big && m.max[1] - m.min[1] > 6, sway = !m.img && !!RE.sway && RE.sway.test(m.name), K = kOf(m);
+      const M = MS[o[0]], m = M.m, floor = floorOf(m), big = bigOf(m), tall = big && m.max[1] - m.min[1] > 6, sway = !m.img && !!RE.sway && RE.sway.test(m.name), K = EM ? 1 : kOf(m);
       if (floor) isFloor = true;
-      const c = m.img ? [K, K, K] : [m.col[0] * K, m.col[1] * K, m.col[2] * K], vcol = M.vc, baked = floor && FB, GL = M.glow, gK = C.glow == null ? 1 : C.glow;
+      const c = EM && m.fac ? m.fac : m.img ? [K, K, K] : [m.col[0] * K, m.col[1] * K, m.col[2] * K], vcol = M.vc, baked = floor && FB, GL = M.glow, gK = C.glow == null ? 1 : C.glow;
       for (let t = 0; t < M.idx.length; t++, w++) {
         const v = M.idx[t], x = M.P[v * 3], y = M.P[v * 3 + 1], z = M.P[v * 3 + 2];
         let X = (o[1] * x + o[2] * y + o[3] * z + o[4]) * S + DX, Y = (o[5] * x + o[6] * y + o[7] * z + o[8]) * S, Z = (o[9] * x + o[10] * y + o[11] * z + o[12]) * S + DZ;
@@ -85388,16 +85732,16 @@ function scene3dBuild(C) {
         const nx = M.n8[v * 3] / 127, ny = M.n8[v * 3 + 1] / 127, nz = M.n8[v * 3 + 2] / 127; let a = o[1] * nx + o[2] * ny + o[3] * nz, b = o[5] * nx + o[6] * ny + o[7] * nz, c2 = o[9] * nx + o[10] * ny + o[11] * nz; const l = 1 / (Math.hypot(a, b, c2) || 1);
         nor[w * 3] = a * l; nor[w * 3 + 1] = b * l; nor[w * 3 + 2] = c2 * l;
         // (a great piece is not darkened by its own contact shade as the ground under it is; a tall tree: its trunk and roots in its own crown's shade, the crown's top in the sun)
-        const sd = big ? (tall ? .5 + .5 * Math.min(1, Math.max(0, (Y - .5) / 5)) : 1) * (.6 + .4 * shadeAt(X, Z)) : shadeAt(X, Z);
+        const sd = EM ? 1 : big ? (tall ? .5 + .5 * Math.min(1, Math.max(0, (Y - .5) / 5)) : 1) * (.6 + .4 * shadeAt(X, Z)) : shadeAt(X, Z);
         if (baked) { const kb = K_.bake == null ? 1 : K_.bake, k3 = kb.length ? kb : [kb, kb, kb]; col[w * 3] = k3[0]; col[w * 3 + 1] = k3[1]; col[w * 3 + 2] = k3[2]; }   // (a number, or [r, g, b]: a tint)
-        else if (vcol) { col[w * 3] = vcol[v * 3] / 255 * K * sd; col[w * 3 + 1] = vcol[v * 3 + 1] / 255 * K * sd; col[w * 3 + 2] = vcol[v * 3 + 2] / 255 * K * sd; } else { col[w * 3] = c[0] * sd; col[w * 3 + 1] = c[1] * sd; col[w * 3 + 2] = c[2] * sd; }
+        else if (vcol) { const f = EM && m.fac || [K, K, K]; col[w * 3] = vcol[v * 3] / 255 * f[0] * sd; col[w * 3 + 1] = vcol[v * 3 + 1] / 255 * f[1] * sd; col[w * 3 + 2] = vcol[v * 3 + 2] / 255 * f[2] * sd; } else { col[w * 3] = c[0] * sd; col[w * 3 + 1] = c[1] * sd; col[w * 3 + 2] = c[2] * sd; }
         if (baked) { ext[w * 2] = -3; uv[w * 2] = (X - FB.rect[0]) / FB.rect[2]; uv[w * 2 + 1] = (Z - FB.rect[1]) / FB.rect[3]; }   // (the baked floor: its picture laid flat over the ground; gl.js FS_STY ext.x -3)
         else { if (m.img) ext[w * 2] = -1 - (GL ? Math.min(.95, GL[v] / 255 * gK) : 0);   // (scenery: the plain engine light and full shadows; and how much it glows of itself: gl.js FS_STY ext.x -1 .. -2)
           uv[w * 2] = M.uv[v * 2]; uv[w * 2 + 1] = M.uv[v * 2 + 1]; }
         if (X < mn[0]) mn[0] = X; if (Y < mn[1]) mn[1] = Y; if (Z < mn[2]) mn[2] = Z; if (X > mx[0]) mx[0] = X; if (Y > mx[1]) mx[1] = Y; if (Z > mx[2]) mx[2] = Z;
       }
     }
-    const mesh = { pos, nor, col, ext, count: n, min: mn, max: mx, gl: new Map(), scene3d: k, cast: !isFloor && !FB && !g.cut };   // (alpha-cut cards, a tree's leaves: cut by their texture's alpha in gl.js FS_STY; they cast no square shadows)   // (everything but the floor casts a shadow: owner, of their own render, "shadows should be as they are here")
+    const mesh = { pos, nor, col, ext, count: n, min: mn, max: mx, gl: new Map(), scene3d: k, em: g.em, cast: !isFloor && !FB && !g.cut };   // (alpha-cut cards, a tree's leaves: cut by their texture's alpha in gl.js FS_STY; they cast no square shadows)   // (everything but the floor casts a shadow: owner, of their own render, "shadows should be as they are here")
     const src = isFloor && FB ? FB.tex : g.img && D.tex[g.img];
     if (src && typeof Image !== 'undefined') { const im = new Image(); im.decoding = 'async'; im.src = src; mesh.uv = uv; mesh.tex = im; if (isFloor && !FB) mesh.texWrap = 'mirror'; }   // (a floor's texture runs on past its edge mirrored, as the owner's scenes set it)
     out.push(mesh);
@@ -85429,12 +85773,12 @@ float wH(vec2 p, float t){ vec2 fl = vec2(.05, .3)*t*uWK.x; float h = wF(p*.9 - 
   if(uWK.y > 0.){ float d = length(p - uWK.zw); h += sin(d*5.2 - t*2.1)*uWK.y*exp(-d*.42)*(.6 + .4*sin(d*1.7 - t*.6)); }   // rings from the spring's middle, fading outward
   return h; }
 void main(){
-  float t = uTime; vec2 p = vW.xz; float sh = (uShadowOn > .5 ? shadowAt(vL) : 1.)*vCol.a;
+  bool EM = emOn(); float t = uTime; vec2 p = vW.xz; float sh0 = uShadowOn > .5 ? shadowAt(vL) : 1., sh = EM ? 1. : sh0*vCol.a;   // (on a map made in Ember the colours below are the water's own, and its light goes on at the end)
   vec3 V = normalize(uCam - vW);
   if(vK > .5){   // a fall: white water streaking down its face
     float st = wN(vec2(p.x*7., vW.y*2.5 + p.y*5. - t*3.2)), st2 = wN(vec2(p.x*15. + 3., vW.y*4. + p.y*8. - t*4.6));
     vec3 c = mix(vec3(.08, .3, .32), vec3(.6, .72, .72), smoothstep(.35, .9, st*.65 + st2*.45));
-    o = vec4(finish(c*(.35 + .65*sh), vW), 1.); return;
+    o = vec4(finU(EM ? emSurf(c, vec3(0., 1., 0.), V, vW, sh0) : c*(.35 + .65*sh), vW), 1.); return;
   }
   float e = .07, h0 = wH(p, t), hx = wH(p + vec2(e, 0.), t), hz = wH(p + vec2(0., e), t);
   vec3 n = normalize(vec3(-(hx - h0)/e*.045, 1., -(hz - h0)/e*.045));
@@ -85451,8 +85795,9 @@ void main(){
   float fr = (.1 + .75*pow(1. - max(dot(n, V), 0.), 3.))*uWM;   // (uWM: how much it mirrors; a shaded spring far less than an open brook)
   vec3 c = mix(body, env, fr);
   if(uWK.y > 0.){ float d = length(p - uWK.zw); c += vec3(.5, .8, .72)*smoothstep(.55, 1., sin(d*5.2 - t*2.1))*uWK.y*.22*exp(-d*.42)*sh; }   // the rings' crests catch the light
-  vec3 H = normalize(uSunDir + V); c += uSunCol*pow(max(dot(n, H), 0.), 900.)*.6*sh*uWM*uWM;   // (a shaded spring: hardly a glint; its rings tilt the surface enough to throw wide white patches otherwise)
-  o = vec4(finish(c, vW), 1.);
+  if(EM) c = emSurf(c, vec3(0., 1., 0.), V, vW, sh0);
+  vec3 H = normalize(uSunDir + V); c += (EM ? uEm[1].rgb*emVis(sh0)*uEm[16].x : uSunCol*sh)*pow(max(dot(n, H), 0.), 900.)*.6*uWM*uWM;   // (a shaded spring: hardly a glint; its rings tilt the surface enough to throw wide white patches otherwise)
+  o = vec4(finU(c, vW), 1.);
 }`;
 function scene3dWater(R) {
   const Q = typeof TH !== 'undefined' && TH && TH.is3d ? S3W.by[TH.is3d] : null; if (!Q || !Q.data.pos.length || S3W.bad) return;
@@ -85486,11 +85831,12 @@ function scene3dHook() {
    and ambient occlusion do the modelling. A map's own `light`, `mood`, `look` are laid over these. */
 const S3_LIGHT = { sun: '#fff0dc', sunI: 1.05, az: 128, el: 52, rim: .26, fill: .1, ground: 1, paint: 1, sky: '#b4c8d0', skyI: .62, gnd: '#5a7a4a', gndI: .32, fog: '#6f9690', fogNear: .9, fogFar: 2.1, woods: 0, lamps: 1, expo: 1, rays: 0, ray: '#ffe2a8', dap: .1, dapS: 4.4, dapV: .55, dapE: .2 };
 const S3_MOOD = { top: '#b8d0dc', topK: .08, key: '#fff0d0', keyK: .05, bounce: '#7cae4c', bounceK: .1, env: 0 };
-function scene3dLook(C) {
+function scene3dLook(C, ember) {
   const L = JSON.parse(JSON.stringify(LOOK_DEF.greatroot));
   Object.assign(L.fwd, { shFloor: .34, shSoft: 3.6, shQ: 1, back: '#d4e6ff', backI: .3 }, C.fwd || {});
   L.post.ao = { on: 1, strength: 1.0, radius: .55, bias: .03, power: 1.3, ground: .5 }; L.post.bloom = { on: 1, thr: .9, strength: .06, radius: 1.6 };
   L.post.tone = Object.assign({ on: 1, ev: -.05, contrast: 1.0, sat: .8, warm: 0, tint: 0 }, C.tone || {}); L.post.vig = { on: 1, str: .2, rad: .8, soft: .8 };
+  if (ember) { L.fwd.shFloor = 0; L.fwd.backOn = 0; for (const k in L.post) if (L.post[k] && typeof L.post[k] === 'object' && 'on' in L.post[k]) L.post[k] = Object.assign({}, L.post[k], { on: 0 }); }   // (Ember's light is already as the screen shows it: nothing of the game's over it)
   return L;
 }
 // a map's flat backdrop as a painted map, where maps.js has none for it (the data tools/make_map3d.py wrote: <prefix>_STILL ...)
@@ -85521,6 +85867,19 @@ function scene3dWay(C, D, top) {
   if (W[0][1] > z0) W.unshift([W[0][0], z0, W[0][2] || 0]);
   return W;
 }
+// a map made in Ember, in its own light and these adjustments of it (emberlight.js): its block, the shadows' sun, footprints, fog
+function emberSet(id, A) {
+  const th = THEMES[id]; if (!th || !th.emberL) return;
+  th.ember = emberPack(th.emberL, A); th.emberAdj = emberAdjClean(A);
+  LIGHT_DEF[id] = Object.assign({}, S3_LIGHT, SCENE3D_MAPS[id].light || {}, emberUnitLight(emberAdjust(th.emberL, A), S3_LIGHT));
+  if (typeof TH !== 'undefined' && TH === th && RD) { LS = lightGet(id); applyLight(); }
+}
+const EMBER_OWN = 'runehold.lightlab.ember';   // (this browser's own, by map: the panel, lightlab.js)
+function emberAdjFor(id) {
+  let ok = false, own = null;
+  try { ok = ptUnlocked(); if (ok) own = JSON.parse(localStorage.getItem(EMBER_OWN) || 'null'); } catch (e) {}
+  return emberUse(id, own, ok);
+}
 function scene3dApply() {
   if (typeof SCENE3D_MAPS === 'undefined' || typeof THEMES === 'undefined') return;
   for (const id in SCENE3D_MAPS) {
@@ -85536,10 +85895,12 @@ function scene3dApply() {
       build: () => scene3dBuild(C),
       // (paintFog: the painted map's Ember fog layer drifts over the 3D field too, owner 28 Nov 2026: "no volumetric fog")
       paintFog: C.paintFog ? () => { const Q = THEMES[id + '_paint'], pt = Q && Q.painted; return pt && pt.fog ? Object.assign({}, pt.fog, { rect: pt.rect }) : null; } : null,   // (asked when the scene builds: the painting's data may load after this)
+      emberL: D.lighting || null,   // (the map's own light: never written to)
     }, C.theme || {});
     LIGHT_DEF[id + '_paint'] = LIGHT_DEF[id]; LIGHT_DEF[id] = Object.assign({}, S3_LIGHT, C.light || {});
-    MAP_MOOD[id + '_paint'] = MAP_MOOD[id]; MAP_MOOD[id] = Object.assign({}, S3_MOOD, C.mood || {});
-    if (LOOK_DEF.greatroot) { LOOK_DEF[id + '_paint'] = LOOK_DEF[id]; LOOK_DEF[id] = scene3dLook(C); }
+    if (D.lighting) emberSet(id, emberAdjFor(id));
+    MAP_MOOD[id + '_paint'] = MAP_MOOD[id]; MAP_MOOD[id] = D.lighting ? { top: '#ffffff', topK: 0, bounce: '#ffffff', bounceK: 0, key: '#ffffff', keyK: 0, env: 0 } : Object.assign({}, S3_MOOD, C.mood || {});
+    if (LOOK_DEF.greatroot) { LOOK_DEF[id + '_paint'] = LOOK_DEF[id]; LOOK_DEF[id] = scene3dLook(C, !!D.lighting); }
     if (MAPS[id]) { const way = scene3dWay(C, D, THEMES[id].fitTop);
       Object.assign(MAPS[id], { entry: way, way, tun: [0, .5, way[way.length - 1][1] - 2.4], wayRush: [THEMES[id].fitTop, 2.5] }, C.map || {}); }   // (tun 0: the way is real ground, so no painted perspective on it; a foe has no bar over it, and leaves no prints, until it nears the field)
   }
@@ -85577,22 +85938,17 @@ const SCENE3D_MAPS = {
      (region.js RG_FIRST_FIELD): its painted map (maps.js, snowpasspaint.js) is the fallback on phones and until this loads.
      The view is the painted one's (the Ember frame, top edge to foot). */
   snowpass: {
-    data: 'SNOWPASS3D', asset: 'snowpass3ddata',
-    fwd: { shFloor: 1, shSoft: 1.6, back: '#cfe0ff', backI: .3 },   // (shFloor: the trees' and rocks' shadows read on the snow, blue under the sky fill, as in Ember)
+    data: 'SNOWPASS3D', asset: 'snowpass3ddata', ember: true,   // (made in Ember: the Light Lab opens it in 3D, lightlab.js)
+    fwd: { shSoft: 1.6 },
     // (down the snow-filled cleft behind the dwarven gate, through its arch over the stone sill, and out onto the field)
     way: [[4.9, -12.7, .64], [4.9, -10, .5], [4.9, -8, .46], [4.9, -7, .35], [4.9, -6, .29], [4.9, -4.75, .27], [4.9, -4.45, .42], [4.9, -2.75, .44], [4.95, -2.4, 0], [5, -1, 0], [5, -.1, 0]],
     map: { shootIn: -2.6, wayRush: [-7.2, 2.5] },
     paintFog: true,   // (the owner's Ember fog layer, as on the painted map)
     re: { floor: /battle ground/i, water: /^water/i, fall: null, sway: null, big: /spruce|fir mid|stunted|gate|rock skin/i, keep: /gate|rock skin|spruce|fir mid|stunted|^water/i },
-    // (Ember bakes the ground and rock flat-lit, levelled to a bright white: the game's own sun and shadows light them)
-    K: { by: [[/battle ground/i, .8], [/rock skin/i, 1.12], [/gate/i, .75], [/snowpads|snowshell/i, 1.05], [/leaves|twigs/i, 1.5], [/trunk/i, .6]], floor: .8, tex: .62, flat: .6 },   // (leaves: their vertex colours carry Tree Forge's per-card tint and shade, darker than Ember draws them through its leaf light)
+    K: { by: [], floor: 1, tex: 1, flat: 1 },   // (its light is Ember's own, from the map: emberlight.js, the data's `lighting`; no brightness, light, mood or grade of the game's)
     water: { flow: .5, rings: 0, mirror: .45, deep: [.008, .05, .07], shal: [.1, .26, .3] },
     under: [-7, '#202833'],   // (the river's channel runs deeper than the usual under-floor)
-    // a near-neutral cold day, as Ember's: the slate rock reads grey, the snow white (a blue sky fill turned both navy and cream)
-    light: { sun: '#f3efe6', sunI: 1.3, az: 135, el: 42,   /* (az/el: shadows fall down and to the left, as in the owner's Ember export; el is Ember's sun elevation) */
-       rim: .15, fill: .22, sky: '#a9c0e2', skyI: .55, gnd: '#e8ebf0', gndI: .3, fog: '#9aa4b2', fogNear: 1.05, fogFar: 2.6, dap: 0 },
-    mood: { top: '#d4dae2', topK: .06, bounce: '#eef0f4', bounceK: .06, key: '#f6f4f0', keyK: .03 },
-    tone: { sat: .92, contrast: 1.02, ev: 0, warm: -2 },   // (warm -2: the snow read cream (227,217,198) against Ember's cool white (207,220,233))
+    light: { rim: .15, fill: .22, fog: '#9aa4b2', fogNear: 1.05, fogFar: 2.6, dap: 0 },   // (the units' sun and sky come from the block: emberUnitLight)
     theme: typeof SNOWPASS_PAINT_RECT !== 'undefined' ? { fitTop: SNOWPASS_PAINT_RECT[1] + .1, fitBot: SNOWPASS_PAINT_RECT[1] + SNOWPASS_PAINT_RECT[3] - .1, fitOut: 1.08, camX: COLS / 2,
       viewW: 2 * Math.min(COLS / 2 - SNOWPASS_PAINT_RECT[0], SNOWPASS_PAINT_RECT[0] + SNOWPASS_PAINT_RECT[2] - COLS / 2), mistCol: [.82, .88, .96], snow: true } : { mistCol: [.82, .88, .96], snow: true },   // (snow: prints and thrown snow, snowfx.js)
     edge: [34, 16.5, 3.8],   // (the exported area: game x -30 to 41, z -13 to 21)
@@ -96361,7 +96717,7 @@ TOWER_BUILD.wall = function (g, tier, A, rnd) {
 
 /* ================= VIEW: 3D scene, camera, picking, icons ================= */
 let SCENE_OFF = false;   // the FX Lab side view: no keep, portal or decor between the camera and the spell
-let UNIT_ON = false, UNIT_OWN = false, qScale = 1, inIcon = false, cv, RD = null, IR = null, W = 1, H = 1, dpr = 1, vt = 0;
+let UNIT_ON = false, UNIT_OWN = false, BLD_ON = false, BODY_ON = false, qScale = 1, inIcon = false, cv, RD = null, IR = null, W = 1, H = 1, dpr = 1, vt = 0;
 // graphics quality (Settings, pause menu): auto drops the render scale when frames run slow; high, medium and low are fixed.
 // q: render scale · sh: sun shadows · parts: share of the particle budget
 const GFX_LV = { auto: { q: 1, sh: true, parts: 1, uq: 2, name: 'Auto', post: true }, high: { q: 1, sh: true, parts: 1, uq: 2, name: 'High', post: true }, medium: { q: .75, sh: true, parts: .6, uq: 1, name: 'Medium', post: true }, low: { q: .5, sh: false, parts: .3, uq: 0, name: 'Low', post: false } };   // uq: the units' shading (gl.js uUQ); post: the map's baked look (maps.js LOOK_DEF, the Light Lab's post) in play: off everywhere until the owner approves it (Low never)
@@ -96397,7 +96753,7 @@ function item(mesh, m, o) {
   let it = DL[dlN];
   if (!it) { it = DL[dlN] = { m: new Float32Array(16), tint: new Float32Array(4) }; }
   dlN++;
-  it.mesh = mesh; it.m.set(m); it.shadow = o && o.shadow === false ? false : true; it.alpha = o && o.alpha != null ? o.alpha : null; it.ground = !!(o && o.ground); it.unit = UNIT_ON || inIcon ? (UNIT_OWN ? 2 : 1) : 0;   // (icons, the gear sheet and the hero picker show units lit as they are in the field; 2: one of ours, a force's unit: the units' shading, gl.js uOwn)
+  it.mesh = mesh; it.m.set(m); it.shadow = o && o.shadow === false ? false : true; it.alpha = o && o.alpha != null ? o.alpha : null; it.ground = !!(o && o.ground); it.unit = UNIT_ON || inIcon ? (UNIT_OWN ? 2 : 1) : 0; it.bld = BLD_ON; it.body = BODY_ON;   // (icons, the gear sheet and the hero picker show units lit as they are in the field; 2: one of ours, a force's unit: the units' shading, gl.js uOwn)
   if (o && o.tint) it.tint.set(o.tint); else it.tint.set(ONE_TINT);
   // a unit's cloth trailing its moves: [x, z], the world offset a unit of sway (set by the caller: forces_zz_life.js lfSec)
   it.sec = null; it.bones = null; it.clX = null;   // (clX: a unit's own throw of its cloth, unitmodels_cloth.js; bones: a rigged model's pose, set by its caller: unitmodels.js)
@@ -96591,9 +96947,10 @@ function applyLight() {
   RD.sunDir = lightDir(L.az, L.el); RD.sunCol = linMul(L.sun, L.sunI); RD.sky = linMul(L.sky, L.skyI); RD.gnd = linMul(L.gnd, L.gndI);
   RD.fogCol = lin3(L.fog); RD.rim = L.rim; RD.expo = L.expo; RD.lmGain = L.lamps; RD.fill = L.fill;
   RD.mood = moodGet(TH.id);   // the map's mood on every model (maps.js MAP_MOOD)
+  RD.ember = TH.ember || null;   // (a 3D map made in Ember: its scenery in Ember's light, emberlight.js)
   const E = THENV[TH.id]; RD.gtex = E && E.gtex ? Object.assign(E.gtex, { gain: L.ground }) : null;
   RD.gpaint = E && E.gpaint ? Object.assign(E.gpaint, { gain: L.paint == null ? 1 : L.paint }) : null;
-  RD.gfog = E && E.gfog ? E.gfog : null;
+  RD.gfog = E && E.gfog ? emberAdjFog(E.gfog, TH.emberAdj) : null;   // (emberAdj: the lighting panel's, on a map made in Ember)
   RD.gpatch = E && E.gpatch || null;   // (a moving patch over the painting: groundPatch)
   const wk = E && E.gwater ? waterK(TH.id) : null; RD.gwater = wk ? Object.assign(E.gwater, { k: wk }) : null;   // (the painting's moving water; gl.js leaves it out on Graphics Low)
   // the painting's sun patches and shade on the units and foes standing in them (maps.js LIGHT_DEF psun: the sun's share in the
@@ -97164,13 +97521,13 @@ function renderView(dt) {
     if (G.hazards) for (const hz of G.hazards) drawHazard(hz);
     drawLeaderMarks();
     UNIT_ON = true;
-    for (const t of G.towers) drawTower(t);
+    for (const t of G.towers) { BLD_ON = !t.def.unit || !!t.def.wall; drawTower(t); }   // (walls and towers take the units' shading, not their own light: gl.js emChar)
+    BLD_ON = false;
     drawPulses();
     drawCreeps(dt);
     UNIT_ON = false;
     drawDrops();
-    drawCorpses(dt);
-    drawEcoCorpses(dt);
+    BODY_ON = true; drawCorpses(dt); drawEcoCorpses(dt); BODY_ON = false;
     drawProjs();
     drawEProjs();
     drawBolts();
@@ -105800,7 +106157,7 @@ function prioPage(t, s) {
 }
 // the picker's keys: Q W E R T choose (before the abilities' and items' Q W E)
 window.addEventListener('keydown', e => {
-  if (typeof G === 'undefined' || !G || G.state !== 'play' || G.paused || e.ctrlKey || e.metaKey || e.altKey || !G.sel || G.sel.page !== 'tgt') return;
+  if (typeof G === 'undefined' || !G || G.state !== 'play' || G.paused || e.ctrlKey || e.metaKey || e.altKey || !G.sel || G.sel.page !== 'tgt' || (e.target && e.target.closest && e.target.closest('#emp'))) return;   // (#emp: the lighting panel's own keys, lightlab.js)
   const n = 'qwert'.indexOf(e.key.length === 1 ? e.key.toLowerCase() : ''); if (n < 0) return;
   const sl = card[n] && card[n].slot; if (!sl || !String(sl.key).startsWith('p:')) return;
   e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) { sl.act(); markDirty(); }
@@ -130163,7 +130520,7 @@ const PROPS = (() => {
    The owner's bench for the maps' light and look (owner, 10 Nov 2026: "create a basic environment for me to tweak the current
    map, i also want lighting sliders, let me also add units to the map. include ao, glint etc. id like to try to achieve
    professional looking aaa lighting that make the game looks incredible").
-   - Open: ?lightlab=1 (&map=clearing|meadow|moonwood; the playtest key is kept), or Light Lab in a playtest run's pause
+   - Open: ?lightlab=1 (&map=, any map; the playtest key is kept), or Light Lab in a playtest run's pause
      menu. The game's clock runs for the models (their idle, strikes and spells) but no wave ever comes. Leave reloads the
      page without the flag. Nothing the game saves is written while it runs; only the lab's own keys (runehold.lightlab.*).
    - Units: every force unit and Champion and a few foes. Click a cell to place (tier I-VI, pose: rest, attack on a loop
@@ -130180,6 +130537,8 @@ const PROPS = (() => {
      The Light Lab). The lab opens on the map as baked (Map default); Last session brings back where it was left.
    - Trees (FS_TREE uTr*: bark and leaves, translucency, glint, base darkening, shadows received, canopy rim, fog) and the
      painted maps' moving water (FS_LIT waterAt: speed, warp, shimmer); their defaults (TREE_LL, WATER_LL) are the game's.
+   - A map made in Ember (emberlight.js) has Ember's light on everything, which these sliders, presets and Use in game do not
+     reach: there the lab shows the Lighting panel instead (the end of this file), which also opens over a real battle.
    Outside the lab this file only wraps applyLight (view.js): with a device's Use in game preset, or a map's baked look on
    a Graphics setting that allows the post, it lays them over the map's light; otherwise the game is as it was. */
 const LL_KEY = 'runehold.lightlab.';
@@ -130281,7 +130640,7 @@ function llCompile(P) {
 let llApplyLight0 = null;   // (view.js applyLight, unwrapped)
 function llApply(S, post) {
   if (!RD || !S) return;
-  LS = Object.assign(lightGet(TH.id), S.light || {}); llApplyLight0();
+  LS = Object.assign(lightGet(TH.id), TH.ember ? {} : S.light || {}); llApplyLight0();   // (a map made in Ember: its sun is its own)
   if (S.mood && typeof moodUni === 'function') RD.mood = moodUni(S.mood);
   llFwd(S.fwd);
   RD.look = post === false ? null : llCompile(S.post);
@@ -130313,9 +130672,10 @@ if (typeof applyLight === 'function') {
   llApplyLight0 = applyLight;
   applyLight = function () {
     const r = llApplyLight0.apply(this, arguments);
+    try { emp.sync(); } catch (e) {}
     try {
       if (window.LIGHTLAB) { const S = window.LIGHTLAB.S; if (S && S.mood && typeof moodUni === 'function') RD.mood = moodUni(S.mood); if (S) llTreeWater(S); return r; }   // (the lab sets its own; a re-fit keeps its mood)
-      const use = llGet('use', {})[TH.id], lowG = GFX === 'low';
+      const use = TH.ember ? null : llGet('use', {})[TH.id], lowG = GFX === 'low';
       if (use) { const S = llMerge(llBase(TH.id), use); llApply(S, lowG ? false : undefined); }
       else if (typeof LOOK_DEF !== 'undefined' && LOOK_DEF[TH.id] && GFX_LV[GFX].post && !lowG) { const B = LOOK_DEF[TH.id]; RD.look = llCompile(llMerge(LL_DEF.post, B.post || {})); llFwd(B.fwd); }   // (as the lab shows it: its back light and ground glint too)
       else if (RD.look || RD.shK || RD.back || RD.glintK) llClear();
@@ -130548,7 +130908,7 @@ if (typeof applyLight === 'function') {
     el.innerHTML = `<h2><span>Light Lab</span>${b('hide', 'Hide (H)', false, 'Hide the panel; H shows it again')}</h2>
       <div class="ll-top" id="llTop">…</div>
       <div class="row"><select id="llMap" style="flex:1">${Object.keys(MAPS).map(k => `<option value="${k}"${k === L.map ? ' selected' : ''}>${esc(MAPS[k].name)}</option>`).join('')}</select>
-        ${b('post', 'Post ' + (L.S.post.on ? 'on' : 'off'), L.S.post.on, 'The post pipeline (SSAO, bloom, shafts, height fog, tone, grade, vignette, sharpen): off is the game as it draws today')}</div>
+        ${TH.ember ? '' : b('post', 'Post ' + (L.S.post.on ? 'on' : 'off'), L.S.post.on, 'The post pipeline (SSAO, bloom, shafts, height fog, tone, grade, vignette, sharpen): off is the game as it draws today')}</div>${TH.ember ? `<div class="note">This map is lit by Ember. ${empAllowed() ? 'The Lighting button changes its light, here and in a battle.' : 'Its light is changed in the Lighting panel, which is the owner’s.'}</div>` : ''}
       <div class="row">${b('game', 'Game view', !L.orbit)}${b('orbit', 'Orbit', L.orbit, 'Drag to orbit, the wheel to zoom, a click still places')}${b('reset', 'Reset orbit')}${b('freeze', L.freeze ? 'Time frozen' : 'Freeze time', L.freeze)}${b('editor', 'Map Editor', !!(window.MAPED && window.MAPED.on), 'Terrain, texture paint, imported models and a gizmo (mapeditor.js)')}${b('exit', 'Leave')}</div>
       <details data-g="units"${L.open.units ? ' open' : ''}><summary><span>Units on the map</span></summary><div class="ll-b">
         <select id="llPick"><option value="">Choose a unit or foe, then click a cell</option>${pal.map(g => `<optgroup label="${esc(g.label)}">${g.items.map(([v, n]) => `<option value="${esc(v)}"${v === L.pick ? ' selected' : ''}>${esc(n)}</option>`).join('')}</optgroup>`).join('')}</select>
@@ -130558,7 +130918,7 @@ if (typeof applyLight === 'function') {
         <select id="llWalker">${foeList().map(k => `<option value="${k}"${k === foeType() ? ' selected' : ''}>${esc(CREEPS[k].name || k)}</option>`).join('')}</select>
         <div class="note">Click a cell to place, right-click to remove. Units in Attack or Cast get a stand-in foe; walkers can't die. ${G.towers.length} units, ${L.foes.length} foes placed.</div>
       </div></details>
-      ${GROUPS.map(group).join('')}
+      ${TH.ember ? '' : GROUPS.map(group).join('') + `
       <details data-g="presets"${L.open.presets ? ' open' : ''}><summary><span>Presets</span></summary><div class="ll-b">
         <div class="row">${Object.keys(LL_PRESETS).map(n => `<button data-pre="${esc(n)}">${esc(n)}</button>`).join('')}${b('def', 'Map default', false, 'The map as the game draws it: its baked light, mood, look, trees and water (maps.js)')}${b('last', 'Last session', false, 'What the lab showed on this map when you last left it (this device)')}</div>
         <select id="llSaved"><option value="">Saved on this device…</option>${Object.keys(saved).map(n => `<option>${esc(n)}</option>`).join('')}</select>
@@ -130567,7 +130927,7 @@ if (typeof applyLight === 'function') {
         <label class="ll-r ll-c"><input type="checkbox" id="llUse"${use ? ' checked' : ''}><span>Use in game (${esc(MAPS[L.map].name)}, this device)</span></label>
         <div class="row">${b('export', 'Export JSON')}${b('copy', 'Copy')}${b('import', 'Load JSON')}${b('bake', 'Bake (copy code)', false, 'The lines for maps.js (light, mood, look, trees, water) that make this the map’s own look')}</div>
         <textarea id="llJson" placeholder="JSON (Export fills it; paste one and Load JSON)"></textarea>
-      </div></details>
+      </div></details>`}
       <div class="note" id="llNote">${esc(L.note || '')}</div><div class="err" id="llErr">${esc(L.errs.slice(-3).join('\n'))}</div>`;
     bind(); stats();
   }
@@ -130614,7 +130974,7 @@ if (typeof applyLight === 'function') {
     $('#llPick').onchange = e => { L.pick = e.target.value || null; L.note = L.pick ? 'Click a cell to place it.' : ''; info(); };
     $('#llWalk').onchange = e => { L.walk = e.target.checked; };
     $('#llWalker').onchange = e => { L.walker = e.target.value; for (const c of G.creeps) if (c.__walk) c.dead = true; G.creeps = G.creeps.filter(c => !c.__walk); for (const t of G.towers) if (t.__dummy) { t.__dummy.dead = true; G.creeps.splice(G.creeps.indexOf(t.__dummy), 1); t.__dummy = null; } };
-    $('#llUse').onchange = e => { const u = llGet('use', {}); if (e.target.checked) u[L.map] = L.S; else delete u[L.map]; llSet('use', u); L.note = e.target.checked ? 'Normal play on this device now draws ' + MAPS[L.map].name + ' with this look (Graphics Low: without the post).' : 'Normal play is back to the map’s own look.'; info(); };
+    if ($('#llUse')) $('#llUse').onchange = e => { const u = llGet('use', {}); if (e.target.checked) u[L.map] = L.S; else delete u[L.map]; llSet('use', u); L.note = e.target.checked ? 'Normal play on this device now draws ' + MAPS[L.map].name + ' with this look (Graphics Low: without the post).' : 'Normal play is back to the map’s own look.'; info(); };
     for (const x of el.querySelectorAll('[data-tier]')) x.onclick = () => { L.tier = +x.dataset.tier; panel(); };
     for (const x of el.querySelectorAll('[data-pose]')) x.onclick = () => { L.pose = x.dataset.pose; panel(); };
     for (const x of el.querySelectorAll('[data-pre]')) x.onclick = () => setState(LL_PRESETS[x.dataset.pre], x.dataset.pre + ' (on ' + MAPS[L.map].name + ')');
@@ -130657,7 +131017,7 @@ if (typeof applyLight === 'function') {
     for (const t of ['click', 'mousedown', 'mouseup', 'touchstart', 'dblclick']) window.addEventListener(t, e => { if (mine(e)) e.stopImmediatePropagation(); }, true);
     window.addEventListener('contextmenu', e => { if (mine(e)) stop(e); }, true);
     window.addEventListener('wheel', e => { if (!mine(e) || !L.orbit || edOn()) return; L.oh = Math.max(1.5, Math.min(20, L.oh * Math.exp(e.deltaY * .0012))); stop(e); }, { capture: true, passive: false });
-    window.addEventListener('keydown', e => { if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return; if (e.key === 'h' || e.key === 'H') { L.hide = !L.hide; $('#llab').classList.toggle('hide', L.hide); $('#llShow').classList.toggle('on', L.hide); e.stopImmediatePropagation(); } }, true);
+    window.addEventListener('keydown', e => { if (e.target && (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) || e.target.closest && e.target.closest('#emp'))) return; if (e.key === 'h' || e.key === 'H') { L.hide = !L.hide; $('#llab').classList.toggle('hide', L.hide); $('#llShow').classList.toggle('on', L.hide); e.stopImmediatePropagation(); } }, true);
   }
 
   /* ---- what the Map Editor (mapeditor.js) calls ---- */
@@ -130677,6 +131037,12 @@ if (typeof applyLight === 'function') {
   function boot() {
     if (typeof G === 'undefined' || !G || G.state !== 'title' || typeof renderView !== 'function' || typeof layoutAll !== 'function' || !RD
       || (typeof UNIT_MDL !== 'undefined' && !UNIT_MDL.oathbound && (boot.n = (boot.n || 0) + 1) < 150)) { setTimeout(boot, 200); return; }   /* (the sculpted models come in later asset scripts: wait up to 30s for them) */
+    // (a map made in Ember: its 3D scene first, as ?trymap asks for it; every other map opens as it always has)
+    const C3 = typeof SCENE3D_MAPS !== 'undefined' && SCENE3D_MAPS[L.map];
+    if (C3 && C3.ember && !boot.asked && typeof needAssets === 'function' && scene3dWanted() && !(THEMES[L.map] && THEMES[L.map].is3d)) {
+      boot.asked = true; const go = () => { scene3dSoon(); boot(); };
+      needAssets([C3.asset], { show: 'Loading ' + ((MAPS[L.map] || {}).name || 'the map') }).then(go, go); return;
+    }
     try { if (typeof hideOverlay === 'function') hideOverlay(); } catch (e) {}
     try { if (typeof AudioSys !== 'undefined' && AudioSys.pref) AudioSys.pref.music = false; } catch (e) {}
     if (!MAPS[L.map]) L.map = 'clearing';
@@ -130703,6 +131069,127 @@ if (typeof applyLight === 'function') {
   }
   boot();
 })();
+
+/* ================= THE LIGHTING PANEL =================
+   Owner, 28 Nov 2026: "add a new editing window within the final map in ravenswood so i can tweak lighting further". Over a
+   running battle, or the lab, on a map made in Ember: the Lighting button opens it, with no reload. For whoever the playtest
+   tools are unlocked for (playtest.js ptUnlocked); nobody else has the button or sees what it saved.
+   Its controls are emberlight.js EMBER_CTL: a layer of { control: value } over the map's own light, which stays as Ember
+   exported it. Everything in the battle takes the result: scenery, units, shadows, water (emberSet, scene3d.js). Kept in
+   this browser alone, map by map (EMBER_OWN); Copy settings gives the line for EMBER_SHIP, which is what everyone sees.
+   Closed, it does nothing: it is built when it is first opened, and looks at the map only when the map's light is set.
+   Checks: node tools/check_lightpanel.js, sim/lightpanel_test.py. */
+function empAllowed() { try { return ptUnlocked(); } catch (e) { return false; } }
+const emp = (() => {
+  let root = null, box = null, map = null, H = null, cmp = false, D = [];
+  const $ = s => root.querySelector(s), esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const CSS = `#emp{position:fixed;right:10px;top:84px;z-index:9;color:#e8dfc8;font:13px/1.35 system-ui,sans-serif}body:has(#ov:not([hidden])) #emp{display:none}#emp[hidden],#emp [hidden]{display:none!important}
+#emp button{background:#1b222a;color:#e8dfc8;border:1px solid #5a5040;border-radius:5px;padding:4px 8px;cursor:pointer;font:12px system-ui}#emp button:hover:enabled{border-color:#e6c46a}#emp button:disabled{opacity:.4;cursor:default}
+#emp :focus-visible{outline:2px solid #e6c46a;outline-offset:1px}#empOpen{font-weight:600!important;padding:7px 12px!important;box-shadow:0 2px 8px #0009}
+#empBox{position:fixed;width:min(310px,calc(100vw - 16px));max-height:calc(100vh - 100px);overflow:auto;background:#0b1015f2;border:1px solid #6b5a2e;border-radius:9px;box-shadow:0 6px 24px #000a;overscroll-behavior:contain}
+#empBox.min>:not(#empHead){display:none}#empHead{position:sticky;top:0;z-index:1;display:flex;gap:5px;align-items:center;padding:7px 9px;background:#141b22;cursor:move;touch-action:none;user-select:none}
+#empHead b{flex:1;font:600 15px Cinzel,serif;color:#e6c46a}#empBox .in{padding:6px 11px 10px}#empBox .row{display:flex;flex-wrap:wrap;gap:5px;margin:5px 0}#empCmp{flex:1}#empCmp.on{background:#5a4a1e;border-color:#e6c46a}
+#empBox .c{display:grid;grid-template-columns:1fr auto 24px;gap:0 6px;align-items:center;margin:5px 0}#empBox .c output{font:11.5px ui-monospace,monospace;color:#9aa6ae}#empBox .c.set output{color:#ffe09a}
+#empBox .c button{padding:0 5px;line-height:18px}#empBox .c input{grid-column:1/-1;width:100%;margin:2px 0 0;accent-color:#c8a85a}#empBox .c input[type=color]{height:22px;padding:0;border:1px solid #5a5040;background:none}
+#empBox summary{cursor:pointer;color:#d8b860;font-weight:600;padding:4px 0}#empBox textarea{width:100%;box-sizing:border-box;height:46px;background:#10161c;color:#e8dfc8;border:1px solid #5a5040;border-radius:5px;font:11px ui-monospace,monospace}
+#empBox .n{color:#b3a98f;font-size:12px;margin:4px 0}#empSay{min-height:17px;color:#9fd0a0}`;
+  const own = () => { const o = llGet('ember', {}); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; };
+  const say = t => { $('#empSay').textContent = t; };
+  function show(c, v) { return c.col ? v || 'Ember’s' : !v ? '0' : (v > 0 ? '+' : '') + (c.unit === '%' ? Math.round(v * 100) + '%' : +v.toFixed(2) + (c.unit || '')); }
+  function paint() {   // the panel as the adjustments are
+    const a = H.now;
+    for (const c of D) {
+      const r = $(`[data-c="${c.k}"]`), i = $(`input[data-k="${c.k}"]`), v = a[c.k]; r.classList.toggle('set', v != null); $(`[data-v="${c.k}"]`).textContent = show(c, v); $(`[data-r="${c.k}"]`).disabled = v == null;
+      if (document.activeElement !== i || +i.value !== +(v || 0)) i.value = c.col ? v || '#ffffff' : v || 0;
+    }
+    $('#empUndo').disabled = !H.canUndo; $('#empRedo').disabled = !H.canRedo; $('#empReset').disabled = !Object.keys(a).length;
+  }
+  function put() {   // the adjustments onto the battle, and into this browser
+    emberSet(map, H.now); const o = own(); o[map] = H.now; paint();
+    if (!llSet('ember', o)) say('This browser would not save the change: use Copy settings to keep it.');
+  }
+  function change(k, v) { H.set(emberAdjClean(Object.assign({}, H.now, { [k]: v })), k); say(''); put(); }
+  function compare(on) { if (on === cmp) return; cmp = on; $('#empCmp').classList.toggle('on', on); emberSet(map, on ? null : H.now); }
+  const ctl = c => `<div class="c" data-c="${c.k}" title="${esc(c.tip)}"><label for="emp_${c.k}">${esc(c.t)}</label><output data-v="${c.k}"></output><button type="button" data-r="${c.k}" aria-label="Reset ${esc(c.t)}" title="Reset ${esc(c.t)}">↺</button>`
+    + (c.col ? `<input id="emp_${c.k}" type="color" data-k="${c.k}">` : `<input id="emp_${c.k}" type="range" data-k="${c.k}" min="${c.min}" max="${c.max}" step="${c.step}">`) + '</div>';
+  function place(x, y) {   // (on the screen, and short of the unit bar where there is room)
+    x = Math.max(0, Math.min(innerWidth - Math.min(box.offsetWidth, innerWidth), x)); y = Math.max(0, Math.min(innerHeight - 40, y)); Object.assign(box.style, { left: x + 'px', top: y + 'px', maxHeight: Math.max(120, innerHeight - y - (innerHeight > 700 ? 118 : 8)) + 'px' }); return { x, y }; }
+  function away(e) { if (!root.contains(e.target) && root.contains(document.activeElement)) document.activeElement.blur(); }   // (a press on the field takes the keys back to it; the game stops the browser doing so)
+  function build() {
+    const f = THENV[TH.id] && THENV[TH.id].gfog, has = c => !c.fog || (f && (c.k !== 'fogClear' || (f.clear && f.clear[4] > 0)));   // (only what does something on this map)
+    D = emberCtls(TH.emberL).filter(has);
+    if (box) box.remove();
+    box = document.createElement('section'); box.id = 'empBox'; box.setAttribute('aria-label', 'Lighting');
+    box.innerHTML = `<div id="empHead"><b>Lighting</b><button type="button" id="empMin">Collapse</button><button type="button" id="empX">Close</button></div><div class="in">
+      <div class="n"><b>Changes show only in this browser</b> until they are added to the game. They are saved as you go.</div>
+      <div class="row"><button type="button" id="empUndo">Undo</button><button type="button" id="empRedo">Redo</button><button type="button" id="empReset" title="Takes every change off: the light as Ember exported it">Reset to Ember</button></div>
+      <div class="row"><button type="button" id="empCmp" title="Shows the light as Ember exported it, on the units too, while it is held down">Compare: hold for Ember’s</button></div>
+      ${D.filter(c => !c.more).map(ctl).join('')}
+      <details id="empMore"><summary>More</summary>${D.filter(c => c.more).map(ctl).join('')}</details>
+      <div class="row"><button type="button" id="empCopy">Copy settings</button><button type="button" id="empPaste">Paste settings</button></div>
+      <textarea id="empText" aria-label="Settings as text" spellcheck="false" maxlength="4000" placeholder="To paste: put the copied line here, then press Paste settings"></textarea>
+      <div class="n" id="empSay" role="status"></div>
+      <details><summary>Notes</summary><div class="n">0 and “Ember’s” are the light as Ember exported it. The battle is lit with Ember’s own equations, and these changes go over it, on everything the light falls on. Spells, what glows and the interface are left alone.</div>
+        <div class="n">Exposure and Warmth come before Ember’s display curve; Contrast and Saturation after it. Minimum brightness changes the match with Ember.</div>
+        ${TH.emberL.cloudShadow ? '' : '<div class="n">This map’s exported light is still brighter than Ember shows it, its snow most of all: its sky light and its cloud shadow come right with the next export. These settings are kept, but may want another look then.</div>'}</div></details></div>`;
+    root.appendChild(box);
+    for (const c of D) {
+      const i = $(`input[data-k="${c.k}"]`); i.oninput = () => change(c.k, c.col ? i.value : +i.value); i.onchange = () => H.seal();
+      $(`[data-r="${c.k}"]`).onclick = () => { H.seal(); change(c.k, c.col ? '#ffffff' : 0); H.seal(); };
+    }
+    $('#empUndo').onclick = () => { H.undo(); say(''); put(); }; $('#empRedo').onclick = () => { H.redo(); say(''); put(); };
+    $('#empReset').onclick = () => { H.set({}, null); put(); say('Ember’s own light. Undo brings your changes back.'); };
+    const c = $('#empCmp'), off = () => compare(false), key = e => e.key === ' ' || e.key === 'Enter';
+    c.onpointerdown = e => { if (e.button) return; try { c.setPointerCapture(e.pointerId); } catch (x) {} compare(true); };
+    c.onpointerup = c.onpointercancel = c.onlostpointercapture = c.onblur = off; c.oncontextmenu = e => e.preventDefault();
+    c.onkeydown = e => { if (key(e)) { e.preventDefault(); compare(true); } }; c.onkeyup = e => { if (key(e)) off(); };
+    $('#empCopy').onclick = () => {
+      const t = emberAdjText(map, H.now), hand = () => { const b = $('#empText'); b.value = t; b.focus(); b.select(); say('Copy the selected line (Ctrl+C).'); };
+      try { navigator.clipboard.writeText(t).then(() => say('Copied.'), hand); } catch (e) { hand(); }
+    };
+    $('#empPaste').onclick = () => {
+      const b = $('#empText'); if (!b.value.trim()) { b.focus(); say('Put the copied line in the box (Ctrl+V), then press Paste settings.'); return; }
+      const r = emberAdjRead(b.value, map); if (r.a) { H.set(r.a, null); put(); b.value = ''; } say(r.say);
+    };
+    $('#empX').onclick = () => { close(); root.querySelector('#empOpen').focus(); };
+    $('#empMin').onclick = () => { const m = box.classList.toggle('min'); $('#empMin').textContent = m ? 'Expand' : 'Collapse'; keep({ min: m ? 1 : 0 }); };
+    const h = $('#empHead'); let g = null;
+    h.onpointerdown = e => { if (e.button || e.target.closest('button')) return; const r = box.getBoundingClientRect(); g = [e.clientX - r.left, e.clientY - r.top]; try { h.setPointerCapture(e.pointerId); } catch (x) {} };
+    h.onpointermove = e => { if (g) place(e.clientX - g[0], e.clientY - g[1]); };
+    h.onpointerup = h.onpointercancel = e => { if (!g) return; g = null; const r = box.getBoundingClientRect(); keep({ x: r.left, y: r.top }); };
+  }
+  const keep = o => llSet('emberPanel', Object.assign({}, llGet('emberPanel', {}), o));
+  const fit = () => { const r = box.getBoundingClientRect(); place(r.left, r.top); }, letGo = () => compare(false);
+  function open() {
+    map = TH.id; H = emberHistory(emberAdjFor(map)); build(); paint(); $('#empOpen').hidden = true;
+    const P = llGet('emberPanel', {}) || {}; if (P.min) $('#empMin').onclick();
+    place(isFinite(P.x) && P.x != null ? +P.x : innerWidth - box.offsetWidth - 10, isFinite(P.y) && P.y != null ? +P.y : 84); $('#empMin').focus();
+    window.addEventListener('pointerdown', away, true); window.addEventListener('resize', fit); window.addEventListener('blur', letGo);
+  }
+  function close() {
+    if (!box || box.hidden) return; compare(false); box.hidden = true; $('#empOpen').hidden = false;
+    window.removeEventListener('pointerdown', away, true); window.removeEventListener('resize', fit); window.removeEventListener('blur', letGo);
+  }
+  function make() {
+    const st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
+    root = document.createElement('div'); root.id = 'emp'; root.innerHTML = '<button type="button" id="empOpen" title="Change this map’s light (the owner’s tools: only in this browser)">Lighting</button>';
+    // nothing of the hand in here goes on to the game (its own early listener, ui.js, looks for #emp); a camera key held on the way in is let go
+    for (const t of ['keydown', 'keyup', 'keypress', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mousemove', 'mouseup', 'click', 'dblclick', 'contextmenu', 'wheel', 'touchstart', 'touchmove', 'touchend'])
+      root.addEventListener(t, e => e.stopPropagation(), { passive: true });
+    root.addEventListener('focusin', () => { if (typeof panHeld !== 'undefined') panHeld.clear(); });
+    document.body.appendChild(root); $('#empOpen').onclick = open;
+  }
+  return {
+    // whenever a map's light is set (applyLight): the button on a map made in Ember, for whoever may use it
+    sync() {
+      const on = !!(TH && TH.ember) && empAllowed(); if (!root && !on) return;
+      if (!root) make(); root.hidden = !on;
+      if (box && !box.hidden && (!on || TH.id !== map)) close();
+    },
+  };
+})();
+// (a map's light may have been set before the playtest tools' rules had loaded)
+if (typeof document !== 'undefined' && typeof setTimeout === 'function') setTimeout(() => { try { for (const id in THEMES) if (THEMES[id].emberL) emberSet(id, emberAdjFor(id)); } catch (e) {} }, 0);
 
 /* ================= THE ELEMENT LAB (runehold.html?elementlab=1) =================
    The owner's bench for the Pyroclasts' fire and the Frostweavers' frost (owner, 10 Nov 2026: "need to work on the pyromancer
