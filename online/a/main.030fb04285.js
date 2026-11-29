@@ -1,4 +1,4 @@
-const BUILD_TAG = 'e94d4d51@2026-11-29';   // the play log's build version (playlog.js)
+const BUILD_TAG = '9c79390f@2026-11-30';   // the play log's build version (playlog.js)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
 /* ================= CORE: constants, data, pathing ================= */
@@ -56757,8 +56757,9 @@ function bcSay(o, s, col, dh) {
 function bcRing(x, z, rad, fill, col, a, th, y) {
   if (typeof QG === 'undefined') return;
   const k = typeof col === 'string' ? bcK(col) : col, t = th || BCUE.th;
-  QG.ground(x, z, (y || .049) - .002, rad * 1.02, rad * 1.02, [0, 0, 0, .3 * (a == null ? 1 : a)], 3, t * 1.4);   // a thin dark bed under it: it reads on bright grass and sand
-  QG.ground(x, z, y || .049, rad, rad, [k[0], k[1], k[2], a == null ? .95 : a], 16, Math.round(clamp(fill, 0, 1) * 100) + (th || BCUE.th));
+  const Q = typeof markQ === 'function' ? markQ() : QG;   // (a mark: the lighting panel's effects do not colour it, view.js)
+  Q.ground(x, z, (y || .049) - .002, rad * 1.02, rad * 1.02, [0, 0, 0, .3 * (a == null ? 1 : a)], 3, t * 1.4);   // a thin dark bed under it: it reads on bright grass and sand
+  Q.ground(x, z, y || .049, rad, rad, [k[0], k[1], k[2], a == null ? .95 : a], 16, Math.round(clamp(fill, 0, 1) * 100) + (th || BCUE.th));
 }
 const bcR = (c, r) => Math.max(.62, (r || c.def.r) * BCUE.ringK);
 const bcPct = k => `+${Math.round((k - 1) * 100)}%`;
@@ -77412,7 +77413,7 @@ function emberPack(L, A) {
   const S = L.groundLook;
   o[77] = 1; o[78] = 1; o[79] = 1;
   if (S) { at(17, [1, S.exposure, S.indirect], S.backscatter * (1 - S.wetness * .85)); at(18, [S.bounce, S.translucency, S.rim], S.snowiness); o[76] = S.wetness; }
-  if (Object.keys(A).some(k => k !== 'units' && !EMBER_CTL.find(c => c.k === k).fog)) {
+  if (Object.keys(A).some(k => k !== 'units' && !EMBER_CTL.find(c => c.k === k).fog && !EMBER_CTL.find(c => c.k === k).post)) {
     const g = k => 1 + (A[k] || 0), t = k => emberTint([1, 1, 1], A[k]);
     at(20, t('shCol').map(v => v * (1 - (A.sh || 0))), 1); at(21, t('skyCol').map(v => v * g('sky')), g('snow')); at(22, t('gndCol').map(v => v * g('gnd')), 0);
     at(23, [g('con'), g('sat'), A.warm || 0], 0);
@@ -77430,7 +77431,8 @@ function emberPack(L, A) {
    How two that sound alike differ: the sun against exposure (the sun alone; all the light); shadow darkness against the
    least light (the sky's light where the sun does not reach; what no surface goes under, Ember's never-black); the cloud
    against exposure (the map's light, not a spell's; everything). Numbers are added to 1 (or to Ember's number), so 0 is Ember.
-   t, tip: its words. unit: how its value is shown ('%', a degree, stops, cells). more: under More. fog: the fog's, not the light's. */
+   t, tip: its words. unit: how its value is shown ('%', a degree, stops, cells). more: under More. fog: the fog's, not the light's.
+   def: a colour's start, where it is not white. */
 const EMBER_CTL = [
   { k: 'sunAz', t: 'Sun direction', min: -179, max: 180, step: 1, unit: '°', tip: 'Turns the sun, and every shadow with it.' },
   { k: 'sunEl', t: 'Sun height', min: -40, max: 45, step: 1, unit: '°', tip: 'Lower gives longer shadows.' },
@@ -77439,10 +77441,10 @@ const EMBER_CTL = [
   { k: 'floor', t: 'Minimum brightness', min: -.5, max: .5, step: .02, unit: '%', tip: 'An adjustment: Ember’s never-black, the least light any surface gets.' },
   { k: 'sky', t: 'Sky light', min: -1, max: 1.5, step: .02, unit: '%', tip: 'The light from the sky and all round.' },
   { k: 'gnd', t: 'Ground light', min: -1, max: 2, step: .02, unit: '%', tip: 'The light bounced up from the ground.' },
-  { k: 'expo', t: 'Exposure', min: -2, max: 2, step: .05, unit: ' stops', tip: 'All the light, before Ember’s display curve.' },
-  { k: 'con', t: 'Contrast', min: -.5, max: .5, step: .01, unit: '%', tip: 'The finished picture, after Ember’s display curve.' },
-  { k: 'sat', t: 'Saturation', min: -1, max: 1, step: .02, unit: '%', tip: 'The finished picture, after Ember’s display curve.' },
-  { k: 'warm', t: 'Warmth', min: -1, max: 1, step: .02, unit: '', tip: 'Cooler or warmer light, before Ember’s display curve.' },
+  { k: 'expo', t: 'Light exposure', min: -2, max: 2, step: .05, unit: ' stops', tip: 'The light on the map and the units, before Ember’s display curve. Spells and fog keep theirs: for the whole picture, see Colour & effects.' },
+  { k: 'con', t: 'Light contrast', min: -.5, max: .5, step: .01, unit: '%', tip: 'The light on the map and the units, after Ember’s display curve. Spells and fog keep theirs: for the whole picture, see Colour & effects.' },
+  { k: 'sat', t: 'Light saturation', min: -1, max: 1, step: .02, unit: '%', tip: 'The light on the map and the units, after Ember’s display curve. Spells and fog keep theirs: for the whole picture, see Colour & effects.' },
+  { k: 'warm', t: 'Light warmth', min: -1, max: 1, step: .02, unit: '', tip: 'The light on the map and the units, before Ember’s display curve. Spells and fog keep theirs: for the whole picture, see Colour & effects.' },
   { k: 'snow', t: 'Snow brightness', min: -.6, max: .6, step: .02, unit: '%', tip: 'The pale ground, rocks and props. Snow on trees goes with the trees; units are left alone.' },
   { k: 'trees', t: 'Tree brightness', min: -.8, max: 1, step: .02, unit: '%', tip: 'Every part of the trees, their snow too.' },
   { k: 'fog', t: 'Fog amount', min: -1, max: 1, step: .02, unit: '%', fog: 1, tip: 'How thick the drifting fog is. -100% is none.' },
@@ -77455,7 +77457,69 @@ const EMBER_CTL = [
   { k: 'fogSpeed', t: 'Fog drift speed', min: -1, max: 3, step: .05, unit: '%', more: 1, fog: 1, tip: '-100% holds it still.' },
   { k: 'fogClear', t: 'Clear area', min: -2, max: 4, step: .1, unit: ' cells', more: 1, fog: 1, tip: 'How far past the battlefield the fog is kept back.' },
   { k: 'units', t: 'Units', min: -.5, max: .5, step: .02, unit: '%', more: 1, tip: 'All the light on units, foes and bosses, alike. 0 is the same light as the map. Walls, towers, scenery, spells and what glows are left alone.' },
+  /* Colour & effects (sec). post: the game's own post pass (gl.js postGL), over the whole finished
+     picture: map, units, fog and spells, and never the bars, the marks (selection, ranges, grid) or the interface. The order,
+     after the scene's own display curve: sharpening, ambient occlusion, bloom, exposure, warmth, tint, the single colours,
+     contrast, saturation, vibrance, grading (the highlights' brightness, gamma, shadows, midtones, highlights), vignette,
+     grain. None of them takes a bright part past white, so bright snow keeps its shades. The light's own exposure, contrast,
+     saturation and warmth are not these: they are in Ember's light, on what it falls on, and not on spells or fog. needs: the control it shapes, without which it does nothing. */
+  { k: 'pEx', sec: 'colour', post: 1, t: 'Picture exposure', min: -2, max: 2, step: .05, unit: ' stops', tip: 'The whole finished picture: map, units, fog and spells. Up, the brightest parts ease toward white.' },
+  { k: 'pCon', sec: 'colour', post: 1, t: 'Picture contrast', min: -1, max: 1, step: .02, unit: '%', tip: 'The whole finished picture. Black and white stay where they are.' },
+  { k: 'pSat', sec: 'colour', post: 1, t: 'Picture saturation', min: -1, max: 1, step: .02, unit: '%', tip: 'Every colour in the whole finished picture, alike. -100% is black and white.' },
+  { k: 'pWarm', sec: 'colour', post: 1, t: 'Picture warmth', min: -1, max: 1, step: .02, unit: '', tip: 'The whole finished picture, cooler or warmer.' },
+  { k: 'vib', sec: 'colour', post: 1, t: 'Vibrance', min: -1, max: 1, step: .02, unit: '%', tip: 'Saturation for the duller colours most, the strong ones least. Greys and snow are left alone.' },
+  { k: 'tint', sec: 'colour', post: 1, t: 'Green to magenta', min: -1, max: 1, step: .02, unit: '', tip: 'Left is greener, right is more magenta. White never goes past white.' },
+  { k: 'gam', sec: 'colour', post: 1, t: 'Gamma (midtones)', min: -.5, max: .5, step: .01, unit: '%', tip: 'Brightens or darkens the midtones, and leaves black and white where they are.' },
+  { k: 'gsK', sec: 'grade', post: 1, t: 'Shadows: strength', min: 0, max: 1, step: .02, unit: '%', tip: 'How much of the colour goes into the shadows. Their brightness stays.' },
+  { k: 'gsC', sec: 'grade', post: 1, t: 'Shadows: colour', col: 1, def: '#2a5a9a', needs: 'gsK', tip: 'The colour for the shadows. Needs some strength.' },
+  { k: 'gsB', sec: 'grade', post: 1, t: 'Shadows: brightness', min: -1, max: 1, step: .02, unit: '%', tip: 'Lifts or deepens the darkest parts.' },
+  { k: 'gmK', sec: 'grade', post: 1, t: 'Midtones: strength', min: 0, max: 1, step: .02, unit: '%', tip: 'How much of the colour goes into the midtones. Their brightness is Gamma, above.' },
+  { k: 'gmC', sec: 'grade', post: 1, t: 'Midtones: colour', col: 1, def: '#c08a60', needs: 'gmK', tip: 'The colour for the midtones. Needs some strength.' },
+  { k: 'ghK', sec: 'grade', post: 1, t: 'Highlights: strength', min: 0, max: 1, step: .02, unit: '%', tip: 'How much of the colour goes into the highlights, snow too. Their brightness stays.' },
+  { k: 'ghC', sec: 'grade', post: 1, t: 'Highlights: colour', col: 1, def: '#ffc070', needs: 'ghK', tip: 'The colour for the highlights. Needs some strength.' },
+  { k: 'ghB', sec: 'grade', post: 1, t: 'Highlights: brightness', min: -1, max: 1, step: .02, unit: '%', tip: 'Brings the brightest parts down or up. Up, they ease toward white and keep their shades.' },
+  { k: 'gBal', sec: 'grade', post: 1, t: 'Shadow or highlight balance', min: -1, max: 1, step: .02, unit: '%', needs: 'ghK', tip: 'Where the shadows’ colour gives way to the highlights’. Needs some strength in either.' },
+  ...[['red', 'Reds'], ['org', 'Oranges'], ['yel', 'Yellows'], ['grn', 'Greens'], ['cyn', 'Cyans'], ['blu', 'Blues'], ['pur', 'Purples']].flatMap(([k, n]) => [
+    { k: k + 'H', sec: 'hue', of: k, post: 1, t: n + ': hue', min: -1, max: 1, step: .02, unit: '', tip: 'Turns this colour toward the one on either side. Greys and snow are left alone.' },
+    { k: k + 'S', sec: 'hue', of: k, post: 1, t: n + ': saturation', min: -1, max: 1, step: .02, unit: '%', tip: 'This colour alone, fading into the ones beside it. Greys and snow are left alone.' },
+    { k: k + 'L', sec: 'hue', of: k, post: 1, t: n + ': brightness', min: -1, max: 1, step: .02, unit: '%', tip: 'This colour alone, fading into the ones beside it. Greys and snow are left alone.' }]),
+  { k: 'blm', sec: 'fx', post: 1, t: 'Bloom', min: 0, max: 1, step: .02, unit: '%', tip: 'A glow round the brightest parts.' },
+  { k: 'blmT', sec: 'fx', post: 1, t: 'Bloom: threshold', min: -.4, max: .08, step: .01, unit: '%', needs: 'blm', tip: 'How bright a part must be to glow. Lower lets more in, snow first. Needs some bloom.' },
+  { k: 'blmS', sec: 'fx', post: 1, t: 'Bloom: size', min: -1, max: 2, step: .05, unit: '', needs: 'blm', tip: 'How far the glow spreads. Needs some bloom.' },
+  { k: 'vig', sec: 'fx', post: 1, t: 'Vignette', min: 0, max: 1, step: .02, unit: '%', tip: 'Darkens the picture toward its corners.' },
+  { k: 'shp', sec: 'fx', post: 1, t: 'Sharpening', min: 0, max: 1, step: .02, unit: '%', tip: 'Crisper edges.' },
+  { k: 'ao', sec: 'fx', post: 1, t: 'Ambient occlusion', min: 0, max: 1.5, step: .05, unit: '%', tip: 'Soft shade in creases and where things meet the ground.' },
+  { k: 'grn', sec: 'fx', post: 1, t: 'Film grain', min: 0, max: 1, step: .02, unit: '%', tip: 'Fine moving grain, most in the midtones.' },
 ];
+// starting points for Colour & effects: each takes the place of the section, and leaves the light alone
+const EMBER_LOOKS = {
+  Cold: { pWarm: -.4, pCon: .2, vib: .1, gsK: .24, gsC: '#1f4f9a', ghK: .14, ghC: '#a8d0ff', vig: .16 },
+  Warm: { pWarm: .46, pCon: .14, vib: .16, gsK: .12, gsC: '#5a3a70', ghK: .2, ghC: '#ffb45a', vig: .14 },
+  Moody: { pEx: -.45, pCon: .4, pSat: -.2, gsK: .28, gsC: '#164a66', ghB: -.16, vig: .44, ao: .6, grn: .16 },
+  Vivid: { pCon: .24, pSat: .1, vib: .4, shp: .2, blm: .1 },
+  Soft: { pCon: -.3, gam: .06, vib: .08, gsB: .16, blm: .3, blmS: .6, vig: .1 },
+};
+const EMBER_HUES = ['red', 'org', 'yel', 'grn', 'cyn', 'blu', 'pur'];
+// the adjustments with a look in place of all of Colour & effects ({}: none of it)
+function emberLookOn(A, look) { const o = emberAdjClean(A); for (const c of EMBER_CTL) if (c.sec) delete o[c.k]; return emberAdjClean(Object.assign(o, look)); }
+/* What the adjustments ask of the post pass: { post, ember }, or null for nothing. post is laid over the map's own look in the
+   Light Lab's terms (lightlab.js LL_DEF.post; its tone block is never turned on: it rolls bright snow off even at 0), ember is
+   what the pass has for this alone (gl.js FS_PP_COMP uEc, uEp, uHue): the whole picture's exposure, contrast, saturation and
+   warmth, vibrance, tint, grain, the highlights' brightness, and each
+   colour's hue, saturation and brightness. */
+function emberPost(A) {
+  A = emberAdjClean(A); const v = k => A[k] || 0, hex = k => A[k] || EMBER_CTL.find(c => c.k === k).def, post = {};
+  if (v('gam') || v('gsK') || v('gsB') || v('gmK') || v('ghK')) post.grade = { on: 1, lift: v('gsB') * .08, gamma: Math.pow(2, v('gam')), gammaC: hex('gmC'), gammaK: v('gmK') * .8,
+    splS: hex('gsC'), splSK: v('gsK') * .5, splH: hex('ghC'), splHK: v('ghK') * .3, bal: v('gsK') || v('ghK') ? v('gBal') : 0 };
+  if (post.grade && !v('gmK')) delete post.grade.gammaC; if (post.grade && !v('gsK')) delete post.grade.splS; if (post.grade && !v('ghK')) delete post.grade.splH;
+  if (v('blm')) post.bloom = { on: 1, thr: .9 + v('blmT'), strength: v('blm') * .6, radius: 1.6 + v('blmS') };
+  if (v('vig')) post.vig = { on: 1, str: v('vig') * .8, rad: .7, soft: .8 };
+  if (v('shp')) post.sharp = { on: 1, k: v('shp') };
+  if (v('ao')) post.ao = { on: 1, strength: v('ao'), radius: .55, bias: .03, power: 1.3, ground: .5 };
+  const hue = EMBER_HUES.flatMap(n => [v(n + 'H'), v(n + 'S'), v(n + 'L')]), k = [v('vib'), v('tint'), v('grn'), v('ghB')], pic = [v('pEx'), v('pCon'), v('pSat'), v('pWarm')];
+  const own = hue.concat(k, pic).some(x => x);
+  return own || Object.keys(post).length ? { post, ember: { k, pic, hue, anyHue: hue.some(x => x) } } : null;
+}
 // approved adjustments that are in the game, for everyone: { snowpass: { sun: .1 } } (the panel's Copy settings says which). None yet.
 const EMBER_SHIP = {};
 // the controls that do something on this map
@@ -77465,7 +77529,7 @@ function emberAdjClean(a) {
   const o = {}; if (!a || typeof a !== 'object') return o;
   for (const c of EMBER_CTL) {
     if (!Object.prototype.hasOwnProperty.call(a, c.k)) continue; const v = a[c.k];
-    if (c.col) { if (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) && v.toLowerCase() !== '#ffffff') o[c.k] = v.toLowerCase(); continue; }
+    if (c.col) { if (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) && v.toLowerCase() !== (c.def || '#ffffff')) o[c.k] = v.toLowerCase(); continue; }
     if (typeof v !== 'number' || !isFinite(v)) continue;
     const n = +(Math.round(Math.max(c.min, Math.min(c.max, v)) / c.step) * c.step).toFixed(4); if (n) o[c.k] = n;
   }
@@ -79761,8 +79825,11 @@ function createRenderer(canvas, opt = {}) {
       if (this.outFB) {   // the post: the spells' top layer and glow first, then the look over the frame, then the bars and marks drawn crisp over it
         if (this.vfx) { this.vfx.draw(1); this.vfx.bloom(); }
         PT.end(TM); this.outFB = null;
+        const M = passes.marks, A = passes.marksAdd;   // (the panel's effects never colour the marks: view.js marks)
+        if (M && M.n || A && A.n) { PT.layer(); if (M && M.n) { this.quadsLate(M, 'alpha'); this.coverLate(list, passes.alpha); } if (A) this.quadsLate(A, 'add'); PT.layerOver(); }
         if (passes.over) this.quads(passes.over, 'alpha', false);
       } else {
+        if (passes.marks) this.quads(passes.marks, 'alpha', true); if (passes.marksAdd) this.quads(passes.marksAdd, 'add', true);
         if (passes.over) this.quads(passes.over, 'alpha', false);
         if (this.vfx) { this.vfx.draw(1); this.vfx.bloom(); }   // (then their glow)
       }
@@ -79827,10 +79894,31 @@ function createRenderer(canvas, opt = {}) {
       gl.bindVertexArray(fogVao); gl.drawArrays(gl.TRIANGLES, 0, FOG_GRID * FOG_GRID * 6);
       gl.depthMask(true); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
     },
-    quads(b, mode, depth) {
+    // quads over the finished picture, hidden where the scene's own depth (a texture: the canvas has none by then) is nearer
+    // the marks over the finished picture: into the post's layer (PT.layer), hidden sample by sample by what stands in front, as
+    // they are when they are drawn in the scene
+    quadsLate(b, mode) { this.quads(b, mode, true, true); },
+    // what is drawn see-through over the marks in the scene (a thing being placed, a rope) is over them in the layer too: it is
+    // in the picture already, so here it only takes its share of them away
+    coverLate(list, alpha) {
+      const see = it => it.alpha != null && it.alpha < 1 && !it.mesh.tex;
+      if (list.some(see)) {
+        gl.useProgram(L.p); this.litUniforms(L.u); gl.enable(gl.BLEND); gl.blendFunc(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+        this.stats.draws += drawBatch(batch(list, see));
+        gl.depthMask(true); gl.disable(gl.BLEND);
+      }
+      if (alpha) this.quadsLate(alpha, 'cover');
+    },
+    quads(b, mode, depth, late) {
       if (!b.n) return;
-      gl.useProgram(Q.p); gl.uniformMatrix4fv(Q.u.uVP, false, this.vp); gl.uniform1f(Q.u.uTime, this.time); gl.uniform3fv(Q.u.uBend, this.bend);
-      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, mode === 'add' ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+      const q = late && late.p ? late : Q;
+      gl.useProgram(q.p); gl.uniformMatrix4fv(q.u.uVP, false, this.vp); gl.uniform1f(q.u.uTime, this.time); gl.uniform3fv(q.u.uBend, this.bend);
+      gl.enable(gl.BLEND);
+      // (late: the layer keeps its colour already multiplied, and its alpha is how much of the picture it hides: an added mark hides none)
+      if (!late) gl.blendFunc(gl.SRC_ALPHA, mode === 'add' ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+      else if (mode === 'add') gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+      else if (mode === 'cover') gl.blendFunc(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+      else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false); if (depth) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
       gl.bindVertexArray(qVao); gl.bindBuffer(gl.ARRAY_BUFFER, qBuf);
       const cnt = Math.min(b.n, QMAX);
@@ -80355,10 +80443,33 @@ uniform vec4 uHF; uniform vec3 uHFC; uniform float uHFn;   // height fog: densit
 uniform vec4 uTone; uniform vec2 uWB;   // exposure (EV), contrast, saturation; warmth, tint
 uniform vec3 uLift, uGamma, uGain; uniform vec4 uSplS, uSplH; uniform float uSplB;
 uniform vec4 uVig; uniform float uSharp;
+/* the lighting panel's own (emberlight.js emberPost), on a map made in Ember alone: every line of it is behind uEo.x, which is 0
+   for everything else. uEo: on, any single colour set; uEc: vibrance, green to magenta, grain, the highlights' brightness;
+   uHue: each colour's hue, saturation and brightness, for reds, oranges, yellows, greens, cyans, blues and purples */
+uniform vec2 uEo; uniform vec4 uEc, uEp; uniform vec3 uHue[7];   // (uEp: the picture's exposure in stops, contrast, saturation, warmth)
 out vec4 o;
+const float HUE_AT[8] = float[8](0., 30., 60., 120., 180., 240., 300., 360.);
 const vec3 LW = vec3(.2126, .7152, .0722);
 float h21(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7)))*43758.5453); }
 float vn(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f*f*(3. - 2.*f); return mix(mix(h21(i), h21(i + vec2(1., 0.)), u.x), mix(h21(i + vec2(0., 1.)), h21(i + vec2(1., 1.)), u.x), u.y); }
+vec3 hueRGB(float h, float mn, float mx){ return mn + (mx - mn)*clamp(abs(mod(h/60. + vec3(0., 4., 2.), 6.) - 3.) - 1., 0., 1.); }
+/* one colour's own hue, saturation and brightness: each hue takes the two colours it lies between, by a smooth share of each.
+   A colour must be one: nothing at a saturation of .28 and less (measured on the Snowy Pass: lit and shaded snow .07-.3, its
+   rock up to .24), all of it at .5 and more (units: half of them over .6). Brightness keeps the hue and stops at white. */
+vec3 oneColour(vec3 c){
+  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)), d = mx - mn, is = smoothstep(.28, .5, d/max(mx, 1e-3));
+  if(is <= 0.) return c;
+  float h = mx == c.r ? mod((c.g - c.b)/d, 6.) : mx == c.g ? (c.b - c.r)/d + 2. : (c.r - c.g)/d + 4.; h *= 60.;
+  vec3 k = vec3(0.);
+  for(int i = 0; i < 7; i++) if(h >= HUE_AT[i] && h < HUE_AT[i + 1]) k = mix(uHue[i], uHue[i == 6 ? 0 : i + 1], smoothstep(HUE_AT[i], HUE_AT[i + 1], h));
+  k *= is;
+  c = k.x != 0. ? hueRGB(mod(h + k.x*30. + 360., 360.), mn, mx) : c;
+  float l = dot(c, LW), lo = min(c.r, min(c.g, c.b)), hi = max(c.r, max(c.g, c.b));
+  float room = min(1., min(l/max(l - lo, 1e-3), (1. - l)/max(hi - l, 1e-3)) - 1.);
+  c = mix(vec3(l), c, 1. + (k.y > 0. ? k.y*max(room, 0.) : k.y));
+  float top = max(c.r, max(c.g, c.b));
+  return c*min(exp2(k.z*.8), 1./max(top, 1e-3));
+}
 void main(){
   vec3 c = texture(uScene, vUV).rgb;
   if(uOn1.w > .5){ vec3 n4 = texture(uScene, vUV + vec2(uPx.x, 0.)).rgb + texture(uScene, vUV - vec2(uPx.x, 0.)).rgb + texture(uScene, vUV + vec2(0., uPx.y)).rgb + texture(uScene, vUV - vec2(0., uPx.y)).rgb;
@@ -80369,20 +80480,37 @@ void main(){
     if(d < .99999){ vec4 p = uInv*vec4(vUV*2. - 1., d*2. - 1., 1.); vec3 P = p.xyz/p.w;
       float h = clamp((uHF.y - P.y)/max(uHF.y, .01), 0., 1.), n = mix(1., .55 + .9*vn(P.xz*.35 + vec2(uTime*.05, uTime*.03)), uHFn);
       L = mix(L, uHFC, clamp(uHF.x*pow(h, uHF.z)*n, 0., uHF.w)); } }
-  if(uOn0.y > .5) L += (texture(uB1, vUV).rgb*uBl.y + texture(uB2, vUV).rgb*uBl.z + texture(uB3, vUV).rgb*uBl.w)*uBl.x;
+  if(uOn0.y > .5){ vec3 b = (texture(uB1, vUV).rgb*uBl.y + texture(uB2, vUV).rgb*uBl.z + texture(uB3, vUV).rgb*uBl.w)*uBl.x;
+    L += uEo.x > .5 ? b*max(1. - L, 0.) : b; }   // (the panel's: toward white and never past it, so bright snow keeps its shades)
   if(uOn0.z > .5) L += texture(uRays, vUV).rgb*uRayC;
   if(uOn1.x > .5){
     L *= exp2(uTone.x)*vec3(1. + uWB.x*.12 - uWB.y*.03, 1. + uWB.y*.08, 1. - uWB.x*.12 - uWB.y*.03);
     L = mix(L, .8 + .2*(1. - exp(-(L - .8)/.2)), step(.8, L));   // a soft shoulder: extra light rolls off, never clips
   }
+  if(uEo.x > .5){
+    // exposure: up, along a curve from black to white that is its full strength in the dark and never passes white; down, plainly
+    float ek = exp2(uEp.x); L = max(L, 0.); if(uEp.x > 0.) L = L*ek/(1. + min(L, 1.)*(ek - 1.)); else L *= ek;
+    L *= uEp.w > 0. ? vec3(1., 1. - .1*uEp.w, 1. - .36*uEp.w) : vec3(1. + .34*uEp.w, 1. + .1*uEp.w, 1.);   // (warmth and tint only ever take away, so white stays in range)
+    L *= uEc.y > 0. ? vec3(1., 1. - .2*uEc.y, 1.) : vec3(1. + .16*uEc.y, 1., 1. + .16*uEc.y);   // (green to magenta)
+  }
   c = pow(max(L, 0.), vec3(1./2.2));
   if(uOn1.x > .5){ c = (c - .45)*uTone.y + .45; c = mix(vec3(dot(c, LW)), c, uTone.z); }
+  if(uEo.x > .5){
+    c = clamp(c, 0., 1.); if(uEo.y > .5) c = oneColour(c);
+    c += 1.6*uEp.y*c*(1. - c)*(c - .5);   // (contrast: an S through black, the middle and white, always rising: no shade is lost at either end)
+    c = clamp(mix(vec3(dot(c, LW)), c, 1. + uEp.z), 0., 1.);
+    float mx = max(c.r, max(c.g, c.b)), sat = (mx - min(c.r, min(c.g, c.b)))/max(mx, 1e-3);
+    c = clamp(mix(vec3(dot(c, LW)), c, 1. + uEc.x*(1. - sat)*smoothstep(.2, .45, sat)), 0., 1.);
+    // the highlights' brightness: down, by a share of what is bright; up, part of the way to white, so no two shades meet
+    float hi = smoothstep(.3, 1., dot(c, LW)); c = uEc.w < 0. ? c*(1. + .3*uEc.w*hi) : c + (1. - c)*.4*uEc.w*hi;
+  }
   if(uOn1.y > .5){
     c = clamp(c, 0., 1.); c = uGain*(c + uLift*(1. - c)); c = pow(max(c, 0.), 1./max(uGamma, vec3(.05)));
     float l = clamp(dot(c, LW), 0., 1.), bal = .5 + uSplB*.35, sw = 1. - smoothstep(0., bal, l), hw = smoothstep(bal, 1., l);
     c += (uSplS.rgb - dot(uSplS.rgb, LW))*uSplS.a*sw + (uSplH.rgb - dot(uSplH.rgb, LW))*uSplH.a*hw;   // (the hue pushed, the brightness kept)
   }
   if(uOn1.z > .5){ vec2 q = (vUV - .5)*vec2(uVig.w, 1.)*2.; c *= 1. - uVig.x*smoothstep(uVig.y, uVig.y + uVig.z, length(q)); }
+  if(uEo.x > .5 && uEc.z > 0.){ float l = clamp(dot(c, LW), 0., 1.); c += (h21(gl_FragCoord.xy + fract(uTime*7.31)*vec2(91.7, 47.3)) - .5)*.14*uEc.z*(.35 + 2.6*l*(1. - l)); }   // (grain)
   c += (fract(52.9829189*fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715)))) - .5)/255.;
   o = vec4(c, 1.);
 }`;
@@ -80405,6 +80533,9 @@ function gpuTimer(gl) {
     reset() { for (const k in ms) delete ms[k]; },
   };
 }
+const FS_PP_LAYER = `#version 300 es
+precision highp float; uniform sampler2D uT; out vec4 o;
+void main(){ o = texelFetch(uT, ivec2(gl_FragCoord.xy), 0); }`;
 function postGL(gl, R, prog, canvas) {
   const AO = prog(VS_SCR, FS_PP_AO), AOB = prog(VS_SCR, FS_PP_AOBLUR), BR = prog(VS_SCR, FS_PP_BRIGHT), BL = prog(VS_SCR, FS_BLUR), RY = prog(VS_SCR, FS_PP_RAYS), CO = prog(VS_SCR, FS_PP_COMP), vao = gl.createVertexArray();
   const tex = (w, h, ifmt, fmt, type, filt) => {
@@ -80415,7 +80546,7 @@ function postGL(gl, R, prog, canvas) {
   const tgt = (w, h) => { const t = tex(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.LINEAR), f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); return { t, f, w, h }; };
   const free = q => { if (!q) return; if (q.t) gl.deleteTexture(q.t); if (q.f) gl.deleteFramebuffer(q.f); };
   const S = { w: 0, h: 0, samples: Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 0) };
-  let T = {};
+  let T = {}, LY = null;
   function fit() {
     const w = canvas.width, h = canvas.height; if (S.w === w && S.h === h) return;
     S.w = w; S.h = h;
@@ -80443,6 +80574,18 @@ function postGL(gl, R, prog, canvas) {
   function blur(src, dst, dx, dy) { gl.useProgram(BL.p); bindT(BL.u.uT, 0, src.t); gl.uniform2f(BL.u.uD, dx / src.w, dy / src.h); draw(BL, dst); }
   const P = {
     stats: { samples: 0 },
+    // a layer over the finished picture (after end()). It is the scene's own target, whose colour is done with until the next
+    // begin(): cleared, with the scene's depth still in it, so what is drawn is tested at every sample, and nothing more is made
+    layer() {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, S.ms || S.f); gl.viewport(0, 0, S.w, S.h);
+      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    },
+    layerOver() {
+      if (S.ms) { gl.bindFramebuffer(gl.READ_FRAMEBUFFER, S.ms); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, S.f); gl.blitFramebuffer(0, 0, S.w, S.h, 0, 0, S.w, S.h, gl.COLOR_BUFFER_BIT, gl.NEAREST); }
+      gl.disable(gl.DEPTH_TEST); gl.depthMask(false); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.bindVertexArray(vao);
+      LY = LY || prog(VS_SCR, FS_PP_LAYER); gl.useProgram(LY.p); bindT(LY.u.uT, 0, S.t); draw(LY, null);   // (made at the first mark drawn late)
+      gl.bindVertexArray(null); gl.disable(gl.BLEND); gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
+    },
     begin() { fit(); const f = S.ms || S.f; gl.bindFramebuffer(gl.FRAMEBUFFER, f); P.stats.samples = S.ms ? S.samples : 0; return f; },
     end(TM) {
       const L = R.look, w = S.w, h = S.h;
@@ -80491,6 +80634,7 @@ function postGL(gl, R, prog, canvas) {
       if (gr.on) { gl.uniform3fv(u.uLift, gr.lift); gl.uniform3fv(u.uGamma, gr.gamma); gl.uniform3fv(u.uGain, gr.gain); gl.uniform4fv(u.uSplS, gr.splS); gl.uniform4fv(u.uSplH, gr.splH); gl.uniform1f(u.uSplB, gr.bal); }
       if (vg[0]) gl.uniform4f(u.uVig, vg[1], vg[2], vg[3], w / h);
       if (sp[0]) gl.uniform1f(u.uSharp, sp[1]);
+      const em = L.ember; gl.uniform2f(u.uEo, em ? 1 : 0, em && em.anyHue ? 1 : 0); if (em) { gl.uniform4fv(u.uEc, em.k); gl.uniform4fv(u.uEp, em.pic); if (em.anyHue) gl.uniform3fv(u.uHue, em.hue); }
       draw(CO, null);
       gl.activeTexture(gl.TEXTURE0); gl.bindVertexArray(null); gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
     },
@@ -96741,6 +96885,17 @@ const mapLite = () => typeof MAP_LITE !== 'undefined' && !!MAP_LITE;
 function gfxSet(k) { GFX = GFX_LV[k] ? k : 'auto'; try { localStorage.setItem('runehold.gfx', GFX); } catch (e) {} qScale = GFX_LV[GFX].q; if (RD) { RD.shadowOn = GFX_LV[GFX].sh; RD.uq = GFX_LV[GFX].uq; } if (typeof huLodFlush === 'function') huLodFlush(); if (typeof layoutAll === 'function') layoutAll(); return GFX; }
 const ENV = {};
 const QG = new QB(4000), QA = new QB(1600), QADD = new QB(4200), QO = new QB(900);
+/* The marks (selection, ranges, build grid, path, damage map, boss timer rings): where the lighting panel's effects colour the
+   finished picture (RD.look.ember), they go to batches of their own, drawn after it and behind what stands in front (gl.js
+   quadsLate, PT.layer). Anywhere else they go where they always have, in the order they always have. */
+const QM = new QB(1600), QMA = new QB(200); let MARKS = false;
+const _mkG = { ground: (...a) => QM.ground(...a), quad: (...a) => QM.quad(...a), bill: (...a) => QM.bill(...a), beam: (...a) => QM.beam(...a) }, _mkA = { ground: (...a) => QMA.ground(...a), bill: (...a) => QMA.bill(...a) };
+function marks(f, ...a) {
+  if (!MARKS) return f(...a);
+  Object.assign(QG, _mkG); Object.assign(QADD, _mkA);
+  try { return f(...a); } finally { for (const k in _mkG) delete QG[k]; for (const k in _mkA) delete QADD[k]; }
+}
+const markQ = () => MARKS ? QM : QG;
 const DL = []; let dlN = 0;
 const CAM = { pitch: 57 * Math.PI / 180, fov: 32 * Math.PI / 180, tz: 7, dist: 40, oh: 10, eye: [5.5, 18, 20], tgt: [5.5, 0, 7], zoom: { z: 1, cx: 0, cy: 0 } };
 // The battlefield camera is orthographic: every cell is seen at the same angle and the same size, top row to bottom.
@@ -97473,7 +97628,7 @@ function renderView(dt) {
   if (!RD) return;
   VLIVE = !G.paused && (G.state === 'play' || G.state === 'demo');
   vt += dt; RD.time = vt; VDT = Math.min(.1, Math.max(0, dt));
-  dlN = 0; QG.reset(); QA.reset(); QADD.reset(); QO.reset();
+  dlN = 0; QG.reset(); QA.reset(); QADD.reset(); QO.reset(); QM.reset(); QMA.reset(); MARKS = !!(RD.look && RD.look.ember && !RD.postFail);
   const sh = G.shake > 0 ? G.shake : 0, nu = typeof hwNudge === 'function' ? hwNudge() : null;   // (nu: the big hits' nudge, hitweight.js)
   setCam(CAM.tz, CAM.oh, W / H, (sh ? R_(-1, 1) * sh * .18 : 0) + (nu ? nu[0] : 0), (sh ? R_(-1, 1) * sh * .18 : 0) + (nu ? nu[1] : 0));
   // environment
@@ -97517,10 +97672,10 @@ function renderView(dt) {
   if (!TH.noKeep && !SCENE_OFF) drawKeepFx();
   if (ENV.fx) drawMapFx();
   if (G.towers) {
-    if (G.buildType && G.state === 'play') drawGridFx();
-    drawPath();
-    drawWallZone();
-    if (typeof dmapDraw === 'function') dmapDraw();   // the damage map, on the ground under units and foes (dmgmap.js)
+    if (G.buildType && G.state === 'play') marks(drawGridFx);
+    marks(drawPath);
+    marks(drawWallZone);
+    if (typeof dmapDraw === 'function') marks(dmapDraw);   // the damage map, on the ground under units and foes (dmgmap.js)
     for (const d of G.decals) {
       const a = Math.min(1, d.life / d.max * 1.6);
       if (d.k === 'scorch') QG.ground(d.x, d.z, .02, d.r, d.r, c4(d.col, .75 * a), 9, d.seed, d.rot);
@@ -97547,16 +97702,16 @@ function renderView(dt) {
     drawRelicFx();
     if (typeof spellFxDraw === 'function') spellFxDraw();   // the spells' sigils, beams and zones (spellfx.js)
     drawParts();
-    drawSelection();
+    marks(drawSelection);
     drawKeepAge();
-    drawGhost();
+    marks(drawGhost);
     if (G.hero) drawHeroFx();
     if (typeof drawSynergyGlow === 'function') drawSynergyGlow(vt);
   }
   drawAmbient(dt);
   if (TH.shafts === 'moon') drawMoonShafts(); else if (TH.shafts === 'forest') { drawForestShafts(); drawLitPatches(); } else if (TH.shafts !== 'none') drawSunShafts();
   const list = DL.slice(0, dlN);
-  RD.render(list, { ground: QG, alpha: QA, add: QADD, over: QO });
+  RD.render(list, { ground: QG, alpha: QA, add: QADD, over: QO, marks: QM, marksAdd: QMA });
   { let v = 0, sv = 0; for (let k = 0; k < dlN; k++) { const it = DL[k], n = it.mesh.count; v += n; if (it.shadow) sv += n; }   // (one object a frame, kept: tests read it)
     const S = window.__stats || (window.__stats = {}); S.items = dlN; S.glDraws = RD.stats.draws; S.glShadowDraws = RD.stats.shadowDraws; S.verts = v; S.shadowVerts = sv; S.quads = QG.n + QA.n + QADD.n + QO.n; }
 }
@@ -97787,7 +97942,7 @@ function drawCreeps(dt) {
       QADD.ground(c.x, c.y, .034, er * 1.9, er * 1.9, [1, .7, .25, .16], 1, 0);
       if (VLIVE && Math.random() < dt * 6) part({ k: 'spark', x: c.x + R_(-er, er), z: c.y + R_(-er, er) * .6, h: creepBaseY(c) + R_(.1, .5), vh: R_(.4, .8), drag: 1, life: .6, max: .6, size: .06, col: '#ffd76a' });
     }
-    if (G.sel && G.sel.ref === c) QG.ground(c.x, c.y, .035, r * 1.5, r * 1.5, [1, .35, .25, .95], 3, .14);
+    if (G.sel && G.sel.ref === c) markQ().ground(c.x, c.y, .035, r * 1.5, r * 1.5, [1, .35, .25, .95], 3, .14);
     if (c.age < .5) QADD.bill(RD, c.x, .5, c.y, 1.1 * (1 - c.age * 2), 1.1 * (1 - c.age * 2), [.7, .4, 1, .7], 1, 0);
     // health bar
     const isSel = G.sel && G.sel.ref === c;
@@ -97834,7 +97989,7 @@ function drawMound(c, dt) {
   QA.bill(RD, c.x, .1, c.y, r * 1.7 * w + .15, .26, [.5, .39, .24, .95], 2, 0);
   QA.bill(RD, c.x - .08, .16, c.y, .14, .12, [.38, .28, .17, .95], 2, 0); QA.bill(RD, c.x + .1, .14, c.y + .03, .12, .1, [.42, .31, .19, .95], 2, 0);
   if (VLIVE && Math.random() < dt * 14) part({ k: 'chunk', x: c.x + R_(-.2, .2), z: c.y + R_(-.2, .2), h: .05, vh: R_(.5, 1), g: 7, life: .35, max: .35, size: R_(.03, .06), col: '#8a6a44' });
-  if (G.sel && G.sel.ref === c) QG.ground(c.x, c.y, .035, r * 1.5, r * 1.5, [1, .35, .25, .95], 3, .14);
+  if (G.sel && G.sel.ref === c) markQ().ground(c.x, c.y, .035, r * 1.5, r * 1.5, [1, .35, .25, .95], 3, .14);
 }
 // corpses on the field while a Necromancer or Carrion Beast is about: burned ones are ash, shattered ones are ice
 function drawEcoCorpses(dt) {
@@ -105566,94 +105721,204 @@ if (typeof window !== 'undefined' && window.addEventListener) window.addEventLis
   dmapToggle();
 });
 
-/* ---------- Top scores: everyone's best wave, signed in with claude.ai ----------
-   Each player's best wave on each difficulty sits in one shared document, scores/<their claude.ai id>. The page's
-   rules let each player write only their own, and the keep's owner tidy any of them. Names come from the claude.ai
-   profile, or a name the player sets for the board. Standard runs count; challenges and Tower Wars don't.
-   Where the page can't reach the store (signed out, opened outside claude.ai, or a viewer who may only read), the
-   board says so, and your best stays on this device as before. */
-const BOARD = { tried: false, db: null, user: null, me: null, rows: null, fresh: false, slow: false, err: '', canPost: null, tab: 'normal', wq: Promise.resolve(), live: null, last: null };
+/* ---------- Top scores, the standalone web version: Discord sign-in through Supabase ----------
+   Used instead of board.js when the game is built for its own website (./build_web.sh). The server does the
+   counting (see web/supabase/schema.sql): a run is opened there when a game starts, each cleared wave is reported as
+   it happens, and the server checks every report against its own clock before a wave counts. The board only shows
+   waves the server counted. Nothing here can write a score directly.
+   Talks to Supabase over plain fetch (its Auth, REST and RPC endpoints), no library: the page's security policy
+   allows scripts from this site only. Works without it all: no config, offline or signed out, the game plays as
+   ever and your best stays on this device. */
+const RKC = (typeof window !== 'undefined' && window.RK_CONFIG) || {};
+const SB = { url: String(RKC.supabaseUrl || '').trim().replace(/\/+$/, ''), key: String(RKC.supabaseAnonKey || '').trim() };
+SB.on = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/.test(SB.url) && SB.key.length > 30;
+const GAME_VERSION = 3;   // raise it when the rules change; the server's min_version setting turns older copies away
+const BOARD = { tried: false, rows: {}, rowsAt: {}, err: '', me: null, tab: 'normal', last: null, back: null };
 const BOARD_NICK_MAX = 20;
+const lsJ = (k, v) => { if (v === undefined) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } } try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+/* the mode a score was set in. 'campaign': a force run (Begin, or a location on the Chronicles map); 'classic': the
+   elemental towers. A score from before the board kept modes (web/supabase/mode.sql) reads its build's force when it has
+   one, else Campaign: the main mode for the whole life of the online board. */
+const BOARD_MODES = { campaign: 'Campaign', classic: 'Classic', chronicles: 'Chronicles' };
+const boardModeNow = () => G && G.force ? 'campaign' : 'classic';
+const lbMode = x => x && BOARD_MODES[x.mode] ? x.mode : x && x.build && x.build.force ? (x.build.force === 'Classic' ? 'classic' : 'campaign') : 'campaign';
+const lbModeTip = (m, r) => BOARD_MODES[m] + (r ? ` · ${riteName(r)}: ${RITES[r - 1].name}` : '');
+const b64u = a => btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+/* --- signing in (Discord, through Supabase Auth with PKCE) --- */
+let SESS = lsJ('rk.auth'), refreshing = null;
+async function sbSignIn() {
+  if (!SB.on) return;
+  const v = b64u(crypto.getRandomValues(new Uint8Array(48)));
+  const ch = b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))));
+  lsJ('rk.pkce', { v, at: Date.now() });
+  const back = location.origin + location.pathname;
+  location.assign(`${SB.url}/auth/v1/authorize?provider=discord&redirect_to=${encodeURIComponent(back)}&code_challenge=${ch}&code_challenge_method=s256&scopes=identify`);
+}
+function sbKeep(s) {
+  if (!s || !s.access_token || !s.refresh_token) return null;
+  SESS = { access_token: s.access_token, refresh_token: s.refresh_token, expires_at: s.expires_at || Math.floor(Date.now() / 1000) + (s.expires_in || 3600), uid: (s.user && s.user.id) || (SESS && SESS.uid) || null };
+  lsJ('rk.auth', SESS); return SESS;
+}
+async function sbAuthPost(grant, body) {
+  const r = await fetch(`${SB.url}/auth/v1/token?grant_type=${grant}`, { method: 'POST', headers: { apikey: SB.key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(j.error_description || j.msg || ('auth ' + r.status)), { status: r.status });
+  return j;
+}
+// back from Discord: swap the one-time code for a session, and tidy the address bar
+async function sbCallback() {
+  const q = new URLSearchParams(location.search), code = q.get('code'), err = q.get('error_description') || q.get('error');
+  if (!code && !err) return;
+  history.replaceState(null, '', location.pathname + location.hash);
+  if (err) { BOARD.signinErr = err; return; }
+  const pk = lsJ('rk.pkce'); lsJ('rk.pkce', null);
+  if (!pk || Date.now() - pk.at > 15 * 60 * 1000) { BOARD.signinErr = 'The sign-in took too long. Please try again.'; return; }
+  try { sbKeep(await sbAuthPost('pkce', { auth_code: code, code_verifier: pk.v })); BOARD.justIn = true; }
+  catch (e) { BOARD.signinErr = 'Sign-in didn’t complete. Please try again.'; }
+}
+// a fresh access token, renewed a minute before it runs out (one renewal at a time)
+async function sbToken() {
+  if (!SESS) return null;
+  if (SESS.expires_at - Date.now() / 1000 > 60) return SESS.access_token;
+  if (!refreshing) refreshing = sbAuthPost('refresh_token', { refresh_token: SESS.refresh_token }).then(sbKeep)
+    .catch(e => { if (e.status >= 400 && e.status < 500) { SESS = null; lsJ('rk.auth', null); BOARD.me = null; } return null; })
+    .finally(() => { refreshing = null; });
+  const s = await refreshing; return s ? s.access_token : null;
+}
+async function sbSignOut() {
+  const t = SESS && SESS.access_token;
+  SESS = null; lsJ('rk.auth', null); BOARD.me = null; RUN = null; lsJ('rk.run', null);
+  if (t) fetch(`${SB.url}/auth/v1/logout`, { method: 'POST', headers: { apikey: SB.key, Authorization: 'Bearer ' + t } }).catch(() => {});
+  boardPaint();
+}
+// the REST and RPC calls: signed in, as the player; otherwise with the public key (reading the board only)
+async function sbCall(path, body, asUser) {
+  const tok = asUser ? await sbToken() : null;
+  if (asUser && !tok) throw Object.assign(new Error('signed out'), { status: 401 });
+  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 12000);
+  try {
+    // the public key goes only in `apikey`: the new sb_publishable_ keys aren't JWTs and are refused as a Bearer token
+    const h = { apikey: SB.key, 'Content-Type': 'application/json' };
+    if (tok) h.Authorization = 'Bearer ' + tok;
+    const r = await fetch(SB.url + path, { method: body ? 'POST' : 'GET', signal: ctl.signal, headers: h, body: body ? JSON.stringify(body) : undefined });
+    if (!r.ok) throw Object.assign(new Error('http ' + r.status), { status: r.status });
+    return r.status === 204 ? null : await r.json();
+  } finally { clearTimeout(tm); }
+}
+const sbRpc = (fn, args) => sbCall('/rest/v1/rpc/' + fn, args || {}, true);
+
+/* --- start-up --- */
 function boardInit() {
   if (BOARD.tried) return BOARD.ready;
   BOARD.tried = true;
   return BOARD.ready = (async () => {
-    const use = window.claude && typeof window.claude.use === 'function' ? n => window.claude.use(n).catch(() => null) : null;
-    if (!use) { BOARD.rows = []; BOARD.err = 'outside'; boardPaint(); return; }
-    const [db, user] = await Promise.all([use('db'), use('user')]);
-    BOARD.db = db; BOARD.user = user;
-    if (user) { try { BOARD.me = await user.me(); } catch (e) {} try { BOARD.canPost = await user.can('data.write'); } catch (e) {} }
-    if (!db) { BOARD.rows = []; BOARD.err = 'nodb'; boardPaint(); return; }
-    const t = setTimeout(() => { BOARD.slow = true; boardPaint(); }, 10000);   // the store not answering yet: say so, keep listening
-    try {
-      db.collection('scores').limit(500).onSnapshot(snap => {
-        BOARD.rows = snap.docs.filter(d => d.exists).map(d => Object.assign({ id: d.id }, d.data()));
-        if (!snap.metadata.fromCache) { BOARD.fresh = true; BOARD.slow = false; clearTimeout(t); }
-        boardPaint();
-      }, e => { clearTimeout(t); BOARD.err = e && e.code === 'revoked' ? 'nodb' : 'down'; if (!BOARD.rows) BOARD.rows = []; boardPaint(); });
-    } catch (e) { clearTimeout(t); BOARD.rows = []; BOARD.err = 'down'; boardPaint(); }
+    if (!SB.on) { BOARD.err = 'off'; boardPaint(); return; }
+    await sbCallback();
+    if (SESS) await boardLoadMe();
+    if (BOARD.signinErr) toast(BOARD.signinErr); else if (BOARD.justIn && BOARD.me) toast(`Signed in as ${BOARD.me.name}. Your runs now count on the scoreboard.`);
+    RUN = lsJ('rk.run'); if (RUN && (!SESS || RUN.uid !== SESS.uid)) RUN = null;
+    if (RUN && RUN.q && RUN.q.length) runFlush();
+    boardFetch(DIFFS[diffPick] ? diffPick : 'normal');
   })();
 }
-const boardMyId = () => (BOARD.me && BOARD.me.id) || null;
-const boardMine = () => { const id = boardMyId(); return id && BOARD.rows ? BOARD.rows.find(r => r.id === id) || null : null; };
-const boardEntry = (r, diff) => { const e = r && r[diff]; return e && typeof e === 'object' && Number.isFinite(+e.w) && +e.w > 0 ? e : null; };
-// the standings: the highest Rite of Passage first, then the best wave, the earlier one ahead on a tie
-const boardKey = e => (e.r | 0) * 100000 + +e.w;
-function boardRank(diff) {
-  return (BOARD.rows || []).map(r => ({ r, e: boardEntry(r, diff) })).filter(x => x.e)
-    .sort((a, b) => (boardKey(b.e) - boardKey(a.e)) || (Date.parse(a.e.at) || 0) - (Date.parse(b.e.at) || 0));
+async function boardLoadMe() {
+  try {
+    const tok = await sbToken(); if (!tok) return;
+    if (!SESS.uid) { const u = await fetch(`${SB.url}/auth/v1/user`, { headers: { apikey: SB.key, Authorization: 'Bearer ' + tok } }).then(r => r.ok ? r.json() : null); if (u && u.id) { SESS.uid = u.id; lsJ('rk.auth', SESS); } }
+    if (!SESS.uid) return;
+    const rows = await sbCall(`/rest/v1/profiles?select=display_name,banned&id=eq.${encodeURIComponent(SESS.uid)}`, null, true);
+    BOARD.me = rows && rows[0] ? { id: SESS.uid, name: rows[0].display_name, banned: !!rows[0].banned } : { id: SESS.uid, name: '', banned: false };
+  } catch (e) { if (SESS) BOARD.me = BOARD.me || { id: SESS.uid, name: '', banned: false }; }
+  boardPaint();
 }
-/* the mode each best was set in (the entry's m): 'campaign', a force run (Begin, or a location on the Chronicles map);
-   'classic', the elemental towers. An entry from before the board kept modes has none and reads as Campaign, the main
-   mode the whole time this board has stood. */
-const BOARD_MODES = { campaign: 'Campaign', classic: 'Classic', chronicles: 'Chronicles' };
-const boardModeNow = () => G && G.force ? 'campaign' : 'classic';
-const lbMode = e => e && BOARD_MODES[e.m] ? e.m : 'campaign';
-const lbModeTip = (m, r) => BOARD_MODES[m] + (r ? ` · ${riteName(r)}: ${RITES[r - 1].name}` : '');
-const boardNick = r => r && typeof r.nick === 'string' ? r.nick.replace(/[\u0000-\u001f]/g, '').trim().slice(0, BOARD_NICK_MAX) : '';
-// write my own document (one write at a time; it is whole, so it carries my other difficulties along)
-function boardWrite(patch) {
-  const id = boardMyId(); if (!BOARD.db || !id) return Promise.resolve(false);
-  return BOARD.wq = BOARD.wq.then(async () => {
-    const cur = boardMine(), body = Object.assign({ v: 1 }, cur ? Object.fromEntries(Object.entries(cur).filter(([k]) => k !== 'id')) : {}, patch);
-    try { await BOARD.db.doc('scores/' + id).set(body); BOARD.canPost = true;
-      if (BOARD.rows) BOARD.rows = BOARD.rows.filter(r => r.id !== id).concat([Object.assign({ id }, body)]);   // ours, right away (the live update follows)
-      boardPaint(); return true; }
-    catch (e) { if (e && e.code === 'invalid_argument') BOARD.canPost = false; else BOARD.err = e && e.code === 'quota_exceeded' ? 'full' : BOARD.err; boardPaint(); return false; }
-  });
-}
-// a run has ended: post it if it beats my best on that difficulty
-async function boardPost(w, won) {
-  if (!(w > 0) || G.chal || (typeof TW !== 'undefined' && TW) || !DIFFS[G.diff]) return { why: 'skip' };
-  await boardInit();
-  if (!BOARD.db || !boardMyId()) return { why: BOARD.err || 'signin' };
-  if (BOARD.canPost === false) return { why: 'readonly' };
-  if (!BOARD.fresh) await new Promise(r => { const t0 = Date.now(), k = setInterval(() => { if (BOARD.fresh || Date.now() - t0 > 6000) { clearInterval(k); r(); } }, 200); });
-  const diff = G.diff, prev = boardEntry(boardMine(), diff), rite = G.rite | 0;
-  if (prev && boardKey(prev) >= boardKey({ r: rite, w })) return { why: 'notbest', best: +prev.w, rite: prev.r | 0, mode: lbMode(prev), rank: boardRank(diff).findIndex(x => x.r.id === boardMyId()) + 1 };
-  const ok = await boardWrite({ [diff]: { w, won: !!won, map: G.map || 'meadow', r: rite, m: boardModeNow(), at: new Date().toISOString() } });
-  if (!ok) return { why: BOARD.canPost === false ? 'readonly' : 'down' };
-  const rank = boardRank(diff).findIndex(x => x.r.id === boardMyId()) + 1;
-  return { why: 'posted', best: w, rank, prev: prev ? +prev.w : 0 };
-}
-// the line under a finished run
-function boardEndLine(res) {
-  if (res.why === 'posted') return res.rank === 1 ? 'New best, and top of the board!' : `New best posted: you're #${res.rank} on the board.`;
-  if (res.why === 'notbest') return `Your best on the board stays wave ${res.best} (${BOARD_MODES[res.mode] || 'Campaign'}${res.rite ? ', ' + riteName(res.rite) : ''})${res.rank ? `, #${res.rank}` : ''}.`;
-  if (res.why === 'skip') return G.chal ? 'Challenge runs keep their own best; the board is for standard runs.' : '';
-  if (res.why === 'readonly') return 'You can see the top scores, but this view can’t post to them.';
-  if (res.why === 'outside' || res.why === 'nodb' || res.why === 'signin') return 'Sign in to claude.ai and open the game there to post your score.';
-  return 'The scoreboard can’t be reached right now.';
-}
-// the leader on a difficulty, for the title screen
-function boardLeader(diff) { const top = boardRank(diff)[0]; return top ? top : null; }
-async function boardNames(ids) {
-  const out = {}; for (const id of ids) out[id] = { name: '', avatarUrl: '' };
-  if (BOARD.user && ids.length) { try { Object.assign(out, await BOARD.user.profiles(ids)); } catch (e) {} }
-  return out;
+// the standings on one difficulty, from the server's public view (kept a minute)
+async function boardFetch(diff, force) {
+  if (!SB.on) return;
+  if (!force && BOARD.rowsAt[diff] && Date.now() - BOARD.rowsAt[diff] < 60000) return;
+  BOARD.rowsAt[diff] = Date.now();
+  try {
+    const q = c => sbCall(`/rest/v1/leaderboard?select=${c}wave,won,map,run_seconds,achieved_at,user_id,display_name,rank&diff=eq.${diff}&order=rank.asc,achieved_at.asc&limit=50`);
+    let rows = null;   // ask for the newest columns first; a server not yet given mode.sql (or the rites) answers 400 to them
+    for (const c of ['mode,rite,', 'rite,', '']) { try { rows = await q(c); break; } catch (e) { if (e.status !== 400 || !c) throw e; } }
+    BOARD.rows[diff] = rows;
+    BOARD.err = '';
+  } catch (e) { BOARD.err = 'down'; BOARD.rowsAt[diff] = 0; if (!BOARD.rows[diff]) BOARD.rows[diff] = null; }
+  boardPaint();
 }
 
-/* the board itself, an overlay like the others */
+/* --- the run: opened on the server at the start, each cleared wave reported as it happens --- */
+let RUN = null, flushing = false, flushWait = 0;
+function runSave() { lsJ('rk.run', RUN); }
+async function boardRunStart() {
+  RUN = null; lsJ('rk.run', null);
+  if (!SB.on || !SESS || G.chal || G.vs || (typeof TW !== 'undefined' && TW) || !DIFFS[G.diff]) return;
+  const mine = RUN = { id: null, uid: SESS.uid, diff: G.diff, ack: 0, q: [], dead: '', best: 0, rank: 0 };
+  try {
+    const args = { p_diff: G.diff, p_map: G.map || 'meadow', p_version: GAME_VERSION };
+    let r; try { r = await sbRpc('run_start', Object.assign({ p_rite: G.rite | 0 }, args)); }
+    catch (e) { if (e.status !== 404 && e.status !== 400) throw e; r = await sbRpc('run_start', args); }   // a server from before the rites: the run counts without one
+    if (RUN !== mine) return;
+    if (r && r.ok) { mine.id = r.run; runSave(); if (mine.q.length) runFlush();
+      sbRpc('run_mode', { p_run: r.run, p_mode: boardModeNow() }).catch(() => {}); }   // (a server without mode.sql says no; the score still counts)
+    else mine.dead = (r && r.why) || 'start';
+  } catch (e) { if (RUN === mine) mine.dead = e.status === 401 ? 'signin' : 'offline'; }
+}
+function boardWaveCleared(ws) {
+  if (!RUN || RUN.dead || !ws || !ws.length) return;
+  RUN.q.push({ first: Math.min.apply(null, ws), last: Math.max.apply(null, ws), kills: G.stats.kills | 0 }); runSave();
+  runFlush();
+}
+// send what's waiting, in order: everything not yet counted goes as one stretch of waves (at most 10 at a time),
+// starting right after the last wave the server counted. A lost connection waits and tries again.
+async function runFlush() {
+  if (flushing || !RUN || !RUN.id || RUN.dead) return;
+  flushing = true; const run = RUN;
+  try {
+    while (run === RUN && run.q.length && !run.dead) {
+      const last = Math.max.apply(null, run.q.map(x => x.last)), kills = run.q[run.q.length - 1].kills, first = run.ack + 1;
+      if (last < first) { run.q = []; break; }
+      const upto = Math.min(last, first + 9);
+      let r;
+      try { r = await sbRpc('run_clear', { p_run: run.id, p_first: first, p_last: upto, p_kills: kills }); }
+      catch (e) { if (e.status === 401) { run.dead = 'signin'; break; } flushWait = Math.min(60000, (flushWait || 2000) * 2); setTimeout(runFlush, flushWait); break; }
+      flushWait = 0;
+      if (r && r.ok) { run.ack = r.wave; if (r.best) { run.best = r.best; run.rank = r.rank; } if (r.new_best) BOARD.rowsAt[run.diff] = 0; run.q = run.q.filter(x => x.last > run.ack); }
+      else { run.dead = (r && (r.reason || r.why)) || 'rejected'; run.q = []; }
+      runSave();
+    }
+  } finally { flushing = false; }
+}
+// a run has ended: send what's left, close it, and say where it stands
+async function boardPost(w, won) {
+  if (!SB.on) return { why: 'off' };
+  if (G.chal || (typeof TW !== 'undefined' && TW)) return { why: 'skip' };
+  if (!SESS) return { why: 'signin' };
+  const run = RUN;
+  if (!run) return { why: 'unranked' };
+  for (let k = 0; k < 20 && (flushing || (run.q.length && !run.dead && run.id)); k++) { if (!flushing) runFlush(); await new Promise(r => setTimeout(r, 300)); }
+  if (run.id && !run.dead) sbRpc('run_end', { p_run: run.id }).catch(() => {});
+  if (RUN === run) { RUN = null; lsJ('rk.run', null); }
+  if (run.dead) return { why: 'dead', reason: run.dead };
+  if (run.q.length) return { why: 'pending' };
+  boardFetch(run.diff, true);
+  return run.ack >= w && run.best ? { why: run.best === run.ack ? 'posted' : 'notbest', best: run.best, rank: run.rank, wave: run.ack } : { why: run.best ? 'notbest' : 'unranked', best: run.best, rank: run.rank };
+}
+function boardEndLine(res) {
+  switch (res.why) {
+    case 'posted': return res.rank === 1 ? `New best, wave ${res.best}, and top of the board!` : `New best: wave ${res.best}, #${res.rank} on the board.`;
+    case 'notbest': return `Your best on the board stays as it was${res.rank ? ` (#${res.rank})` : ''}.`;
+    case 'skip': return G.chal ? 'Challenge runs keep their own best; the board is for standard runs.' : '';
+    case 'signin': return 'Sign in with Discord (Top scores, on the title screen) before your next run to post your score.';
+    case 'pending': return 'Your last waves are still on their way to the scoreboard; they’ll count when the connection is back.';
+    case 'dead': return { offline: 'This run wasn’t counted: the scoreboard couldn’t be reached when it began.', old_version: 'This copy of the game is out of date: refresh the page to post scores again.', banned: 'This account can’t post scores.', rate_limited: 'Too many runs started in the last hour: this one wasn’t counted.', expired: 'This run went on too long (over a day and a half) to count.', signin: 'You were signed out during this run, so it wasn’t counted.' }[res.reason] || 'This run wasn’t counted: it didn’t pass the scoreboard’s checks.';
+    case 'off': return '';
+    default: return 'This run wasn’t counted on the scoreboard.';
+  }
+}
+function boardLeader(diff) { const r = BOARD.rows[diff]; return r && r.length ? r[0] : null; }
+
+/* --- the board itself, an overlay like the others --- */
 function openBoard(back) {
   boardInit(); BOARD.back = back || titleScreen; BOARD.tab = 'normal';
   showOverlay(`
@@ -105662,75 +105927,207 @@ function openBoard(back) {
     <ol class="lb" id="lbList" aria-live="polite"><li class="lb-note">Loading the board…</li></ol>
     <div class="lb-me" id="lbMe"></div>
     <button class="btn ghost" id="lbBack">Back</button>`, 'board');
-  for (const b of ovp.querySelectorAll('[data-lbd]')) b.onclick = () => { BOARD.tab = b.dataset.lbd; for (const o of ovp.querySelectorAll('[data-lbd]')) o.setAttribute('aria-pressed', o === b); sfx('click'); boardPaint(); };
+  for (const b of ovp.querySelectorAll('[data-lbd]')) b.onclick = () => { BOARD.tab = b.dataset.lbd; for (const o of ovp.querySelectorAll('[data-lbd]')) o.setAttribute('aria-pressed', o === b); sfx('click'); boardPaint(); boardFetch(BOARD.tab); };
   $('#lbBack').onclick = () => { sfx('click'); BOARD.back(); };
-  boardPaint();
+  boardPaint(); boardFetch(BOARD.tab, true);
 }
-const lbDate = s => { const t = Date.parse(s); if (!t) return ''; const d = new Date(t); return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }); };
-let lbPaintN = 0;
-async function boardPaint() {
-  const list = document.getElementById('lbList'), meBox = document.getElementById('lbMe');
+const lbDate = s => { const t = Date.parse(s); return t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : ''; };
+const lbDur = s => { s = +s || 0; const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h} h ${m} min` : `${Math.max(1, m)} min`; };
+function boardPaint() {
   titleBoardLine();
+  const list = document.getElementById('lbList'), meBox = document.getElementById('lbMe');
   if (!list || !meBox) return;
-  const n = ++lbPaintN, diff = BOARD.tab, rows = BOARD.rows ? boardRank(diff).slice(0, 25) : null, my = boardMyId();
-  const ids = rows ? rows.map(x => x.r.id) : [];
-  const ps = await boardNames(ids.concat(my ? [my] : []));
-  if (n !== lbPaintN) return;   // a newer paint is on its way
+  const diff = BOARD.tab, rows = BOARD.rows[diff], my = BOARD.me && BOARD.me.id;
   list.textContent = '';
   const note = t => { const li = document.createElement('li'); li.className = 'lb-note'; li.textContent = t; list.appendChild(li); };
-  if (!rows) note(BOARD.slow ? 'The board can’t be reached yet. Still trying…' : 'Loading the board…');
-  else if (!rows.length) note(BOARD.err === 'outside' || BOARD.err === 'nodb' ? 'Top scores are on the online version: godmodenz.github.io/ravenswood-keep-play/online' : 'No scores yet. Hold the keep and claim the top spot.');
-  else rows.forEach((x, i) => {
-    const li = document.createElement('li'); li.className = 'lb-row' + (x.r.id === my ? ' me' : '') + (i < 3 ? ' top' + (i + 1) : '');
-    const p = ps[x.r.id] || {}, nm = boardNick(x.r) || p.name || 'A defender';
-    const rk = document.createElement('b'); rk.className = 'lb-rk'; rk.textContent = i + 1;
-    const av = document.createElement('img'); av.className = 'lb-av'; av.alt = ''; if (p.avatarUrl) av.src = p.avatarUrl; else av.style.visibility = 'hidden';
-    const who = document.createElement('span'); who.className = 'lb-who'; who.textContent = nm + (x.r.id === my ? ' (you)' : '');
-    const sm = document.createElement('small'); sm.textContent = [MAPS[x.e.map] ? MAPS[x.e.map].name : '', lbDate(x.e.at)].filter(Boolean).join(' · '); who.appendChild(sm);
-    const md = lbMode(x.e), rt = document.createElement('span'); rt.className = 'lb-rt'; rt.textContent = BOARD_MODES[md]; rt.title = lbModeTip(md, x.e.r | 0);
-    if (x.e.r) { const rs = document.createElement('small'); rs.textContent = riteName(x.e.r | 0); rt.appendChild(rs); }
-    const wv = document.createElement('span'); wv.className = 'lb-w'; wv.textContent = 'Wave ' + Math.round(+x.e.w); if (x.e.won) { const s = document.createElement('i'); s.textContent = ' ★'; s.title = 'Held all ' + MAX_WAVE + ' waves'; wv.appendChild(s); }
+  if (BOARD.err === 'off') note('Online scores aren’t switched on for this copy of the game.');
+  else if (rows === undefined) note('Loading the board…');
+  else if (rows === null) note('The scoreboard can’t be reached right now.');
+  else if (!rows.length) note('No scores yet. Hold the keep and claim the top spot.');
+  else rows.slice(0, 25).forEach(x => {
+    const li = document.createElement('li'); li.className = 'lb-row' + (x.user_id === my ? ' me' : '') + (x.rank <= 3 ? ' top' + x.rank : '');
+    const rk = document.createElement('b'); rk.className = 'lb-rk'; rk.textContent = x.rank;
+    const av = document.createElement('span'); av.className = 'lb-av lb-ini'; av.textContent = (String(x.display_name || '?').trim()[0] || '?').toUpperCase();
+    const who = document.createElement('span'); who.className = 'lb-who'; who.textContent = (x.display_name || 'A defender') + (x.user_id === my ? ' (you)' : '');
+    const sm = document.createElement('small'); sm.textContent = [MAPS[x.map] ? MAPS[x.map].name : '', lbDate(x.achieved_at), x.run_seconds ? lbDur(x.run_seconds) : ''].filter(Boolean).join(' · '); who.appendChild(sm);
+    const md = lbMode(x), rt = document.createElement('span'); rt.className = 'lb-rt'; rt.textContent = BOARD_MODES[md]; rt.title = lbModeTip(md, x.rite | 0);
+    if (x.rite) { const rs = document.createElement('small'); rs.textContent = riteName(x.rite | 0); rt.appendChild(rs); }
+    const wv = document.createElement('span'); wv.className = 'lb-w'; wv.textContent = 'Wave ' + x.wave; if (x.won) { const s = document.createElement('i'); s.textContent = ' ★'; s.title = 'Held all ' + MAX_WAVE + ' waves'; wv.appendChild(s); }
     li.append(rk, av, who, rt, wv); list.appendChild(li);
   });
-  if (BOARD.slow && rows && rows.length) note('This may be out of date: the board isn’t answering right now.');
-  // who you are on the board
+  if (BOARD.err === 'down' && rows && rows.length) note('This may be out of date: the scoreboard isn’t answering right now.');
   meBox.textContent = '';
-  const p = document.createElement('p'), local = bestWave();
-  if (!my) {
-    p.textContent = BOARD.err === 'outside' ? 'Scores are shared through claude.ai: open the game there, signed in, to post yours.' : 'Sign in to claude.ai to put your name on the board.';
-    meBox.appendChild(p);
-    if (local) { const q = document.createElement('p'); q.className = 'lb-sm'; q.textContent = `Your best on this device: wave ${local}.`; meBox.appendChild(q); }
+  const p = (t, cls) => { const e = document.createElement('p'); if (cls) e.className = cls; e.textContent = t; meBox.appendChild(e); return e; };
+  if (!SB.on) { const local = bestWave(); if (local) p(`Your best on this device: wave ${local}.`, 'lb-sm'); return; }
+  if (!SESS) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'btn lb-discord'; b.textContent = 'Sign in with Discord'; b.onclick = () => { sfx('click'); sbSignIn(); };
+    meBox.appendChild(b);
+    p('Sign in before a run and it counts: the scoreboard only uses your Discord name, and you can change how it shows.', 'lb-sm');
+    const local = bestWave(); if (local) p(`Your best on this device: wave ${local}.`, 'lb-sm');
     return;
   }
-  const mine = boardMine(), shown = boardNick(mine) || (ps[my] && ps[my].name) || '';
-  const av = document.createElement('img'), au = BOARD.me && BOARD.me.avatarUrl; av.className = 'lb-av'; av.alt = ''; if (au) av.src = au; else av.hidden = true;
-  const t = document.createElement('span'); t.textContent = 'Signed in' + (shown ? ' as ' + shown : '');
-  p.className = 'lb-sig'; p.append(av, t); meBox.appendChild(p);
-  const e = boardEntry(mine, diff), rk = e ? boardRank(diff).findIndex(x => x.r.id === my) + 1 : 0;
-  const q = document.createElement('p'); q.className = 'lb-sm';
-  q.textContent = e ? `Your best: wave ${Math.round(+e.w)} (${BOARD_MODES[lbMode(e)]}${e.r ? ', ' + riteName(e.r | 0) : ''}), #${rk}.` : 'No score from you yet: finish a run to post one.';
-  meBox.appendChild(q);
-  if (BOARD.canPost === false) { const r = document.createElement('p'); r.className = 'lb-sm'; r.textContent = 'This view can read the board but not post to it. The keep’s owner can give you access from the Share menu.'; meBox.appendChild(r); return; }
-  // the name shown on the board (yours to choose; blank uses your claude.ai name)
-  const f = document.createElement('form'); f.className = 'lb-nick';
-  const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = BOARD_NICK_MAX; inp.placeholder = (ps[my] && ps[my].name) || 'Name on the board'; inp.value = boardNick(mine); inp.setAttribute('aria-label', 'Name on the board');
-  const bt = document.createElement('button'); bt.type = 'submit'; bt.className = 'btn ghost sm'; bt.textContent = 'Save name';
-  f.append(inp, bt); meBox.appendChild(f);
-  f.onsubmit = async ev => { ev.preventDefault(); const v = inp.value.replace(/[\u0000-\u001f]/g, '').trim().slice(0, BOARD_NICK_MAX); if (v === boardNick(mine)) return; bt.disabled = true; const ok = await boardWrite({ nick: v }); bt.disabled = false; toast(ok ? (v ? `You're "${v}" on the board.` : 'The board shows your claude.ai name.') : 'Couldn’t save your name just now.'); };
+  const me = BOARD.me || { name: '' };
+  p('Signed in' + (me.name ? ' as ' + me.name : ''), 'lb-sig');
+  if (me.banned) { p('This account can’t post scores.', 'lb-sm'); }
+  else {
+    const mine = rows && rows.find(x => x.user_id === my);
+    p(mine ? `Your best: wave ${mine.wave} (${BOARD_MODES[lbMode(mine)]}${mine.rite ? ', ' + riteName(mine.rite | 0) : ''}), #${mine.rank}.` : 'No score from you yet: finish a run to post one.', 'lb-sm');
+    if (RUN && RUN.id && !RUN.dead && G.state === 'play') p(`This run is being counted (wave ${RUN.ack} so far).`, 'lb-sm');
+    const f = document.createElement('form'); f.className = 'lb-nick';
+    const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = BOARD_NICK_MAX; inp.value = me.name || ''; inp.placeholder = 'Name on the board'; inp.setAttribute('aria-label', 'Name on the board');
+    const bt = document.createElement('button'); bt.type = 'submit'; bt.className = 'btn ghost sm'; bt.textContent = 'Save name';
+    f.append(inp, bt); meBox.appendChild(f);
+    f.onsubmit = async ev => {
+      ev.preventDefault(); const v = inp.value.trim(); if (!v || v === me.name) return; bt.disabled = true;
+      try { const r = await sbRpc('set_display_name', { new_name: v });
+        if (r && r.ok) { BOARD.me.name = r.name; BOARD.rowsAt[diff] = 0; boardFetch(diff); toast(`You're "${r.name}" on the board.`); }
+        else toast({ taken: 'That name is taken.', wait: 'Wait a minute before changing your name again.', bad: 'That name can’t be used. Try another (2 to 20 characters).', banned: 'This account can’t change its name.' }[r && r.why] || 'Couldn’t save your name.'); }
+      catch (e) { toast('Couldn’t save your name just now.'); }
+      bt.disabled = false; boardPaint();
+    };
+  }
+  const so = document.createElement('button'); so.type = 'button'; so.className = 'lb-link'; so.textContent = 'Sign out'; so.onclick = () => { sfx('click'); sbSignOut(); };
+  meBox.appendChild(so);
 }
 // the title screen's top scores panel: the first few on the board
 function titleBoardLine() {
-  const el = document.getElementById('tScores'); if (!el) return false;
-  const rows = BOARD.rows ? boardRank('normal').slice(0, 8) : null, my = boardMyId();
-  if (!rows || !rows.length) { el.innerHTML = `<li class="t2-note">${!rows ? (BOARD.slow ? 'The board can’t be reached yet.' : 'Loading…') : BOARD.err === 'outside' || BOARD.err === 'nodb' ? 'Top scores are on the online version: godmodenz.github.io/ravenswood-keep-play/online' : 'No scores yet. Hold the keep and claim the top spot.'}</li>`; return true; }
-  boardNames(rows.map(x => x.r.id)).then(ps => { if (!el.isConnected) return;
-    el.innerHTML = rows.map((x, i) => `<li class="${x.r.id === my ? 'me' : ''}"><b>${i + 1}</b><span class="t2-nm">${esc(boardNick(x.r) || (ps[x.r.id] && ps[x.r.id].name) || 'A defender')}</span><i title="${esc(lbModeTip(lbMode(x.e), x.e.r | 0))}">${BOARD_MODES[lbMode(x.e)]}${x.e.r ? ' · Rite ' + RITE_ROMAN[x.e.r | 0] : ''}</i><em>${Math.round(+x.e.w)}${x.e.won ? '★' : ''}</em></li>`).join(''); });
-  return true;
+  const el = document.getElementById('tScores'); if (!el) return;
+  const rows = BOARD.rows.normal, my = BOARD.me && BOARD.me.id;
+  if (!SB.on) { const b = bestWave(); el.innerHTML = `<li class="t2-note">${b ? `Your best on this device: wave ${b}.` : 'Scores are kept on this device.'}</li>`; return; }
+  if (!rows || !rows.length) el.innerHTML = `<li class="t2-note">${rows === null ? 'The scoreboard can’t be reached right now.' : rows ? 'No scores yet. Hold the keep and claim the top spot.' : 'Loading…'}</li>`;
+  else el.innerHTML = rows.slice(0, 8).map(x => `<li class="${x.user_id === my ? 'me' : ''}"><b>${x.rank}</b><span class="t2-nm">${esc(x.display_name || 'A defender')}</span><i title="${esc(lbModeTip(lbMode(x), x.rite | 0))}">${BOARD_MODES[lbMode(x)]}${x.rite ? ' · Rite ' + RITE_ROMAN[x.rite | 0] : ''}</i><em>${x.wave}${x.won ? '★' : ''}</em></li>`).join('');
+  if (rows === undefined && BOARD.tried) boardFetch('normal');
 }
 
-// (the web version's board counts runs on its server as they go; here a run posts when it ends)
-function boardRunStart() {}
-function boardWaveCleared() {}
+/* --- the owner's private run log (web/supabase/tracking.sql): who plays, with what, where they die. Notes go through
+   run_note on the player's own run; nothing here is readable from the game. A server without tracking.sql just says
+   no and the game carries on. --- */
+const TRK = { notes: [], sending: false, leaks: {}, off: false };
+function trkArmy() {
+  const by = {};
+  for (const t of G.towers || []) { if (!t.def || t.type === 'wall' || t.wrecked) continue; const k = (t.def.name || t.type) + ' ' + (ROMAN[t.tier | 0] || 'I'); by[k] = (by[k] || 0) + 1; }
+  return by;
+}
+function trkNote(kind, wave, data) {
+  if (TRK.off || !SB.on || !SESS || !RUN || RUN.dead) return;
+  TRK.notes.push({ run: RUN, kind, wave: wave | 0, data }); trkSend();
+}
+async function trkSend() {
+  if (TRK.sending) return; TRK.sending = true;
+  try {
+    for (let guard = 0; TRK.notes.length && guard < 60; guard++) {
+      const n = TRK.notes[0];
+      if (!n.run.id) { if (n.run.dead || n.run !== RUN) { TRK.notes.shift(); continue; } await new Promise(r => setTimeout(r, 1500)); continue; }
+      try { const r = await sbRpc('run_note', { p_run: n.run.id, p_kind: n.kind, p_wave: n.wave, p_data: n.data }); if (r && r.why === 'bad') TRK.off = true; }
+      catch (e) { if (e.status === 404) { TRK.off = true; TRK.notes = []; break; } if (e.status !== 400) { await new Promise(r => setTimeout(r, 4000)); continue; } }
+      TRK.notes.shift();
+    }
+  } finally { TRK.sending = false; }
+}
+{
+  const s0 = boardRunStart;
+  boardRunStart = async function () {
+    TRK.leaks = {}; const r = await s0.apply(this, arguments);
+    trkNote('start', G.wave | 0, { force: G.force || 'classic', hero: G.hero || '', map: G.map || '', diff: G.diff, rite: G.rite | 0 });
+    return r;
+  };
+  const c0 = boardWaveCleared;
+  boardWaveCleared = function (ws) {
+    const r = c0.apply(this, arguments);
+    for (const w of ws || []) { const L = TRK.leaks[w]; if (L) { trkNote('leak', w, { foes: L.foes, lives_lost: L.lost, lives_left: G.lives | 0 }); delete TRK.leaks[w]; } }
+    return r;
+  };
+  const p0 = boardPost;
+  boardPost = async function (w, won) {
+    const recent = {}; for (const k of Object.keys(TRK.leaks)) for (const [f, n] of Object.entries(TRK.leaks[k].foes)) recent[f] = (recent[f] || 0) + n;
+    trkNote('end', w | 0, { won: !!won, force: G.force || 'classic', hero: G.hero || '', lives_left: G.lives | 0, killers: recent, army: trkArmy(), kills: (G.stats && G.stats.kills) | 0 });
+    for (let k = 0; k < 15 && TRK.notes.length; k++) { trkSend(); await new Promise(r => setTimeout(r, 300)); }
+    return p0.apply(this, arguments);
+  };
+}
+if (typeof leak === 'function') {
+  const l0 = leak;
+  leak = function (c) {
+    const lives0 = G.lives, r = l0.apply(this, arguments);
+    try {
+      const lost = (lives0 | 0) - (G.lives | 0);
+      if (lost > 0 && RUN && !G.vs) { const w = (c && c.wv) || G.wave, L = TRK.leaks[w] || (TRK.leaks[w] = { foes: {}, lost: 0 }), nm = (c && c.def && c.def.name) || 'foe'; L.foes[nm] = (L.foes[nm] || 0) + 1; L.lost += lost; }
+    } catch (e) { /* never in the way of the game */ }
+    return r;
+  };
+}
+
+/* --- sign in on opening (owner): a player who isn't signed in is asked straight away, before the title. "Play without
+   signing in" is remembered on this device, so they're not asked again (the Top scores panel can still sign them in). --- */
+function signGate() {
+  if (!SB.on || SESS || document.getElementById('signGate')) return;
+  try { if (localStorage.getItem('rk.noSignin') === '1') return; } catch (e) {}
+  const d = document.createElement('div'); d.id = 'signGate';
+  d.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(8,10,16,.82);font-family:inherit';
+  d.innerHTML = `<div style="max-width:360px;margin:16px;padding:26px 24px;border-radius:14px;background:#141a24;border:1px solid #3a4560;color:#e8e2d0;text-align:center;box-shadow:0 10px 40px #000a">
+    <div style="font-size:22px;margin-bottom:8px">Ravenswood Keep</div>
+    <div style="font-size:14px;color:#b8b2a0;margin-bottom:18px">Sign in with Discord so your runs count on the scoreboard.</div>
+    <button id="sgIn" style="width:100%;padding:12px;border:0;border-radius:8px;background:#5865f2;color:#fff;font-size:16px;cursor:pointer">Sign in with Discord</button>
+    <button id="sgSkip" style="width:100%;margin-top:10px;padding:9px;border:0;border-radius:8px;background:transparent;color:#9aa3b8;font-size:13px;cursor:pointer;text-decoration:underline">Play without signing in</button></div>`;
+  document.body.appendChild(d);
+  d.querySelector('#sgIn').onclick = () => { sbSignIn(); };
+  d.querySelector('#sgSkip').onclick = () => { try { localStorage.setItem('rk.noSignin', '1'); } catch (e) {} d.remove(); };
+}
+{
+  const i0 = boardInit;
+  boardInit = function () { const p = i0.apply(this, arguments); Promise.resolve(p).then(signGate, signGate); return p; };
+}
+
+/* --- the build on the board (web/supabase/build.sql): each run tells the server what it plays with (force, commander,
+   its strongest units), and the board shows the build of each player's best run. --- */
+const BLD = { last: '' };
+function bldNow() {
+  const F = G.force && typeof FORCES !== 'undefined' ? FORCES[G.force] : null;
+  let hero = '';
+  try { const h = (typeof FORCE_HEROES !== 'undefined' && FORCE_HEROES.find(x => x.id === G.hero)) || (typeof HEROES !== 'undefined' && (Array.isArray(HEROES) ? HEROES.find(x => x.id === G.hero) : HEROES[G.hero])); hero = (h && h.name) || ''; } catch (e) {}
+  const by = {};
+  for (const t of G.towers || []) { if (!t.def || t.type === 'wall' || t.wrecked) continue; const k = t.def.name || t.type; by[k] = (by[k] || 0) + 1 + (t.tier | 0); }
+  const units = Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 4).map(e => e[0]);
+  return { force: F ? F.name : 'Classic', hero: String(hero).slice(0, 40), units };
+}
+function bldSend() {
+  if (!SB.on || !SESS || !RUN || !RUN.id || RUN.dead) return;
+  const b = bldNow(), s = JSON.stringify(b); if (s === BLD.last) return; BLD.last = s;
+  sbRpc('run_build', { p_run: RUN.id, p_build: b }).catch(() => {});
+}
+{
+  const s1 = boardRunStart;
+  boardRunStart = async function () { BLD.last = ''; const r = await s1.apply(this, arguments); bldSend(); return r; };
+  const c1 = boardWaveCleared;
+  boardWaveCleared = function (ws) { const r = c1.apply(this, arguments); bldSend(); return r; };
+  const f0 = boardFetch;   // ask the board for the build column; a server without build.sql still answers without it
+  boardFetch = async function (diff, force) {
+    const r = await f0.apply(this, arguments);
+    try {
+      const rows = BOARD.rows[diff];
+      if (rows && rows.length && !('build' in rows[0])) {
+        const b = await sbCall(`/rest/v1/leaderboard?select=user_id,build&diff=eq.${diff}&limit=50`);
+        const m = new Map((b || []).map(x => [x.user_id, x.build])); for (const x of rows) x.build = m.get(x.user_id) || null;
+        boardPaint();
+      }
+    } catch (e) { /* no build column yet */ }
+    return r;
+  };
+  const p1 = boardPaint;
+  boardPaint = function () {
+    const r = p1.apply(this, arguments);
+    try {
+      const list = document.getElementById('lbList'), rows = BOARD.rows[BOARD.tab];
+      if (list && rows) [...list.querySelectorAll('li.lb-row')].forEach((li, i) => {
+        const x = rows[i], b = x && x.build; if (!b || li.querySelector('.lb-bld')) return;
+        const e = document.createElement('small'); e.className = 'lb-bld'; e.style.cssText = 'display:block;opacity:.8';
+        e.textContent = [b.force, b.hero].filter(Boolean).join(' · ') + (b.units && b.units.length ? ': ' + b.units.join(', ') : '');
+        const who = li.querySelector('.lb-who'); if (who) who.appendChild(e);
+      });
+    } catch (e) {}
+    return r;
+  };
+}
 
 /* ================= UI: HUD, command card, input, screens ================= */
 const $ = s => document.querySelector(s);
@@ -130667,6 +131064,14 @@ function llCompile(P) {
     sharp: [sp.on ? 1 : 0, sp.k],
   };
 }
+// a map made in Ember, with the lighting panel's effects (emberlight.js emberPost) over its own look: that look itself when it
+// has none (what the map draws with then is exactly what it always was)
+function emberLook(base, A) {
+  const p = emberPost(A); if (!p || !base) return base;
+  const c = llCompile(llMerge({ on: 1 }, p.post)), o = Object.assign({}, base, { ember: p.ember });
+  for (const k in p.post) o[k] = c[k];
+  return o;
+}
 // a whole state onto the renderer: the map's light (through view.js's own applyLight), the mood, the forward controls, the post
 let llApplyLight0 = null;   // (view.js applyLight, unwrapped)
 function llApply(S, post) {
@@ -130705,10 +131110,10 @@ if (typeof applyLight === 'function') {
     const r = llApplyLight0.apply(this, arguments);
     try { emp.sync(); } catch (e) {}
     try {
-      if (window.LIGHTLAB) { const S = window.LIGHTLAB.S; if (S && S.mood && typeof moodUni === 'function') RD.mood = moodUni(S.mood); if (S) llTreeWater(S); return r; }   // (the lab sets its own; a re-fit keeps its mood)
+      if (window.LIGHTLAB) { const S = window.LIGHTLAB.S; if (S && S.mood && typeof moodUni === 'function') RD.mood = moodUni(S.mood); if (S) llTreeWater(S); if (TH.ember && S && GFX !== 'low') RD.look = emberLook(llCompile(S.post), TH.emberAdj); return r; }   // (the lab sets its own; a re-fit keeps its mood)
       const use = TH.ember ? null : llGet('use', {})[TH.id], lowG = GFX === 'low';
       if (use) { const S = llMerge(llBase(TH.id), use); llApply(S, lowG ? false : undefined); }
-      else if (typeof LOOK_DEF !== 'undefined' && LOOK_DEF[TH.id] && GFX_LV[GFX].post && !lowG) { const B = LOOK_DEF[TH.id]; RD.look = llCompile(llMerge(LL_DEF.post, B.post || {})); llFwd(B.fwd); }   // (as the lab shows it: its back light and ground glint too)
+      else if (typeof LOOK_DEF !== 'undefined' && LOOK_DEF[TH.id] && GFX_LV[GFX].post && !lowG) { const B = LOOK_DEF[TH.id]; RD.look = llCompile(llMerge(LL_DEF.post, B.post || {})); if (TH.ember) RD.look = emberLook(RD.look, TH.emberAdj); llFwd(B.fwd); }   // (as the lab shows it: its back light and ground glint too)
       else if (RD.look || RD.shK || RD.back || RD.glintK) llClear();
     } catch (e) {}
     return r;
@@ -131105,6 +131510,9 @@ if (typeof applyLight === 'function') {
    Owner, 28 Nov 2026: "add a new editing window within the final map in ravenswood so i can tweak lighting further". Over a
    running battle, or the lab, on a map made in Ember: the Lighting button opens it, with no reload. For whoever the playtest
    tools are unlocked for (playtest.js ptUnlocked); nobody else has the button or sees what it saved.
+   Two sections: Colour & effects, the game's post pass over the whole finished picture (emberlight.js emberPost; Graphics Low
+   has none of it, and the panel says so), and Lighting, the light itself, with its own exposure, contrast, saturation and
+   warmth on what it falls on. The looks are starting points for the first section alone.
    Its controls are emberlight.js EMBER_CTL: a layer of { control: value } over the map's own light, which stays as Ember
    exported it. Everything in the battle takes the result: scenery, units, shadows, water (emberSet, scene3d.js). Kept in
    this browser alone, map by map (EMBER_OWN); Copy settings gives the line for EMBER_SHIP, which is what everyone sees.
@@ -131112,27 +131520,34 @@ if (typeof applyLight === 'function') {
    Checks: node tools/check_lightpanel.js, sim/lightpanel_test.py. */
 function empAllowed() { try { return ptUnlocked(); } catch (e) { return false; } }
 const emp = (() => {
-  let root = null, box = null, map = null, H = null, cmp = false, D = [];
+  let root = null, box = null, map = null, H = null, cmp = false, D = [], low = false, hue = 'red';   // (hue: the single colour whose sliders are shown)
   const $ = s => root.querySelector(s), esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const CSS = `#emp{position:fixed;right:10px;top:84px;z-index:9;color:#e8dfc8;font:13px/1.35 system-ui,sans-serif}body:has(#ov:not([hidden])) #emp{display:none}#emp[hidden],#emp [hidden]{display:none!important}
 #emp button{background:#1b222a;color:#e8dfc8;border:1px solid #5a5040;border-radius:5px;padding:4px 8px;cursor:pointer;font:12px system-ui}#emp button:hover:enabled{border-color:#e6c46a}#emp button:disabled{opacity:.4;cursor:default}
 #emp :focus-visible{outline:2px solid #e6c46a;outline-offset:1px}#empOpen{font-weight:600!important;padding:7px 12px!important;box-shadow:0 2px 8px #0009}
-#empBox{position:fixed;width:min(310px,calc(100vw - 16px));max-height:calc(100vh - 100px);overflow:auto;background:#0b1015f2;border:1px solid #6b5a2e;border-radius:9px;box-shadow:0 6px 24px #000a;overscroll-behavior:contain}
-#empBox.min>:not(#empHead){display:none}#empHead{position:sticky;top:0;z-index:1;display:flex;gap:5px;align-items:center;padding:7px 9px;background:#141b22;cursor:move;touch-action:none;user-select:none}
+#empBox{position:fixed;width:min(310px,calc(100vw - 16px));max-height:calc(100vh - 100px);overflow:auto;scroll-padding:128px 0 8px;background:#0b1015f2;border:1px solid #6b5a2e;border-radius:9px;box-shadow:0 6px 24px #000a;overscroll-behavior:contain}
+#empBox.min>:not(#empHead){display:none}#empBar{position:sticky;top:41px;z-index:1;padding:1px 11px;background:#0b1015;border-bottom:1px solid #3a3426}#empHead{position:sticky;top:0;z-index:1;display:flex;gap:5px;align-items:center;padding:7px 9px;background:#141b22;cursor:move;touch-action:none;user-select:none}
 #empHead b{flex:1;font:600 15px Cinzel,serif;color:#e6c46a}#empBox .in{padding:6px 11px 10px}#empBox .row{display:flex;flex-wrap:wrap;gap:5px;margin:5px 0}#empCmp{flex:1}#empCmp.on{background:#5a4a1e;border-color:#e6c46a}
 #empBox .c{display:grid;grid-template-columns:1fr auto 24px;gap:0 6px;align-items:center;margin:5px 0}#empBox .c output{font:11.5px ui-monospace,monospace;color:#9aa6ae}#empBox .c.set output{color:#ffe09a}
 #empBox .c button{padding:0 5px;line-height:18px}#empBox .c input{grid-column:1/-1;width:100%;margin:2px 0 0;accent-color:#c8a85a}#empBox .c input[type=color]{height:22px;padding:0;border:1px solid #5a5040;background:none}
 #empBox summary{cursor:pointer;color:#d8b860;font-weight:600;padding:4px 0}#empBox textarea{width:100%;box-sizing:border-box;height:46px;background:#10161c;color:#e8dfc8;border:1px solid #5a5040;border-radius:5px;font:11px ui-monospace,monospace}
-#empBox .n{color:#b3a98f;font-size:12px;margin:4px 0}#empSay{min-height:17px;color:#9fd0a0}`;
+#empBox .n{color:#b3a98f;font-size:12px;margin:4px 0}#empSay{min-height:17px;color:#9fd0a0}
+#empBox .s{border-top:1px solid #3a3426;margin-top:7px;padding-top:3px}#empBox .s>summary{font:600 14px Cinzel,serif;color:#e6c46a}#empBox .g{padding-left:2px}#empBox .c.off{opacity:.5}#empLow{color:#ffcf8a}
+#empBox [data-look]{flex:1}#empBox [data-of]{display:inline-flex;gap:5px;align-items:center}#empBox [data-of] i{width:10px;height:10px;border-radius:50%}#empBox [data-of][aria-pressed=true]{background:#5a4a1e;border-color:#e6c46a}#empBox [data-of].set::after{content:'•';color:#ffe09a}`;
   const own = () => { const o = llGet('ember', {}); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; };
   const say = t => { $('#empSay').textContent = t; };
-  function show(c, v) { return c.col ? v || 'Ember’s' : !v ? '0' : (v > 0 ? '+' : '') + (c.unit === '%' ? Math.round(v * 100) + '%' : +v.toFixed(2) + (c.unit || '')); }
+  function show(c, v) { return c.col ? v || (c.def ? 'Start' : 'Ember’s') : !v ? '0' : (v > 0 ? '+' : '') + (c.unit === '%' ? Math.round(v * 100) + '%' : +v.toFixed(2) + (c.unit || '')); }
   function paint() {   // the panel as the adjustments are
     const a = H.now;
     for (const c of D) {
       const r = $(`[data-c="${c.k}"]`), i = $(`input[data-k="${c.k}"]`), v = a[c.k]; r.classList.toggle('set', v != null); $(`[data-v="${c.k}"]`).textContent = show(c, v); $(`[data-r="${c.k}"]`).disabled = v == null;
-      if (document.activeElement !== i || +i.value !== +(v || 0)) i.value = c.col ? v || '#ffffff' : v || 0;
+      if (document.activeElement !== i || +i.value !== +(v || 0)) i.value = c.col ? v || c.def || '#ffffff' : v || 0;
+      if (c.needs) { const off = !(a[c.needs] || (c.k === 'gBal' && a.gsK)); i.disabled = off; r.classList.toggle('off', off); }   // (it only shapes another)
+      if (c.of) r.hidden = c.of !== hue;
     }
+    for (const b of box.querySelectorAll('[data-of]')) { b.setAttribute('aria-pressed', b.dataset.of === hue); b.classList.toggle('set', D.some(c => c.of === b.dataset.of && a[c.k] != null)); }
+    const low = GFX === 'low' ? 'Graphics is on Low, which turns this whole section off. Choose Medium or higher to see it. Lighting still works.' : RD.postFail ? 'This device could not run the effects, so this section does nothing here. Lighting still works.' : '';
+    $('#empLow').textContent = low; $('#empLow').hidden = !low; $('#empFxReset').disabled = !D.some(c => c.sec && a[c.k] != null);
     $('#empUndo').disabled = !H.canUndo; $('#empRedo').disabled = !H.canRedo; $('#empReset').disabled = !Object.keys(a).length;
   }
   function put() {   // the adjustments onto the battle, and into this browser
@@ -131153,21 +131568,37 @@ const emp = (() => {
     box = document.createElement('section'); box.id = 'empBox'; box.setAttribute('aria-label', 'Lighting');
     box.innerHTML = `<div id="empHead"><b>Lighting</b><button type="button" id="empMin">Collapse</button><button type="button" id="empX">Close</button></div><div class="in">
       <div class="n"><b>Changes show only in this browser</b> until they are added to the game. They are saved as you go.</div>
-      <div class="row"><button type="button" id="empUndo">Undo</button><button type="button" id="empRedo">Redo</button><button type="button" id="empReset" title="Takes every change off: the light as Ember exported it">Reset to Ember</button></div>
-      <div class="row"><button type="button" id="empCmp" title="Shows the light as Ember exported it, on the units too, while it is held down">Compare: hold for Ember’s</button></div>
-      ${D.filter(c => !c.more).map(ctl).join('')}
-      <details id="empMore"><summary>More</summary>${D.filter(c => c.more).map(ctl).join('')}</details>
+      </div><div id="empBar"><div class="row"><button type="button" id="empUndo">Undo</button><button type="button" id="empRedo">Redo</button><button type="button" id="empReset" title="Takes every change off: the light as Ember exported it">Reset to Ember</button></div>
+      <div class="row"><button type="button" id="empCmp" title="Shows the light as Ember exported it, on the units too, while it is held down">Compare: hold for Ember’s</button></div></div><div class="in">
+      <details id="empFx" class="s" open><summary>Colour &amp; effects</summary>
+        <div class="n" id="empLow" role="status" hidden></div>
+        <div class="n">Changes the whole picture, spells too. Never the bars, numbers, selection marks or menus.</div>
+        <div class="row" role="group" aria-label="Looks: starting points"><span class="n">Looks</span>${Object.keys(EMBER_LOOKS).map(n => `<button type="button" data-look="${n}" title="A starting point: takes the place of this section’s settings, and leaves Lighting alone">${n}</button>`).join('')}</div>
+        <div class="row"><button type="button" id="empFxReset" title="Takes every change off this section alone">Reset colour &amp; effects</button></div>
+        <details class="g" open><summary>Colour</summary>${D.filter(c => c.sec === 'colour').map(ctl).join('')}</details>
+        <details class="g" id="empGrade"><summary>Colour grading</summary>${D.filter(c => c.sec === 'grade').map(ctl).join('')}</details>
+        <details class="g" id="empHue"><summary>Single colours</summary><div class="row" role="group" aria-label="Which colour">${EMBER_HUES.map((k, i) => `<button type="button" data-of="${k}"><i style="background:hsl(${[0, 30, 55, 120, 180, 225, 290][i]} 70% 50%)"></i>${['Reds', 'Oranges', 'Yellows', 'Greens', 'Cyans', 'Blues', 'Purples'][i]}</button>`).join('')}</div>${D.filter(c => c.sec === 'hue').map(ctl).join('')}</details>
+        <details class="g" id="empEffects"><summary>Effects</summary>${D.filter(c => c.sec === 'fx').map(ctl).join('')}</details>
+      </details>
+      <details id="empLight" class="s"><summary>Lighting</summary>
+        <div class="n">Changes the light itself, on the map and the units.</div>
+        ${D.filter(c => !c.sec && !c.more).map(ctl).join('')}
+        <details id="empMore" class="g"><summary>More</summary>${D.filter(c => !c.sec && c.more).map(ctl).join('')}</details>
+      </details>
       <div class="row"><button type="button" id="empCopy">Copy settings</button><button type="button" id="empPaste">Paste settings</button></div>
       <textarea id="empText" aria-label="Settings as text" spellcheck="false" maxlength="4000" placeholder="To paste: put the copied line here, then press Paste settings"></textarea>
       <div class="n" id="empSay" role="status"></div>
       <details><summary>Notes</summary><div class="n">0 and “Ember’s” are the light as Ember exported it. The battle is lit with Ember’s own equations, and these changes go over it, on everything the light falls on. Spells, what glows and the interface are left alone.</div>
-        <div class="n">Exposure and Warmth come before Ember’s display curve; Contrast and Saturation after it. Minimum brightness changes the match with Ember.</div>
+        <div class="n">Under Lighting, Light exposure and Light warmth come before Ember’s display curve; Light contrast and Light saturation after it, on the map and the units. Colour &amp; effects comes after all of that, over the whole picture. Minimum brightness changes the match with Ember.</div>
         ${TH.emberL.cloudShadow ? '' : '<div class="n">This map’s exported light is still brighter than Ember shows it, its snow most of all: its sky light and its cloud shadow come right with the next export. These settings are kept, but may want another look then.</div>'}</div></details></div>`;
     root.appendChild(box);
     for (const c of D) {
       const i = $(`input[data-k="${c.k}"]`); i.oninput = () => change(c.k, c.col ? i.value : +i.value); i.onchange = () => H.seal();
-      $(`[data-r="${c.k}"]`).onclick = () => { H.seal(); change(c.k, c.col ? '#ffffff' : 0); H.seal(); };
+      $(`[data-r="${c.k}"]`).onclick = () => { H.seal(); change(c.k, c.col ? c.def || '#ffffff' : 0); H.seal(); };
     }
+    for (const b of box.querySelectorAll('[data-look]')) b.onclick = () => { H.set(emberLookOn(H.now, EMBER_LOOKS[b.dataset.look]), null); put(); say(`${b.dataset.look}: a starting point. Undo goes back.`); };
+    $('#empFxReset').onclick = () => { H.set(emberLookOn(H.now, {}), null); put(); say('Colour & effects are off. Undo brings them back.'); };
+    for (const b of box.querySelectorAll('[data-of]')) b.onclick = () => { hue = b.dataset.of; paint(); };
     $('#empUndo').onclick = () => { H.undo(); say(''); put(); }; $('#empRedo').onclick = () => { H.redo(); say(''); put(); };
     $('#empReset').onclick = () => { H.set({}, null); put(); say('Ember’s own light. Undo brings your changes back.'); };
     const c = $('#empCmp'), off = () => compare(false), key = e => e.key === ' ' || e.key === 'Enter';
@@ -131192,7 +131623,7 @@ const emp = (() => {
   const keep = o => llSet('emberPanel', Object.assign({}, llGet('emberPanel', {}), o));
   const fit = () => { const r = box.getBoundingClientRect(); place(r.left, r.top); }, letGo = () => compare(false);
   function open() {
-    map = TH.id; H = emberHistory(emberAdjFor(map)); build(); paint(); $('#empOpen').hidden = true;
+    map = TH.id; H = emberHistory(emberAdjFor(map)); build(); low = GFX === 'low'; paint(); $('#empOpen').hidden = true;
     const P = llGet('emberPanel', {}) || {}; if (P.min) $('#empMin').onclick();
     place(isFinite(P.x) && P.x != null ? +P.x : innerWidth - box.offsetWidth - 10, isFinite(P.y) && P.y != null ? +P.y : 84); $('#empMin').focus();
     window.addEventListener('pointerdown', away, true); window.addEventListener('resize', fit); window.addEventListener('blur', letGo);
@@ -131215,7 +131646,7 @@ const emp = (() => {
     sync() {
       const on = !!(TH && TH.ember) && empAllowed(); if (!root && !on) return;
       if (!root) make(); root.hidden = !on;
-      if (box && !box.hidden && (!on || TH.id !== map)) close();
+      if (box && !box.hidden) { if (!on || TH.id !== map) close(); else if (low !== (GFX === 'low')) { low = GFX === 'low'; paint(); } }
     },
   };
 })();
