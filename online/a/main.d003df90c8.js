@@ -1,4 +1,4 @@
-const BUILD_TAG = 'a8635412@2026-11-29';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'fc347de7@2026-11-29';   // the play log's build version (playlog.js)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
 /* ================= CORE: constants, data, pathing ================= */
@@ -105198,94 +105198,204 @@ if (typeof window !== 'undefined' && window.addEventListener) window.addEventLis
   dmapToggle();
 });
 
-/* ---------- Top scores: everyone's best wave, signed in with claude.ai ----------
-   Each player's best wave on each difficulty sits in one shared document, scores/<their claude.ai id>. The page's
-   rules let each player write only their own, and the keep's owner tidy any of them. Names come from the claude.ai
-   profile, or a name the player sets for the board. Standard runs count; challenges and Tower Wars don't.
-   Where the page can't reach the store (signed out, opened outside claude.ai, or a viewer who may only read), the
-   board says so, and your best stays on this device as before. */
-const BOARD = { tried: false, db: null, user: null, me: null, rows: null, fresh: false, slow: false, err: '', canPost: null, tab: 'normal', wq: Promise.resolve(), live: null, last: null };
+/* ---------- Top scores, the standalone web version: Discord sign-in through Supabase ----------
+   Used instead of board.js when the game is built for its own website (./build_web.sh). The server does the
+   counting (see web/supabase/schema.sql): a run is opened there when a game starts, each cleared wave is reported as
+   it happens, and the server checks every report against its own clock before a wave counts. The board only shows
+   waves the server counted. Nothing here can write a score directly.
+   Talks to Supabase over plain fetch (its Auth, REST and RPC endpoints), no library: the page's security policy
+   allows scripts from this site only. Works without it all: no config, offline or signed out, the game plays as
+   ever and your best stays on this device. */
+const RKC = (typeof window !== 'undefined' && window.RK_CONFIG) || {};
+const SB = { url: String(RKC.supabaseUrl || '').trim().replace(/\/+$/, ''), key: String(RKC.supabaseAnonKey || '').trim() };
+SB.on = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/.test(SB.url) && SB.key.length > 30;
+const GAME_VERSION = 3;   // raise it when the rules change; the server's min_version setting turns older copies away
+const BOARD = { tried: false, rows: {}, rowsAt: {}, err: '', me: null, tab: 'normal', last: null, back: null };
 const BOARD_NICK_MAX = 20;
+const lsJ = (k, v) => { if (v === undefined) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } } try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+/* the mode a score was set in. 'campaign': a force run (Begin, or a location on the Chronicles map); 'classic': the
+   elemental towers. A score from before the board kept modes (web/supabase/mode.sql) reads its build's force when it has
+   one, else Campaign: the main mode for the whole life of the online board. */
+const BOARD_MODES = { campaign: 'Campaign', classic: 'Classic', chronicles: 'Chronicles' };
+const boardModeNow = () => G && G.force ? 'campaign' : 'classic';
+const lbMode = x => x && BOARD_MODES[x.mode] ? x.mode : x && x.build && x.build.force ? (x.build.force === 'Classic' ? 'classic' : 'campaign') : 'campaign';
+const lbModeTip = (m, r) => BOARD_MODES[m] + (r ? ` · ${riteName(r)}: ${RITES[r - 1].name}` : '');
+const b64u = a => btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+/* --- signing in (Discord, through Supabase Auth with PKCE) --- */
+let SESS = lsJ('rk.auth'), refreshing = null;
+async function sbSignIn() {
+  if (!SB.on) return;
+  const v = b64u(crypto.getRandomValues(new Uint8Array(48)));
+  const ch = b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))));
+  lsJ('rk.pkce', { v, at: Date.now() });
+  const back = location.origin + location.pathname;
+  location.assign(`${SB.url}/auth/v1/authorize?provider=discord&redirect_to=${encodeURIComponent(back)}&code_challenge=${ch}&code_challenge_method=s256&scopes=identify`);
+}
+function sbKeep(s) {
+  if (!s || !s.access_token || !s.refresh_token) return null;
+  SESS = { access_token: s.access_token, refresh_token: s.refresh_token, expires_at: s.expires_at || Math.floor(Date.now() / 1000) + (s.expires_in || 3600), uid: (s.user && s.user.id) || (SESS && SESS.uid) || null };
+  lsJ('rk.auth', SESS); return SESS;
+}
+async function sbAuthPost(grant, body) {
+  const r = await fetch(`${SB.url}/auth/v1/token?grant_type=${grant}`, { method: 'POST', headers: { apikey: SB.key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(j.error_description || j.msg || ('auth ' + r.status)), { status: r.status });
+  return j;
+}
+// back from Discord: swap the one-time code for a session, and tidy the address bar
+async function sbCallback() {
+  const q = new URLSearchParams(location.search), code = q.get('code'), err = q.get('error_description') || q.get('error');
+  if (!code && !err) return;
+  history.replaceState(null, '', location.pathname + location.hash);
+  if (err) { BOARD.signinErr = err; return; }
+  const pk = lsJ('rk.pkce'); lsJ('rk.pkce', null);
+  if (!pk || Date.now() - pk.at > 15 * 60 * 1000) { BOARD.signinErr = 'The sign-in took too long. Please try again.'; return; }
+  try { sbKeep(await sbAuthPost('pkce', { auth_code: code, code_verifier: pk.v })); BOARD.justIn = true; }
+  catch (e) { BOARD.signinErr = 'Sign-in didn’t complete. Please try again.'; }
+}
+// a fresh access token, renewed a minute before it runs out (one renewal at a time)
+async function sbToken() {
+  if (!SESS) return null;
+  if (SESS.expires_at - Date.now() / 1000 > 60) return SESS.access_token;
+  if (!refreshing) refreshing = sbAuthPost('refresh_token', { refresh_token: SESS.refresh_token }).then(sbKeep)
+    .catch(e => { if (e.status >= 400 && e.status < 500) { SESS = null; lsJ('rk.auth', null); BOARD.me = null; } return null; })
+    .finally(() => { refreshing = null; });
+  const s = await refreshing; return s ? s.access_token : null;
+}
+async function sbSignOut() {
+  const t = SESS && SESS.access_token;
+  SESS = null; lsJ('rk.auth', null); BOARD.me = null; RUN = null; lsJ('rk.run', null);
+  if (t) fetch(`${SB.url}/auth/v1/logout`, { method: 'POST', headers: { apikey: SB.key, Authorization: 'Bearer ' + t } }).catch(() => {});
+  boardPaint();
+}
+// the REST and RPC calls: signed in, as the player; otherwise with the public key (reading the board only)
+async function sbCall(path, body, asUser) {
+  const tok = asUser ? await sbToken() : null;
+  if (asUser && !tok) throw Object.assign(new Error('signed out'), { status: 401 });
+  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 12000);
+  try {
+    // the public key goes only in `apikey`: the new sb_publishable_ keys aren't JWTs and are refused as a Bearer token
+    const h = { apikey: SB.key, 'Content-Type': 'application/json' };
+    if (tok) h.Authorization = 'Bearer ' + tok;
+    const r = await fetch(SB.url + path, { method: body ? 'POST' : 'GET', signal: ctl.signal, headers: h, body: body ? JSON.stringify(body) : undefined });
+    if (!r.ok) throw Object.assign(new Error('http ' + r.status), { status: r.status });
+    return r.status === 204 ? null : await r.json();
+  } finally { clearTimeout(tm); }
+}
+const sbRpc = (fn, args) => sbCall('/rest/v1/rpc/' + fn, args || {}, true);
+
+/* --- start-up --- */
 function boardInit() {
   if (BOARD.tried) return BOARD.ready;
   BOARD.tried = true;
   return BOARD.ready = (async () => {
-    const use = window.claude && typeof window.claude.use === 'function' ? n => window.claude.use(n).catch(() => null) : null;
-    if (!use) { BOARD.rows = []; BOARD.err = 'outside'; boardPaint(); return; }
-    const [db, user] = await Promise.all([use('db'), use('user')]);
-    BOARD.db = db; BOARD.user = user;
-    if (user) { try { BOARD.me = await user.me(); } catch (e) {} try { BOARD.canPost = await user.can('data.write'); } catch (e) {} }
-    if (!db) { BOARD.rows = []; BOARD.err = 'nodb'; boardPaint(); return; }
-    const t = setTimeout(() => { BOARD.slow = true; boardPaint(); }, 10000);   // the store not answering yet: say so, keep listening
-    try {
-      db.collection('scores').limit(500).onSnapshot(snap => {
-        BOARD.rows = snap.docs.filter(d => d.exists).map(d => Object.assign({ id: d.id }, d.data()));
-        if (!snap.metadata.fromCache) { BOARD.fresh = true; BOARD.slow = false; clearTimeout(t); }
-        boardPaint();
-      }, e => { clearTimeout(t); BOARD.err = e && e.code === 'revoked' ? 'nodb' : 'down'; if (!BOARD.rows) BOARD.rows = []; boardPaint(); });
-    } catch (e) { clearTimeout(t); BOARD.rows = []; BOARD.err = 'down'; boardPaint(); }
+    if (!SB.on) { BOARD.err = 'off'; boardPaint(); return; }
+    await sbCallback();
+    if (SESS) await boardLoadMe();
+    if (BOARD.signinErr) toast(BOARD.signinErr); else if (BOARD.justIn && BOARD.me) toast(`Signed in as ${BOARD.me.name}. Your runs now count on the scoreboard.`);
+    RUN = lsJ('rk.run'); if (RUN && (!SESS || RUN.uid !== SESS.uid)) RUN = null;
+    if (RUN && RUN.q && RUN.q.length) runFlush();
+    boardFetch(DIFFS[diffPick] ? diffPick : 'normal');
   })();
 }
-const boardMyId = () => (BOARD.me && BOARD.me.id) || null;
-const boardMine = () => { const id = boardMyId(); return id && BOARD.rows ? BOARD.rows.find(r => r.id === id) || null : null; };
-const boardEntry = (r, diff) => { const e = r && r[diff]; return e && typeof e === 'object' && Number.isFinite(+e.w) && +e.w > 0 ? e : null; };
-// the standings: the highest Rite of Passage first, then the best wave, the earlier one ahead on a tie
-const boardKey = e => (e.r | 0) * 100000 + +e.w;
-function boardRank(diff) {
-  return (BOARD.rows || []).map(r => ({ r, e: boardEntry(r, diff) })).filter(x => x.e)
-    .sort((a, b) => (boardKey(b.e) - boardKey(a.e)) || (Date.parse(a.e.at) || 0) - (Date.parse(b.e.at) || 0));
+async function boardLoadMe() {
+  try {
+    const tok = await sbToken(); if (!tok) return;
+    if (!SESS.uid) { const u = await fetch(`${SB.url}/auth/v1/user`, { headers: { apikey: SB.key, Authorization: 'Bearer ' + tok } }).then(r => r.ok ? r.json() : null); if (u && u.id) { SESS.uid = u.id; lsJ('rk.auth', SESS); } }
+    if (!SESS.uid) return;
+    const rows = await sbCall(`/rest/v1/profiles?select=display_name,banned&id=eq.${encodeURIComponent(SESS.uid)}`, null, true);
+    BOARD.me = rows && rows[0] ? { id: SESS.uid, name: rows[0].display_name, banned: !!rows[0].banned } : { id: SESS.uid, name: '', banned: false };
+  } catch (e) { if (SESS) BOARD.me = BOARD.me || { id: SESS.uid, name: '', banned: false }; }
+  boardPaint();
 }
-/* the mode each best was set in (the entry's m): 'campaign', a force run (Begin, or a location on the Chronicles map);
-   'classic', the elemental towers. An entry from before the board kept modes has none and reads as Campaign, the main
-   mode the whole time this board has stood. */
-const BOARD_MODES = { campaign: 'Campaign', classic: 'Classic', chronicles: 'Chronicles' };
-const boardModeNow = () => G && G.force ? 'campaign' : 'classic';
-const lbMode = e => e && BOARD_MODES[e.m] ? e.m : 'campaign';
-const lbModeTip = (m, r) => BOARD_MODES[m] + (r ? ` · ${riteName(r)}: ${RITES[r - 1].name}` : '');
-const boardNick = r => r && typeof r.nick === 'string' ? r.nick.replace(/[\u0000-\u001f]/g, '').trim().slice(0, BOARD_NICK_MAX) : '';
-// write my own document (one write at a time; it is whole, so it carries my other difficulties along)
-function boardWrite(patch) {
-  const id = boardMyId(); if (!BOARD.db || !id) return Promise.resolve(false);
-  return BOARD.wq = BOARD.wq.then(async () => {
-    const cur = boardMine(), body = Object.assign({ v: 1 }, cur ? Object.fromEntries(Object.entries(cur).filter(([k]) => k !== 'id')) : {}, patch);
-    try { await BOARD.db.doc('scores/' + id).set(body); BOARD.canPost = true;
-      if (BOARD.rows) BOARD.rows = BOARD.rows.filter(r => r.id !== id).concat([Object.assign({ id }, body)]);   // ours, right away (the live update follows)
-      boardPaint(); return true; }
-    catch (e) { if (e && e.code === 'invalid_argument') BOARD.canPost = false; else BOARD.err = e && e.code === 'quota_exceeded' ? 'full' : BOARD.err; boardPaint(); return false; }
-  });
-}
-// a run has ended: post it if it beats my best on that difficulty
-async function boardPost(w, won) {
-  if (!(w > 0) || G.chal || (typeof TW !== 'undefined' && TW) || !DIFFS[G.diff]) return { why: 'skip' };
-  await boardInit();
-  if (!BOARD.db || !boardMyId()) return { why: BOARD.err || 'signin' };
-  if (BOARD.canPost === false) return { why: 'readonly' };
-  if (!BOARD.fresh) await new Promise(r => { const t0 = Date.now(), k = setInterval(() => { if (BOARD.fresh || Date.now() - t0 > 6000) { clearInterval(k); r(); } }, 200); });
-  const diff = G.diff, prev = boardEntry(boardMine(), diff), rite = G.rite | 0;
-  if (prev && boardKey(prev) >= boardKey({ r: rite, w })) return { why: 'notbest', best: +prev.w, rite: prev.r | 0, mode: lbMode(prev), rank: boardRank(diff).findIndex(x => x.r.id === boardMyId()) + 1 };
-  const ok = await boardWrite({ [diff]: { w, won: !!won, map: G.map || 'meadow', r: rite, m: boardModeNow(), at: new Date().toISOString() } });
-  if (!ok) return { why: BOARD.canPost === false ? 'readonly' : 'down' };
-  const rank = boardRank(diff).findIndex(x => x.r.id === boardMyId()) + 1;
-  return { why: 'posted', best: w, rank, prev: prev ? +prev.w : 0 };
-}
-// the line under a finished run
-function boardEndLine(res) {
-  if (res.why === 'posted') return res.rank === 1 ? 'New best, and top of the board!' : `New best posted: you're #${res.rank} on the board.`;
-  if (res.why === 'notbest') return `Your best on the board stays wave ${res.best} (${BOARD_MODES[res.mode] || 'Campaign'}${res.rite ? ', ' + riteName(res.rite) : ''})${res.rank ? `, #${res.rank}` : ''}.`;
-  if (res.why === 'skip') return G.chal ? 'Challenge runs keep their own best; the board is for standard runs.' : '';
-  if (res.why === 'readonly') return 'You can see the top scores, but this view can’t post to them.';
-  if (res.why === 'outside' || res.why === 'nodb' || res.why === 'signin') return 'Sign in to claude.ai and open the game there to post your score.';
-  return 'The scoreboard can’t be reached right now.';
-}
-// the leader on a difficulty, for the title screen
-function boardLeader(diff) { const top = boardRank(diff)[0]; return top ? top : null; }
-async function boardNames(ids) {
-  const out = {}; for (const id of ids) out[id] = { name: '', avatarUrl: '' };
-  if (BOARD.user && ids.length) { try { Object.assign(out, await BOARD.user.profiles(ids)); } catch (e) {} }
-  return out;
+// the standings on one difficulty, from the server's public view (kept a minute)
+async function boardFetch(diff, force) {
+  if (!SB.on) return;
+  if (!force && BOARD.rowsAt[diff] && Date.now() - BOARD.rowsAt[diff] < 60000) return;
+  BOARD.rowsAt[diff] = Date.now();
+  try {
+    const q = c => sbCall(`/rest/v1/leaderboard?select=${c}wave,won,map,run_seconds,achieved_at,user_id,display_name,rank&diff=eq.${diff}&order=rank.asc,achieved_at.asc&limit=50`);
+    let rows = null;   // ask for the newest columns first; a server not yet given mode.sql (or the rites) answers 400 to them
+    for (const c of ['mode,rite,', 'rite,', '']) { try { rows = await q(c); break; } catch (e) { if (e.status !== 400 || !c) throw e; } }
+    BOARD.rows[diff] = rows;
+    BOARD.err = '';
+  } catch (e) { BOARD.err = 'down'; BOARD.rowsAt[diff] = 0; if (!BOARD.rows[diff]) BOARD.rows[diff] = null; }
+  boardPaint();
 }
 
-/* the board itself, an overlay like the others */
+/* --- the run: opened on the server at the start, each cleared wave reported as it happens --- */
+let RUN = null, flushing = false, flushWait = 0;
+function runSave() { lsJ('rk.run', RUN); }
+async function boardRunStart() {
+  RUN = null; lsJ('rk.run', null);
+  if (!SB.on || !SESS || G.chal || G.vs || (typeof TW !== 'undefined' && TW) || !DIFFS[G.diff]) return;
+  const mine = RUN = { id: null, uid: SESS.uid, diff: G.diff, ack: 0, q: [], dead: '', best: 0, rank: 0 };
+  try {
+    const args = { p_diff: G.diff, p_map: G.map || 'meadow', p_version: GAME_VERSION };
+    let r; try { r = await sbRpc('run_start', Object.assign({ p_rite: G.rite | 0 }, args)); }
+    catch (e) { if (e.status !== 404 && e.status !== 400) throw e; r = await sbRpc('run_start', args); }   // a server from before the rites: the run counts without one
+    if (RUN !== mine) return;
+    if (r && r.ok) { mine.id = r.run; runSave(); if (mine.q.length) runFlush();
+      sbRpc('run_mode', { p_run: r.run, p_mode: boardModeNow() }).catch(() => {}); }   // (a server without mode.sql says no; the score still counts)
+    else mine.dead = (r && r.why) || 'start';
+  } catch (e) { if (RUN === mine) mine.dead = e.status === 401 ? 'signin' : 'offline'; }
+}
+function boardWaveCleared(ws) {
+  if (!RUN || RUN.dead || !ws || !ws.length) return;
+  RUN.q.push({ first: Math.min.apply(null, ws), last: Math.max.apply(null, ws), kills: G.stats.kills | 0 }); runSave();
+  runFlush();
+}
+// send what's waiting, in order: everything not yet counted goes as one stretch of waves (at most 10 at a time),
+// starting right after the last wave the server counted. A lost connection waits and tries again.
+async function runFlush() {
+  if (flushing || !RUN || !RUN.id || RUN.dead) return;
+  flushing = true; const run = RUN;
+  try {
+    while (run === RUN && run.q.length && !run.dead) {
+      const last = Math.max.apply(null, run.q.map(x => x.last)), kills = run.q[run.q.length - 1].kills, first = run.ack + 1;
+      if (last < first) { run.q = []; break; }
+      const upto = Math.min(last, first + 9);
+      let r;
+      try { r = await sbRpc('run_clear', { p_run: run.id, p_first: first, p_last: upto, p_kills: kills }); }
+      catch (e) { if (e.status === 401) { run.dead = 'signin'; break; } flushWait = Math.min(60000, (flushWait || 2000) * 2); setTimeout(runFlush, flushWait); break; }
+      flushWait = 0;
+      if (r && r.ok) { run.ack = r.wave; if (r.best) { run.best = r.best; run.rank = r.rank; } if (r.new_best) BOARD.rowsAt[run.diff] = 0; run.q = run.q.filter(x => x.last > run.ack); }
+      else { run.dead = (r && (r.reason || r.why)) || 'rejected'; run.q = []; }
+      runSave();
+    }
+  } finally { flushing = false; }
+}
+// a run has ended: send what's left, close it, and say where it stands
+async function boardPost(w, won) {
+  if (!SB.on) return { why: 'off' };
+  if (G.chal || (typeof TW !== 'undefined' && TW)) return { why: 'skip' };
+  if (!SESS) return { why: 'signin' };
+  const run = RUN;
+  if (!run) return { why: 'unranked' };
+  for (let k = 0; k < 20 && (flushing || (run.q.length && !run.dead && run.id)); k++) { if (!flushing) runFlush(); await new Promise(r => setTimeout(r, 300)); }
+  if (run.id && !run.dead) sbRpc('run_end', { p_run: run.id }).catch(() => {});
+  if (RUN === run) { RUN = null; lsJ('rk.run', null); }
+  if (run.dead) return { why: 'dead', reason: run.dead };
+  if (run.q.length) return { why: 'pending' };
+  boardFetch(run.diff, true);
+  return run.ack >= w && run.best ? { why: run.best === run.ack ? 'posted' : 'notbest', best: run.best, rank: run.rank, wave: run.ack } : { why: run.best ? 'notbest' : 'unranked', best: run.best, rank: run.rank };
+}
+function boardEndLine(res) {
+  switch (res.why) {
+    case 'posted': return res.rank === 1 ? `New best, wave ${res.best}, and top of the board!` : `New best: wave ${res.best}, #${res.rank} on the board.`;
+    case 'notbest': return `Your best on the board stays as it was${res.rank ? ` (#${res.rank})` : ''}.`;
+    case 'skip': return G.chal ? 'Challenge runs keep their own best; the board is for standard runs.' : '';
+    case 'signin': return 'Sign in with Discord (Top scores, on the title screen) before your next run to post your score.';
+    case 'pending': return 'Your last waves are still on their way to the scoreboard; they’ll count when the connection is back.';
+    case 'dead': return { offline: 'This run wasn’t counted: the scoreboard couldn’t be reached when it began.', old_version: 'This copy of the game is out of date: refresh the page to post scores again.', banned: 'This account can’t post scores.', rate_limited: 'Too many runs started in the last hour: this one wasn’t counted.', expired: 'This run went on too long (over a day and a half) to count.', signin: 'You were signed out during this run, so it wasn’t counted.' }[res.reason] || 'This run wasn’t counted: it didn’t pass the scoreboard’s checks.';
+    case 'off': return '';
+    default: return 'This run wasn’t counted on the scoreboard.';
+  }
+}
+function boardLeader(diff) { const r = BOARD.rows[diff]; return r && r.length ? r[0] : null; }
+
+/* --- the board itself, an overlay like the others --- */
 function openBoard(back) {
   boardInit(); BOARD.back = back || titleScreen; BOARD.tab = 'normal';
   showOverlay(`
@@ -105294,75 +105404,207 @@ function openBoard(back) {
     <ol class="lb" id="lbList" aria-live="polite"><li class="lb-note">Loading the board…</li></ol>
     <div class="lb-me" id="lbMe"></div>
     <button class="btn ghost" id="lbBack">Back</button>`, 'board');
-  for (const b of ovp.querySelectorAll('[data-lbd]')) b.onclick = () => { BOARD.tab = b.dataset.lbd; for (const o of ovp.querySelectorAll('[data-lbd]')) o.setAttribute('aria-pressed', o === b); sfx('click'); boardPaint(); };
+  for (const b of ovp.querySelectorAll('[data-lbd]')) b.onclick = () => { BOARD.tab = b.dataset.lbd; for (const o of ovp.querySelectorAll('[data-lbd]')) o.setAttribute('aria-pressed', o === b); sfx('click'); boardPaint(); boardFetch(BOARD.tab); };
   $('#lbBack').onclick = () => { sfx('click'); BOARD.back(); };
-  boardPaint();
+  boardPaint(); boardFetch(BOARD.tab, true);
 }
-const lbDate = s => { const t = Date.parse(s); if (!t) return ''; const d = new Date(t); return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }); };
-let lbPaintN = 0;
-async function boardPaint() {
-  const list = document.getElementById('lbList'), meBox = document.getElementById('lbMe');
+const lbDate = s => { const t = Date.parse(s); return t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : ''; };
+const lbDur = s => { s = +s || 0; const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h} h ${m} min` : `${Math.max(1, m)} min`; };
+function boardPaint() {
   titleBoardLine();
+  const list = document.getElementById('lbList'), meBox = document.getElementById('lbMe');
   if (!list || !meBox) return;
-  const n = ++lbPaintN, diff = BOARD.tab, rows = BOARD.rows ? boardRank(diff).slice(0, 25) : null, my = boardMyId();
-  const ids = rows ? rows.map(x => x.r.id) : [];
-  const ps = await boardNames(ids.concat(my ? [my] : []));
-  if (n !== lbPaintN) return;   // a newer paint is on its way
+  const diff = BOARD.tab, rows = BOARD.rows[diff], my = BOARD.me && BOARD.me.id;
   list.textContent = '';
   const note = t => { const li = document.createElement('li'); li.className = 'lb-note'; li.textContent = t; list.appendChild(li); };
-  if (!rows) note(BOARD.slow ? 'The board can’t be reached yet. Still trying…' : 'Loading the board…');
-  else if (!rows.length) note(BOARD.err === 'outside' || BOARD.err === 'nodb' ? 'Top scores are on the online version: godmodenz.github.io/ravenswood-keep-play/online' : 'No scores yet. Hold the keep and claim the top spot.');
-  else rows.forEach((x, i) => {
-    const li = document.createElement('li'); li.className = 'lb-row' + (x.r.id === my ? ' me' : '') + (i < 3 ? ' top' + (i + 1) : '');
-    const p = ps[x.r.id] || {}, nm = boardNick(x.r) || p.name || 'A defender';
-    const rk = document.createElement('b'); rk.className = 'lb-rk'; rk.textContent = i + 1;
-    const av = document.createElement('img'); av.className = 'lb-av'; av.alt = ''; if (p.avatarUrl) av.src = p.avatarUrl; else av.style.visibility = 'hidden';
-    const who = document.createElement('span'); who.className = 'lb-who'; who.textContent = nm + (x.r.id === my ? ' (you)' : '');
-    const sm = document.createElement('small'); sm.textContent = [MAPS[x.e.map] ? MAPS[x.e.map].name : '', lbDate(x.e.at)].filter(Boolean).join(' · '); who.appendChild(sm);
-    const md = lbMode(x.e), rt = document.createElement('span'); rt.className = 'lb-rt'; rt.textContent = BOARD_MODES[md]; rt.title = lbModeTip(md, x.e.r | 0);
-    if (x.e.r) { const rs = document.createElement('small'); rs.textContent = riteName(x.e.r | 0); rt.appendChild(rs); }
-    const wv = document.createElement('span'); wv.className = 'lb-w'; wv.textContent = 'Wave ' + Math.round(+x.e.w); if (x.e.won) { const s = document.createElement('i'); s.textContent = ' ★'; s.title = 'Held all ' + MAX_WAVE + ' waves'; wv.appendChild(s); }
+  if (BOARD.err === 'off') note('Online scores aren’t switched on for this copy of the game.');
+  else if (rows === undefined) note('Loading the board…');
+  else if (rows === null) note('The scoreboard can’t be reached right now.');
+  else if (!rows.length) note('No scores yet. Hold the keep and claim the top spot.');
+  else rows.slice(0, 25).forEach(x => {
+    const li = document.createElement('li'); li.className = 'lb-row' + (x.user_id === my ? ' me' : '') + (x.rank <= 3 ? ' top' + x.rank : '');
+    const rk = document.createElement('b'); rk.className = 'lb-rk'; rk.textContent = x.rank;
+    const av = document.createElement('span'); av.className = 'lb-av lb-ini'; av.textContent = (String(x.display_name || '?').trim()[0] || '?').toUpperCase();
+    const who = document.createElement('span'); who.className = 'lb-who'; who.textContent = (x.display_name || 'A defender') + (x.user_id === my ? ' (you)' : '');
+    const sm = document.createElement('small'); sm.textContent = [MAPS[x.map] ? MAPS[x.map].name : '', lbDate(x.achieved_at), x.run_seconds ? lbDur(x.run_seconds) : ''].filter(Boolean).join(' · '); who.appendChild(sm);
+    const md = lbMode(x), rt = document.createElement('span'); rt.className = 'lb-rt'; rt.textContent = BOARD_MODES[md]; rt.title = lbModeTip(md, x.rite | 0);
+    if (x.rite) { const rs = document.createElement('small'); rs.textContent = riteName(x.rite | 0); rt.appendChild(rs); }
+    const wv = document.createElement('span'); wv.className = 'lb-w'; wv.textContent = 'Wave ' + x.wave; if (x.won) { const s = document.createElement('i'); s.textContent = ' ★'; s.title = 'Held all ' + MAX_WAVE + ' waves'; wv.appendChild(s); }
     li.append(rk, av, who, rt, wv); list.appendChild(li);
   });
-  if (BOARD.slow && rows && rows.length) note('This may be out of date: the board isn’t answering right now.');
-  // who you are on the board
+  if (BOARD.err === 'down' && rows && rows.length) note('This may be out of date: the scoreboard isn’t answering right now.');
   meBox.textContent = '';
-  const p = document.createElement('p'), local = bestWave();
-  if (!my) {
-    p.textContent = BOARD.err === 'outside' ? 'Scores are shared through claude.ai: open the game there, signed in, to post yours.' : 'Sign in to claude.ai to put your name on the board.';
-    meBox.appendChild(p);
-    if (local) { const q = document.createElement('p'); q.className = 'lb-sm'; q.textContent = `Your best on this device: wave ${local}.`; meBox.appendChild(q); }
+  const p = (t, cls) => { const e = document.createElement('p'); if (cls) e.className = cls; e.textContent = t; meBox.appendChild(e); return e; };
+  if (!SB.on) { const local = bestWave(); if (local) p(`Your best on this device: wave ${local}.`, 'lb-sm'); return; }
+  if (!SESS) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'btn lb-discord'; b.textContent = 'Sign in with Discord'; b.onclick = () => { sfx('click'); sbSignIn(); };
+    meBox.appendChild(b);
+    p('Sign in before a run and it counts: the scoreboard only uses your Discord name, and you can change how it shows.', 'lb-sm');
+    const local = bestWave(); if (local) p(`Your best on this device: wave ${local}.`, 'lb-sm');
     return;
   }
-  const mine = boardMine(), shown = boardNick(mine) || (ps[my] && ps[my].name) || '';
-  const av = document.createElement('img'), au = BOARD.me && BOARD.me.avatarUrl; av.className = 'lb-av'; av.alt = ''; if (au) av.src = au; else av.hidden = true;
-  const t = document.createElement('span'); t.textContent = 'Signed in' + (shown ? ' as ' + shown : '');
-  p.className = 'lb-sig'; p.append(av, t); meBox.appendChild(p);
-  const e = boardEntry(mine, diff), rk = e ? boardRank(diff).findIndex(x => x.r.id === my) + 1 : 0;
-  const q = document.createElement('p'); q.className = 'lb-sm';
-  q.textContent = e ? `Your best: wave ${Math.round(+e.w)} (${BOARD_MODES[lbMode(e)]}${e.r ? ', ' + riteName(e.r | 0) : ''}), #${rk}.` : 'No score from you yet: finish a run to post one.';
-  meBox.appendChild(q);
-  if (BOARD.canPost === false) { const r = document.createElement('p'); r.className = 'lb-sm'; r.textContent = 'This view can read the board but not post to it. The keep’s owner can give you access from the Share menu.'; meBox.appendChild(r); return; }
-  // the name shown on the board (yours to choose; blank uses your claude.ai name)
-  const f = document.createElement('form'); f.className = 'lb-nick';
-  const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = BOARD_NICK_MAX; inp.placeholder = (ps[my] && ps[my].name) || 'Name on the board'; inp.value = boardNick(mine); inp.setAttribute('aria-label', 'Name on the board');
-  const bt = document.createElement('button'); bt.type = 'submit'; bt.className = 'btn ghost sm'; bt.textContent = 'Save name';
-  f.append(inp, bt); meBox.appendChild(f);
-  f.onsubmit = async ev => { ev.preventDefault(); const v = inp.value.replace(/[\u0000-\u001f]/g, '').trim().slice(0, BOARD_NICK_MAX); if (v === boardNick(mine)) return; bt.disabled = true; const ok = await boardWrite({ nick: v }); bt.disabled = false; toast(ok ? (v ? `You're "${v}" on the board.` : 'The board shows your claude.ai name.') : 'Couldn’t save your name just now.'); };
+  const me = BOARD.me || { name: '' };
+  p('Signed in' + (me.name ? ' as ' + me.name : ''), 'lb-sig');
+  if (me.banned) { p('This account can’t post scores.', 'lb-sm'); }
+  else {
+    const mine = rows && rows.find(x => x.user_id === my);
+    p(mine ? `Your best: wave ${mine.wave} (${BOARD_MODES[lbMode(mine)]}${mine.rite ? ', ' + riteName(mine.rite | 0) : ''}), #${mine.rank}.` : 'No score from you yet: finish a run to post one.', 'lb-sm');
+    if (RUN && RUN.id && !RUN.dead && G.state === 'play') p(`This run is being counted (wave ${RUN.ack} so far).`, 'lb-sm');
+    const f = document.createElement('form'); f.className = 'lb-nick';
+    const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = BOARD_NICK_MAX; inp.value = me.name || ''; inp.placeholder = 'Name on the board'; inp.setAttribute('aria-label', 'Name on the board');
+    const bt = document.createElement('button'); bt.type = 'submit'; bt.className = 'btn ghost sm'; bt.textContent = 'Save name';
+    f.append(inp, bt); meBox.appendChild(f);
+    f.onsubmit = async ev => {
+      ev.preventDefault(); const v = inp.value.trim(); if (!v || v === me.name) return; bt.disabled = true;
+      try { const r = await sbRpc('set_display_name', { new_name: v });
+        if (r && r.ok) { BOARD.me.name = r.name; BOARD.rowsAt[diff] = 0; boardFetch(diff); toast(`You're "${r.name}" on the board.`); }
+        else toast({ taken: 'That name is taken.', wait: 'Wait a minute before changing your name again.', bad: 'That name can’t be used. Try another (2 to 20 characters).', banned: 'This account can’t change its name.' }[r && r.why] || 'Couldn’t save your name.'); }
+      catch (e) { toast('Couldn’t save your name just now.'); }
+      bt.disabled = false; boardPaint();
+    };
+  }
+  const so = document.createElement('button'); so.type = 'button'; so.className = 'lb-link'; so.textContent = 'Sign out'; so.onclick = () => { sfx('click'); sbSignOut(); };
+  meBox.appendChild(so);
 }
 // the title screen's top scores panel: the first few on the board
 function titleBoardLine() {
-  const el = document.getElementById('tScores'); if (!el) return false;
-  const rows = BOARD.rows ? boardRank('normal').slice(0, 8) : null, my = boardMyId();
-  if (!rows || !rows.length) { el.innerHTML = `<li class="t2-note">${!rows ? (BOARD.slow ? 'The board can’t be reached yet.' : 'Loading…') : BOARD.err === 'outside' || BOARD.err === 'nodb' ? 'Top scores are on the online version: godmodenz.github.io/ravenswood-keep-play/online' : 'No scores yet. Hold the keep and claim the top spot.'}</li>`; return true; }
-  boardNames(rows.map(x => x.r.id)).then(ps => { if (!el.isConnected) return;
-    el.innerHTML = rows.map((x, i) => `<li class="${x.r.id === my ? 'me' : ''}"><b>${i + 1}</b><span class="t2-nm">${esc(boardNick(x.r) || (ps[x.r.id] && ps[x.r.id].name) || 'A defender')}</span><i title="${esc(lbModeTip(lbMode(x.e), x.e.r | 0))}">${BOARD_MODES[lbMode(x.e)]}${x.e.r ? ' · Rite ' + RITE_ROMAN[x.e.r | 0] : ''}</i><em>${Math.round(+x.e.w)}${x.e.won ? '★' : ''}</em></li>`).join(''); });
-  return true;
+  const el = document.getElementById('tScores'); if (!el) return;
+  const rows = BOARD.rows.normal, my = BOARD.me && BOARD.me.id;
+  if (!SB.on) { const b = bestWave(); el.innerHTML = `<li class="t2-note">${b ? `Your best on this device: wave ${b}.` : 'Scores are kept on this device.'}</li>`; return; }
+  if (!rows || !rows.length) el.innerHTML = `<li class="t2-note">${rows === null ? 'The scoreboard can’t be reached right now.' : rows ? 'No scores yet. Hold the keep and claim the top spot.' : 'Loading…'}</li>`;
+  else el.innerHTML = rows.slice(0, 8).map(x => `<li class="${x.user_id === my ? 'me' : ''}"><b>${x.rank}</b><span class="t2-nm">${esc(x.display_name || 'A defender')}</span><i title="${esc(lbModeTip(lbMode(x), x.rite | 0))}">${BOARD_MODES[lbMode(x)]}${x.rite ? ' · Rite ' + RITE_ROMAN[x.rite | 0] : ''}</i><em>${x.wave}${x.won ? '★' : ''}</em></li>`).join('');
+  if (rows === undefined && BOARD.tried) boardFetch('normal');
 }
 
-// (the web version's board counts runs on its server as they go; here a run posts when it ends)
-function boardRunStart() {}
-function boardWaveCleared() {}
+/* --- the owner's private run log (web/supabase/tracking.sql): who plays, with what, where they die. Notes go through
+   run_note on the player's own run; nothing here is readable from the game. A server without tracking.sql just says
+   no and the game carries on. --- */
+const TRK = { notes: [], sending: false, leaks: {}, off: false };
+function trkArmy() {
+  const by = {};
+  for (const t of G.towers || []) { if (!t.def || t.type === 'wall' || t.wrecked) continue; const k = (t.def.name || t.type) + ' ' + (ROMAN[t.tier | 0] || 'I'); by[k] = (by[k] || 0) + 1; }
+  return by;
+}
+function trkNote(kind, wave, data) {
+  if (TRK.off || !SB.on || !SESS || !RUN || RUN.dead) return;
+  TRK.notes.push({ run: RUN, kind, wave: wave | 0, data }); trkSend();
+}
+async function trkSend() {
+  if (TRK.sending) return; TRK.sending = true;
+  try {
+    for (let guard = 0; TRK.notes.length && guard < 60; guard++) {
+      const n = TRK.notes[0];
+      if (!n.run.id) { if (n.run.dead || n.run !== RUN) { TRK.notes.shift(); continue; } await new Promise(r => setTimeout(r, 1500)); continue; }
+      try { const r = await sbRpc('run_note', { p_run: n.run.id, p_kind: n.kind, p_wave: n.wave, p_data: n.data }); if (r && r.why === 'bad') TRK.off = true; }
+      catch (e) { if (e.status === 404) { TRK.off = true; TRK.notes = []; break; } if (e.status !== 400) { await new Promise(r => setTimeout(r, 4000)); continue; } }
+      TRK.notes.shift();
+    }
+  } finally { TRK.sending = false; }
+}
+{
+  const s0 = boardRunStart;
+  boardRunStart = async function () {
+    TRK.leaks = {}; const r = await s0.apply(this, arguments);
+    trkNote('start', G.wave | 0, { force: G.force || 'classic', hero: G.hero || '', map: G.map || '', diff: G.diff, rite: G.rite | 0 });
+    return r;
+  };
+  const c0 = boardWaveCleared;
+  boardWaveCleared = function (ws) {
+    const r = c0.apply(this, arguments);
+    for (const w of ws || []) { const L = TRK.leaks[w]; if (L) { trkNote('leak', w, { foes: L.foes, lives_lost: L.lost, lives_left: G.lives | 0 }); delete TRK.leaks[w]; } }
+    return r;
+  };
+  const p0 = boardPost;
+  boardPost = async function (w, won) {
+    const recent = {}; for (const k of Object.keys(TRK.leaks)) for (const [f, n] of Object.entries(TRK.leaks[k].foes)) recent[f] = (recent[f] || 0) + n;
+    trkNote('end', w | 0, { won: !!won, force: G.force || 'classic', hero: G.hero || '', lives_left: G.lives | 0, killers: recent, army: trkArmy(), kills: (G.stats && G.stats.kills) | 0 });
+    for (let k = 0; k < 15 && TRK.notes.length; k++) { trkSend(); await new Promise(r => setTimeout(r, 300)); }
+    return p0.apply(this, arguments);
+  };
+}
+if (typeof leak === 'function') {
+  const l0 = leak;
+  leak = function (c) {
+    const lives0 = G.lives, r = l0.apply(this, arguments);
+    try {
+      const lost = (lives0 | 0) - (G.lives | 0);
+      if (lost > 0 && RUN && !G.vs) { const w = (c && c.wv) || G.wave, L = TRK.leaks[w] || (TRK.leaks[w] = { foes: {}, lost: 0 }), nm = (c && c.def && c.def.name) || 'foe'; L.foes[nm] = (L.foes[nm] || 0) + 1; L.lost += lost; }
+    } catch (e) { /* never in the way of the game */ }
+    return r;
+  };
+}
+
+/* --- sign in on opening (owner): a player who isn't signed in is asked straight away, before the title. "Play without
+   signing in" is remembered on this device, so they're not asked again (the Top scores panel can still sign them in). --- */
+function signGate() {
+  if (!SB.on || SESS || document.getElementById('signGate')) return;
+  try { if (localStorage.getItem('rk.noSignin') === '1') return; } catch (e) {}
+  const d = document.createElement('div'); d.id = 'signGate';
+  d.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(8,10,16,.82);font-family:inherit';
+  d.innerHTML = `<div style="max-width:360px;margin:16px;padding:26px 24px;border-radius:14px;background:#141a24;border:1px solid #3a4560;color:#e8e2d0;text-align:center;box-shadow:0 10px 40px #000a">
+    <div style="font-size:22px;margin-bottom:8px">Ravenswood Keep</div>
+    <div style="font-size:14px;color:#b8b2a0;margin-bottom:18px">Sign in with Discord so your runs count on the scoreboard.</div>
+    <button id="sgIn" style="width:100%;padding:12px;border:0;border-radius:8px;background:#5865f2;color:#fff;font-size:16px;cursor:pointer">Sign in with Discord</button>
+    <button id="sgSkip" style="width:100%;margin-top:10px;padding:9px;border:0;border-radius:8px;background:transparent;color:#9aa3b8;font-size:13px;cursor:pointer;text-decoration:underline">Play without signing in</button></div>`;
+  document.body.appendChild(d);
+  d.querySelector('#sgIn').onclick = () => { sbSignIn(); };
+  d.querySelector('#sgSkip').onclick = () => { try { localStorage.setItem('rk.noSignin', '1'); } catch (e) {} d.remove(); };
+}
+{
+  const i0 = boardInit;
+  boardInit = function () { const p = i0.apply(this, arguments); Promise.resolve(p).then(signGate, signGate); return p; };
+}
+
+/* --- the build on the board (web/supabase/build.sql): each run tells the server what it plays with (force, commander,
+   its strongest units), and the board shows the build of each player's best run. --- */
+const BLD = { last: '' };
+function bldNow() {
+  const F = G.force && typeof FORCES !== 'undefined' ? FORCES[G.force] : null;
+  let hero = '';
+  try { const h = (typeof FORCE_HEROES !== 'undefined' && FORCE_HEROES.find(x => x.id === G.hero)) || (typeof HEROES !== 'undefined' && (Array.isArray(HEROES) ? HEROES.find(x => x.id === G.hero) : HEROES[G.hero])); hero = (h && h.name) || ''; } catch (e) {}
+  const by = {};
+  for (const t of G.towers || []) { if (!t.def || t.type === 'wall' || t.wrecked) continue; const k = t.def.name || t.type; by[k] = (by[k] || 0) + 1 + (t.tier | 0); }
+  const units = Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 4).map(e => e[0]);
+  return { force: F ? F.name : 'Classic', hero: String(hero).slice(0, 40), units };
+}
+function bldSend() {
+  if (!SB.on || !SESS || !RUN || !RUN.id || RUN.dead) return;
+  const b = bldNow(), s = JSON.stringify(b); if (s === BLD.last) return; BLD.last = s;
+  sbRpc('run_build', { p_run: RUN.id, p_build: b }).catch(() => {});
+}
+{
+  const s1 = boardRunStart;
+  boardRunStart = async function () { BLD.last = ''; const r = await s1.apply(this, arguments); bldSend(); return r; };
+  const c1 = boardWaveCleared;
+  boardWaveCleared = function (ws) { const r = c1.apply(this, arguments); bldSend(); return r; };
+  const f0 = boardFetch;   // ask the board for the build column; a server without build.sql still answers without it
+  boardFetch = async function (diff, force) {
+    const r = await f0.apply(this, arguments);
+    try {
+      const rows = BOARD.rows[diff];
+      if (rows && rows.length && !('build' in rows[0])) {
+        const b = await sbCall(`/rest/v1/leaderboard?select=user_id,build&diff=eq.${diff}&limit=50`);
+        const m = new Map((b || []).map(x => [x.user_id, x.build])); for (const x of rows) x.build = m.get(x.user_id) || null;
+        boardPaint();
+      }
+    } catch (e) { /* no build column yet */ }
+    return r;
+  };
+  const p1 = boardPaint;
+  boardPaint = function () {
+    const r = p1.apply(this, arguments);
+    try {
+      const list = document.getElementById('lbList'), rows = BOARD.rows[BOARD.tab];
+      if (list && rows) [...list.querySelectorAll('li.lb-row')].forEach((li, i) => {
+        const x = rows[i], b = x && x.build; if (!b || li.querySelector('.lb-bld')) return;
+        const e = document.createElement('small'); e.className = 'lb-bld'; e.style.cssText = 'display:block;opacity:.8';
+        e.textContent = [b.force, b.hero].filter(Boolean).join(' · ') + (b.units && b.units.length ? ': ' + b.units.join(', ') : '');
+        const who = li.querySelector('.lb-who'); if (who) who.appendChild(e);
+      });
+    } catch (e) {}
+    return r;
+  };
+}
 
 /* ================= UI: HUD, command card, input, screens ================= */
 const $ = s => document.querySelector(s);
@@ -151823,11 +152065,15 @@ const CMFX = (() => {
    "if we're using 3d can you also make minions leave snow prints"; "smashes on the snow from steamhammer etc should throw
    snow in the air as well". Only on a map whose theme says snow: true (maps.js THEMES.snowpass, painted, and the 3D scene
    that takes its place, scene3d.js SCENE3D_MAPS.snowpass.theme); every other map is untouched.
-     prints   every foe walking on the field presses a print into the snow, left and right in turn, a stride apart; a big
-              foe a bigger, deeper one; flyers, burrowed and lifted foes none. A print is a soft blue-grey dent: its wall on
-              the sun's side in shadow, the far wall catching the light, the floor a touch shaded; it fills back in and fades
-              over SN.life seconds. Kept in a fixed ring of SN.cap instances (8 floats each), written once when pressed and
-              drawn in one instanced draw by its own small program in the spells' pass (gl.js vfxGL ext), so nothing is
+     prints   every foe walking on the field leaves the print of ITS OWN feet (owner, 29 Nov 2026: "foot marks should match
+              the shape of the mobs feet"): a gnoll's clawed toes, a wolf's pads, a troll's broad bare foot, a boot, a stone
+              slab, the points of a spider's legs (SN_FEET: the shape, by the body it is drawn on), each as wide and long as
+              that body's foot, where that foot stands under it, pressed as it comes down (snGait: read off the model once a
+              body); a four-legged foe leaves four, a spider eight; flyers, burrowed, lifted, hovering and floating foes none.
+              A print is a soft dent pressed INTO the snow, quiet beside the foes: its wall on the sun's side in shade, the far
+              wall catching a little light, its edge crumbled; it fills back in and fades over SN.life seconds. Kept in a fixed
+              ring of SN.cap instances (12 floats each), written once when pressed and drawn in one instanced draw by its own
+              small program in the spells' pass (gl.js vfxGL ext), every shape drawn in its fragment shader, so nothing is
               allocated a frame and the CPU only writes a print when a foot comes down.
      bursts   groundImpactFx(x, z, power): a heavy blow on the snow throws up powder (a low skirt rolling out, a plume rising
               and drifting down), clumps that arc out under gravity and lie where they land, and a few cold glints. power 1
@@ -151835,39 +152081,214 @@ const CMFX = (() => {
               the ground (game.js decal: the hammers' smash, fxQuake and so boulders, slams and quakes, fxExplode, meteors)
               and a heavy dust kick (fxDust: landings, burrowers surfacing; never a unit or wall put down: snowPlace). Blows landing together at one
               spot merge into one burst. GPU particles (vfx.js vfxBurst); on Graphics Low a few plain puffs instead.
-   Graphics Low: prints last SN.lifeLow seconds in a smaller ring; bursts are a handful of puffs. Off: SN.on = false. */
-const SN = { on: true, cap: 1024, capLow: 256, life: 12, lifeLow: 6, F: 8, d: null, head: 0, n: 0, lo: 0, hi: 0, wrap: 0, t: 0, used: 0 };
+   Graphics Low: prints last SN.lifeLow seconds in a smaller ring, a many-legged foe leaving every other one; bursts are a handful of puffs. Off: SN.on = false. */
+const SN = { on: true, cap: 2048, capLow: 256, life: 12, lifeLow: 6, F: 12, d: null, head: 0, n: 0, lo: 0, hi: 0, wrap: 0, t: 0, used: 0 };
 SN.d = new Float32Array(SN.cap * SN.F);
 const snowOn = () => SN.on && typeof TH !== 'undefined' && TH && !!TH.snow && typeof G !== 'undefined' && G && G.state === 'play';
 const snowLow = () => typeof GFX !== 'undefined' && GFX === 'low';
 
 /* ---- the prints ---- */
-// one print: (x, z) its centre, yaw the way the foot points (atan2(dx, dz), as the foes' own), w and l its half-width and
-// half-length, dep how deep (1 an ordinary foe), side 1 the right foot, -1 the left (its shape mirrored)
-function snowPrint(x, z, yaw, w, l, dep, side) {
+/* The shapes a foot can leave (drawn in the print's fragment shader, SN_FS shape()):
+     boot   a sole, heel and ball run together            claw   a small pad and n long toes, each ending in a point
+     paw    a wolf's: a pad, four toe pads, claw nicks     bare   a broad bare sole and n round toes (+10: a claw nick before each)
+     block  a rounded slab (stone, a plated boot)          prick  the tip of an insect's or spider's leg, with a short drag
+     drag   a length of furrow, one running into the next: a body that slides
+     stone  an uneven rounded stone, no two alike (a golem's boulder feet) */
+const SN_K = { boot: 0, claw: 1, paw: 2, bare: 3, block: 4, prick: 5, drag: 6, stone: 7 };
+/* Each body's feet, by the id of the body it is drawn on (seen on the models themselves, 29 Nov 2026; an elemental cousin or a
+   leader on a borrowed body takes its body's row): [shape, toes, how deep, how many feet a rigged body stands on, size,
+   where they stand]. The last is only for a sculpt whose standing pose misleads the measuring (legs held off the ground,
+   mandibles or blades resting on it): one side's feet, [across, along] in shares of its height, mirrored to the other.
+   Where the feet stand, how wide and long each one is and when it comes down are NOT here: they are read off the body itself
+   (snGait). 'none': it leaves nothing. A body with no row: wolf prints on four feet, pricks on six or more, else boots. */
+const SN_FEET = {
+  // gnolls and their kin: bare, on their toes, three (the Torchbearer and the Mauler four) long clawed toes
+  gnoll: ['claw', 3, 1, 2], torchbearer: ['claw', 4, 1, 2], mauler: ['claw', 4, 1.1, 2], rattlefang: ['claw', 3, 1.15], thief: ['claw', 3, .9], morbus: ['claw', 4, 1.1],
+  // the robed and the shod: a shoe or a boot under the hem
+  mender: ['boot', 0, .9], shaman: ['boot', 0, .9], warmage: ['boot', 0, .9], necro: ['boot', 0, .9], acolyte: ['boot', 0, .85], warcaller: ['boot', 0, 1], skirmisher: ['boot', 0, .8],
+  overlord: ['boot', 0, 1.3], malgrath: ['boot', 0, 1.35, 2],
+  // wolves and the beasts on wolf legs: pads and claws, four feet
+  wolf: ['paw', 0, .9], alpha: ['paw', 0, 1], frostfang: ['paw', 0, 1.1], greyghost: ['paw', 0, 1], carrion: ['paw', 0, 1], gorr: ['paw', 0, 1.15],
+  // trolls: a broad flat bare foot, three clawed toes; ogres: bare, four blunt toes
+  troll: ['bare', 13, 1.2], shieldbearer: ['bare', 13, 1.25], beastmaster: ['bare', 13, 1.2], tuskmother: ['bare', 13, 1.2], vorrith: ['bare', 13, 1.25], varn: ['bare', 13, 1.3],
+  brakka: ['bare', 3, 1.35, 2], rotfather: ['bare', 13, 1.3, 2], ogre: ['bare', 4, 1.4], grakk: ['bare', 4, 1.45],
+  // the Colossus (the Rock Golem and the Magma Titan on its body) and Gravelmaw stand on rounded boulders: uneven round stones;
+  // Kragmor's and the Cinder Lord's feet are cut, faceted blocks, the Troll Warden's and the Ironclad's square plated boots: slabs.
+  // (Their fists swing clear of the ground, 3-4% of their height up at the lowest: they leave nothing.)
+  colossus: ['stone', 0, 1.5], gravelmaw: ['stone', 0, 1.5], kragmor: ['block', 0, 1.6], cinderlord: ['block', 0, 1.5], warden: ['block', 0, 1.3], ironclad: ['block', 0, 1.3],
+  // beetles and spiders: the points of their legs; the burrowing kings and Mother Mire: short clawed stumps
+  beetle: ['prick', 0, .8], burrower: ['prick', 0, .85], ironshell: ['prick', 0, 1], spider: ['prick', 0, .6], broodmother: ['prick', 0, 1], silkweb: ['prick', 0, .85], arachnara: ['prick', 0, 1, 8],
+  sandmaw: ['claw', 3, 1.2], tunnelking: ['claw', 4, 1.2], mire: ['claw', 3, 1.2, 4],
+  // Hollowthorn: gaunt bare feet, long toes; Orragar stands on splayed roots
+  ht_raker: ['bare', 5, .9, 2], ht_skitter: ['bare', 5, .85, 2], ht_bulwark: ['bare', 5, 1.25, 2], ht_seer: ['bare', 5, .9, 2], ht_thornspitter: ['bare', 5, .9, 2], orragar: ['claw', 5, 1.3, 2, 1.5],
+  // the Reed Court: frog feet, three long toes, on the quick ones; bare on the rest
+  rc_sedgehook: ['claw', 3, .9, 2], rc_rushfoot: ['claw', 3, .85, 2], rc_shelfback: ['bare', 4, 1.25, 2], rc_cantor: ['bare', 5, .9, 2], rc_slinger: ['bare', 5, .9, 2], rc_ysra: ['bare', 5, 1.2, 2],
+  // the Glowcap Bloom: stubby bare feet, four toes; the Skimcap slides on its foot
+  gc_buttoncap: ['bare', 4, .9, 2], gc_ironcap: ['bare', 4, 1.2, 2], gc_sporecap: ['bare', 4, .95, 2], gc_elder: ['bare', 4, .9, 2], gc_firstcap: ['bare', 4, 1.4, 2], gc_skimcap: ['drag', 0, .55, 1],
+  // the Thornmantis Brood: six pointed legs; the Slipwing hovers. The Bark Nymph's mandibles rest on the ground as it stands
+  // (not feet), the Sapweaver stands with its hind legs lifted and the Barkshield with its middle ones tucked under its shell:
+  // their six are set here. The Broodmother walks on four; the tips of her two scythes, which touch the ground, are not feet.
+  tm_nymph: ['prick', 0, .8, 6, 1, [[.74, .53], [.74, -.09], [.53, -.61]]], tm_barkshield: ['prick', 0, 1, 6, 1, [[.44, .43], [.52, -.03], [.55, -.48]]], tm_briarhook: ['prick', 0, .8, 6],
+  tm_sapweaver: ['prick', 0, .8, 6, 1, [[.29, .7], [.55, -.48], [.52, -.81]]], tm_crown: ['prick', 0, 1, 6], tm_broodmother: ['prick', 0, 1.2, 4], tm_slipwing: ['none'],
+};
+// one print: (x, z) its centre, yaw the way the toes point (atan2(dx, dz), as the foes' own), w and l its half-width and
+// half-length, dep how deep (1 an ordinary foe), side 1 the right foot, -1 the left (its shape mirrored), kind and par its shape
+function snowPrint(x, z, yaw, w, l, dep, side, kind, par) {
   const cap = snowLow() ? SN.capLow : SN.cap, i = SN.head % cap, o = i * SN.F, d = SN.d;
   d[o] = x; d[o + 1] = z; d[o + 2] = yaw; d[o + 3] = G.time;
   d[o + 4] = w; d[o + 5] = l; d[o + 6] = dep; d[o + 7] = side;
+  d[o + 8] = kind || 0; d[o + 9] = par || 0; d[o + 10] = 0; d[o + 11] = 0;
   if (SN.lo === SN.hi) { SN.lo = i; SN.hi = i + 1; } else if (i === SN.hi) SN.hi++; else SN.wrap = 1;
   SN.head = (i + 1) % cap; SN.n = Math.min(cap, SN.n + 1); SN.used = cap;
 }
 function snowClear() { SN.d.fill(0); SN.head = 0; SN.n = 0; SN.lo = SN.hi = 0; SN.wrap = 1; }
-// a foe's feet this frame: a print each time it has gone a stride since the last (its state is the view's, vstate: never G's)
+
+/* A body's gait, worked out once a body (never a frame): which feet it has, where each stands under it, how wide and long
+   each is, and when in its walk each comes down. Lengths are the model's own (times the foe's size on the field when used).
+     a built body (models.js: a trunk and swinging limbs)   its legs are the limbs that reach the ground; a foot is the
+       lowest slice of its leg (its middle, its width and length), put down where the leg's swing carries it furthest
+       forward; it comes down on the walk's own clock (the phase drawModel swings that limb by), so the print is pressed as
+       the foot lands
+     a rigged body (a skinned sculpt posing itself)          its feet are the clumps of its standing pose that touch the
+       ground (as many as its row says); its walk runs on clocks of its own, so the feet come down in turn by the
+       distance walked, a walk cycle (cyc) a share of its height
+   A body whose feet cannot be found (a robe to the ground) walks on two feet sized from its own radius. */
+const SN_GAIT = {}, SN_M4 = new Float32Array(16);
+function snRow(type, m) {
+  // (its own row if it is drawn on its own body; else the row of the body it borrows: base, or fallback)
+  let id = type;
+  for (let i = 0; i < 6 && id; i++) {
+    const d = CREEPS[id], own = !d || !(d.base || d.fallback) || MESH['c_' + id] === m;
+    if (SN_FEET[id] && (own || id !== type)) return SN_FEET[id];
+    id = d ? d.base || d.fallback : null;
+  }
+  return null;
+}
+function snLimbAt(L, a, F) { M4.trs(SN_M4, L.piv[0], L.piv[1], L.piv[2], L.axis === 'y' ? a : 0, L.axis === 'x' ? a : 0, L.axis === 'z' ? a : 0); return M4.xf(SN_M4, F[0], F[1], F[2]); }
+function snGait(type, m) {
+  const d = CREEPS[type] || {}, T = snRow(type, m), r = d.r || .34;
+  const g = { m, none: false, kind: 0, par: 0, dep: 1, n: 0, cyc: 0, how: '', x: [], z: [], w: [], l: [], sp: [], off: [] };
+  if ((T && T[0] === 'none') || (m.float && !T) || !(d.spd > 0)) { g.none = true; return g; }
+  const add = (x, z, w, l, sp, off) => { g.x.push(x); g.z.push(z); g.w.push(w); g.l.push(l); g.sp.push(sp); g.off.push(off); g.n++; };
+  const wipe = () => { g.n = 0; g.x.length = g.z.length = g.w.length = g.l.length = g.sp.length = g.off.length = 0; };
+  let H = m.bounds ? m.bounds[1][1] : 1;
+  try {
+    if (m.limbs && m.limbs.length && !m.draw) {   // a built body
+      if (m.body && m.body.max) H = Math.max(H, m.body.max[1]);
+      const C = []; let low = 1e9;
+      for (const L of m.limbs) {
+        const P = L.mesh.pos; if (!P || !P.length) continue;
+        let y0 = 1e9, y1 = -1e9; for (let i = 1; i < P.length; i += 3) { if (P[i] < y0) y0 = P[i]; if (P[i] > y1) y1 = P[i]; }
+        const cut = y0 + Math.max(.02 * H, (y1 - y0) * .16); let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+        for (let i = 0; i < P.length; i += 3) if (P[i + 1] <= cut) { if (P[i] < x0) x0 = P[i]; if (P[i] > x1) x1 = P[i]; if (P[i + 2] < z0) z0 = P[i + 2]; if (P[i + 2] > z1) z1 = P[i + 2]; }
+        const F = [(x0 + x1) / 2, y0, (z0 + z1) / 2], pa = snLimbAt(L, L.amp * .85, F), pb = snLimbAt(L, -L.amp * .85, F), p0 = snLimbAt(L, 0, F), ly = Math.min(pa[1], pb[1], p0[1]);
+        C.push({ L, pa, pb, p0, ly, hw: (x1 - x0) / 2, hl: (z1 - z0) / 2 }); if (L.amp > .02 && ly < low) low = ly;
+      }
+      // (a leg reaches the ground, swings, and has its twin across the body: a tail, a staff or a shield on the ground has none;
+      // and it hangs from the hips: arms whose knuckles reach the ground hang from far higher, and leave nothing)
+      const leg = C.filter(e => e.L.amp > .02 && e.ly <= low + .07 * H && e.L.piv[1] <= .78 * H);
+      const twin = e => leg.some(o => o !== e && Math.abs(o.p0[0] + e.p0[0]) < .08 * H && Math.abs(o.p0[2] - e.p0[2]) < .1 * H && Math.abs(e.p0[0]) > .02 * H);
+      let hip = 1e9; for (const e of leg) if (twin(e) && e.L.piv[1] < hip) hip = e.L.piv[1];
+      for (const e of leg) {
+        const L = e.L; if (!twin(e) || (L.piv[1] > hip * 1.7 && L.piv[1] > .5 * H)) continue;
+        // (it comes down at the forward end of its swing; a leg that only lifts, where it is lowest)
+        const fwd = Math.abs(e.pa[2] - e.pb[2]) > .03 * H ? e.pa[2] > e.pb[2] : e.pa[1] < e.pb[1], p = fwd ? e.pa : e.pb;
+        add(p[0], p[2], e.hw * 1.1, e.hl * 1.1, L.sp || 1, (L.phase - (fwd ? .5 : 1.5) * Math.PI) / TAU);
+      }
+      g.how = 'limbs';
+    } else if (m.body && m.body.pos && m.body.pos.length) {   // a rigged body: the clumps of its standing pose on the ground
+      const P = m.body.pos; let y0 = 1e9, y1 = -1e9; for (let i = 1; i < P.length; i += 3) { if (P[i] < y0) y0 = P[i]; if (P[i] > y1) y1 = P[i]; }
+      H = y1 - y0; const want = T && T[3] || 2, cs = .035 * H; let F = [];
+      // (its row says where they stand: a clump of that size at each place, and its twin)
+      if (T && T[5]) for (const q of T[5]) for (const sd of [-1, 1]) F.push({ n: 1, x0: (sd * q[0] - .03) * H, x1: (sd * q[0] + .03) * H, z0: (q[1] - .03) * H, z1: (q[1] + .03) * H });
+      // (a many-legged sculpt may stand with some legs lifted: if too few touch, look a little higher)
+      else for (const cut of want > 2 ? [.045, .1] : [.045]) {
+      const cell = new Map();
+      for (let i = 0; i < P.length; i += 3) if (P[i + 1] <= y0 + cut * H) {
+        const k = (Math.floor(P[i] / cs) + 512) * 1024 + Math.floor(P[i + 2] / cs) + 512; let e = cell.get(k);
+        if (!e) cell.set(k, e = { n: 0, x0: 1e9, x1: -1e9, z0: 1e9, z1: -1e9, id: -1 });
+        e.n++; if (P[i] < e.x0) e.x0 = P[i]; if (P[i] > e.x1) e.x1 = P[i]; if (P[i + 2] < e.z0) e.z0 = P[i + 2]; if (P[i + 2] > e.z1) e.z1 = P[i + 2];
+      }
+      const cl = [];
+      for (const [k0, e0] of cell) {
+        if (e0.id >= 0) continue; const c = { n: 0, x0: 1e9, x1: -1e9, z0: 1e9, z1: -1e9 }, st = [k0]; e0.id = cl.length;
+        while (st.length) { const k = st.pop(), e = cell.get(k); c.n += e.n; c.x0 = Math.min(c.x0, e.x0); c.x1 = Math.max(c.x1, e.x1); c.z0 = Math.min(c.z0, e.z0); c.z1 = Math.max(c.z1, e.z1);
+          for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { const q = cell.get(k + a * 1024 + b); if (q && q.id < 0) { q.id = e0.id; st.push(k + a * 1024 + b); } } }
+        cl.push(c);
+      }
+      cl.sort((a, b) => b.n - a.n);
+      // (never a clump on the body's middle line when it walks on pairs: a tail, a hem)
+      F = (want > 2 ? cl.filter(c => Math.abs(c.x0 + c.x1) > .16 * H) : cl).slice(0, want).filter(c => c.n >= cl[0].n * .08);
+      if (F.length >= want) break;
+      }
+      g.cyc = (want <= 2 ? .8 : .6) * H;
+      const lim = want <= 2 ? .5 * H : 9;   // (a foot is not as wide as the body is tall: a hem or a tail on the ground is no foot)
+      if (want === 1 && F.length) add(0, 0, .45 * r, g.cyc * .5, 2, 0);   // (a sliding body: its one foot, laid end to end)
+      else if (F.length >= 2 && F.length >= want - 2 && F.every(c => c.x1 - c.x0 < lim) && F.some(c => c.x0 + c.x1 > 0) && F.some(c => c.x0 + c.x1 < 0)) {
+        if (want <= 2) {   // two feet: the sculpt may stand mid-stride or off its middle, so the pair is set evenly about it, a little closer than it stands
+          const a = F[0], b = F[1], hx = Math.abs((a.x0 + a.x1) - (b.x0 + b.x1)) / 4 * .8, mz = (a.z0 + a.z1 + b.z0 + b.z1) / 4 + .1 * g.cyc;
+          // (no foot wider than a ninth of its height or longer than a sixth: more is leaves, roots or rags lying round it)
+          const hw = Math.min(.11 * H, (a.x1 - a.x0 + b.x1 - b.x0) / 4 * 1.05), hl = Math.min(.16 * H, (a.z1 - a.z0 + b.z1 - b.z0) / 4 * 1.05);
+          add(-hx, mz, hw, hl, 1, 0); add(hx, mz, hw, hl, 1, .5);
+        } else for (const sd of [-1, 1]) {   // more: each where it stands, the legs of a side in turn, the two sides out of step
+          // (a leg lifted clear on one side only: its twin's place, mirrored)
+          const mir = c => ({ n: c.n, x0: -c.x1, x1: -c.x0, z0: c.z0, z1: c.z1 }), sideOf = c => c.x0 + c.x1 > 0 ? 1 : -1;
+          const S = F.filter(c => sideOf(c) === sd).concat(F.filter(c => sideOf(c) !== sd && !F.some(o => sideOf(o) === sd && Math.abs(o.x0 + o.x1 + c.x0 + c.x1) < .3 * H && Math.abs(o.z0 + o.z1 - c.z0 - c.z1) < .3 * H)).map(mir)).sort((a, b) => b.n - a.n).slice(0, want >> 1).sort((a, b) => b.z1 + b.z0 - a.z1 - a.z0);
+          S.forEach((c, j) => add((c.x0 + c.x1) / 2, (c.z0 + c.z1) / 2, (c.x1 - c.x0) / 2 * 1.05, (c.z1 - c.z0) / 2 * 1.05, 1, ((j + (sd > 0 ? 1 : 0)) % 2) * .5 + .07 * j));
+        }
+      }
+      g.how = 'pose';
+    }
+  } catch (e) { wipe(); }
+  if (g.n < 2 && !(T && T[3] === 1 && g.n === 1)) {   // no feet found: two, sized from its radius
+    wipe(); add(-.25 * r, 0, .17 * r, .34 * r, 1, 0); add(.25 * r, 0, .17 * r, .34 * r, 1, .5); g.how += '>radius';
+  }
+  const kn = T ? T[0] : g.n >= 6 ? 'prick' : g.n >= 4 ? 'paw' : 'boot', sz = T && T[4] || 1;
+  g.kind = SN_K[kn] || 0; g.par = T ? T[1] || 0 : 0; g.dep = T ? T[2] || 1 : 1;
+  for (let i = 0; i < g.n; i++) {   // (each shape's own proportions, about what the body measured)
+    let w = g.w[i] * sz, l = g.l[i] * sz;
+    if (kn === 'prick') w = l = Math.max(.085 * r, Math.min(.16 * r, Math.max(w, l) * 1.5));
+    else if (kn === 'drag') w = Math.max(w, .2 * r);
+    else if (kn === 'block') { w = Math.max(w, .1 * r); l = Math.max(l, w * .9); }
+    else { w = Math.max(w, .1 * r, l * (kn === 'boot' ? .36 : .5)); l = Math.max(l, w * (kn === 'paw' ? 1.05 : 1.25)); w = Math.min(w, l * (kn === 'boot' ? .6 : .95)); }
+    g.w[i] = w; g.l[i] = l;
+  }
+  return g;
+}
+// (a built body's walk cycle on the ground: its legs swing through 9 radians a second at the pace BASE_SPD cells a second)
+const SN_CYC = (typeof BASE_SPD !== 'undefined' ? BASE_SPD : 1.6) * 2 * Math.PI / 9;
+// a foe's feet this frame: each foot presses its print as it comes down (its state is the view's, vstate: never G's)
 function snowSteps(c, s) {
   if (c.dead || c.fly || c.burT > 0 || (c.liftT > G.time) || c.ragdoll) { s.snx = null; return; }
   if (typeof tunK === 'function' && tunK(c) > .02) { s.snx = null; return; }   // (still on the way in, off the field)
-  const x = c.x + (c.ox || 0), z = c.y + (c.oy || 0);
-  if (s.snx == null) { s.snx = x; s.snz = z; s.sns = 1; return; }
-  const dx = x - s.snx, dz = z - s.snz, dd = Math.hypot(dx, dz);
-  const r = c.def.r * (typeof cscale === 'function' ? cscale(c.type) : 1) * (c.elite && typeof ELITE_SC !== 'undefined' ? ELITE_SC : 1), k = r / .34;
-  const stride = .3 * Math.max(.7, Math.min(2.4, k));
-  if (dd > stride * 4) { s.snx = x; s.snz = z; return; }   // (a blink or a knock: no trail across the gap)
-  if (dd < stride) return;
-  const ux = dx / dd, uz = dz / dd, sd = s.sns = -s.sns, off = .085 * Math.min(2.6, k);
-  // (the right of the way it walks is (uz, -ux): the right foot a little to the right of its line, the left to the left)
-  const heavy = (c.def.boss ? .35 : 0) + (c.elite ? .1 : 0), dep = Math.max(.6, Math.min(1.6, .75 + (k - 1) * .45 + heavy));
-  snowPrint(x + uz * off * sd, z - ux * off * sd, Math.atan2(ux, uz), .075 * Math.min(2.8, k), .13 * Math.min(2.8, k), dep, sd);
-  s.snx = x; s.snz = z;
+  const m = creepModel(mdlOf(c.type)); let g = s.sng;
+  if (!g || g.m !== m) {   // (its body: once, and again if its own model has loaded since)
+    g = SN_GAIT[c.type]; if (!g || g.m !== m) g = SN_GAIT[c.type] = snGait(c.type, m);
+    s.sng = g; s.snf = g.n ? new Float32Array(g.n * 3) : null; s.snx = null;
+  }
+  if (g.none || !g.n) return;
+  const x = c.x + (c.ox || 0) + (c.kbx || 0), z = c.y + (c.oy || 0) + (c.kbz || 0), F = s.snf;
+  let first = 0;
+  if (s.snx == null) { s.snx = x; s.snz = z; s.snd = 0; first = 1; }
+  const dx = x - s.snx, dz = z - s.snz, dd = Math.hypot(dx, dz); s.snx = x; s.snz = z;
+  if (dd > 1.2) first = 1; else s.snd += dd;   // (a blink or a knock: no trail across the gap)
+  const sc = (typeof cscale === 'function' ? cscale(c.type) : 1) * (c.elite && typeof ELITE_SC !== 'undefined' ? ELITE_SC : 1) * (c.grow || 1);
+  // where it is in its walk, in cycles: a rigged body by the distance it has gone, a built one by the clock its legs swing on (view.js drawCreeps)
+  const cyc = g.cyc ? g.cyc * sc : SN_CYC;
+  const gp = g.cyc ? s.snd / cyc : (c.age * c.def.spd * (c.spdM || 1) * 9 * (c.slowT > 0 ? 1 - c.slowF : 1) * (c.byWall ? .88 : 1) * (c.stunT > 0 && c.frostT > 0 ? 0 : 1) + c.anim) / TAU;
+  const cy = Math.cos(s.yaw), sy = Math.sin(s.yaw), low = g.n > 4 && snowLow();
+  const dep = Math.max(.4, Math.min(1.7, g.dep * (c.def.boss ? 1.2 : 1) * (c.elite ? 1.1 : 1)));
+  for (let i = 0, o = 0; i < g.n; i++, o += 3) {
+    const n = Math.floor(gp * g.sp[i] + g.off[i]);
+    if (first) { F[o] = n; F[o + 1] = 1e9; continue; }
+    if (n === F[o]) continue; F[o] = n;
+    if (low && ((n + i) & 1)) continue;   // (Graphics Low: a many-legged foe leaves every other one)
+    // (the foot's own place under the body as it is drawn: the right of the way it faces is (cos, -sin))
+    const px = x + (cy * g.x[i] + sy * g.z[i]) * sc, pz = z + (-sy * g.x[i] + cy * g.z[i]) * sc, ex = px - F[o + 1], ez = pz - F[o + 2], md = cyc / g.sp[i] * .4;
+    if (ex * ex + ez * ez < md * md) continue;   // (marching on the spot, held or shoved: a foot presses again only once it has gone on)
+    F[o + 1] = px; F[o + 2] = pz;
+    snowPrint(px, pz, s.yaw, g.w[i] * sc, g.l[i] * sc, dep, g.x[i] >= 0 ? 1 : -1, g.kind, g.par);
+  }
 }
 function snowTick() {
   if (typeof G === 'undefined' || !G) return;
@@ -151880,50 +152301,89 @@ function snowTick() {
 
 // the print's program: a quad per instance laid on the ground, the dent drawn in its fragment shader
 const SN_VS = `#version 300 es
-layout(location=0) in vec2 aC; layout(location=1) in vec4 iA; layout(location=2) in vec4 iB;
+layout(location=0) in vec2 aC; layout(location=1) in vec4 iA; layout(location=2) in vec4 iB; layout(location=3) in vec4 iC;
 uniform mat4 uVP; uniform float uTime, uLife, uHead, uCap, uFull; uniform vec3 uSunW;
-out vec2 vP, vSun; out float vK, vDep, vSeed;
+out vec2 vP, vSun; out float vK, vSeed; flat out vec3 vT;
 ${BEND_GLSL}
 void main(){
   float age = uTime - iA.w;
   if (iB.x <= 0. || age < 0. || age > uLife) { gl_Position = vec4(2., 2., 2., 1.); return; }
   float c = cos(iA.z), s = sin(iA.z);
-  vec2 f = vec2(s, c), r = vec2(c, -s);   // (forward, the way the foot points; right of it)
-  vec2 q = aC * vec2(1.3, 1.2);           // (a margin round the sole for its soft edge and its lit rim)
+  vec2 f = vec2(s, c), r = vec2(c, -s);   // (forward, the way the toes point; right of it)
+  vec2 q = aC * 1.32;                     // (a margin round the foot for its soft edge, its claws and its lit wall)
   vec2 w = iA.xy + r * q.x * iB.x + f * q.y * iB.y;
   gl_Position = uVP * vec4(bendW(vec3(w.x, .018, w.y)), 1.);
-  vP = vec2(q.x * iB.w, q.y);
-  // the sun on the ground, in the print's own frame (as a fraction of its size, so the dent's walls are a fixed share of it)
+  vP = vec2(q.x * iB.w, q.y);             // (the shape's own frame: its outer edge at +x, its toes at +y)
+  // the sun on the ground, in the print's own frame: a step toward it of a fixed share of the foot's width (so the dent's
+  // walls are as thick along the foot as across it)
   vec2 sg = vec2(dot(uSunW.xz, r) * iB.w, dot(uSunW.xz, f)); float sl = length(sg);
-  vSun = (sl > 1e-3 ? sg / sl : vec2(0., 1.)) * vec2(.2, .14);
+  vSun = (sl > 1e-3 ? sg / sl : vec2(0., 1.)) * vec2(.2, .2 * iB.x / max(iB.y, 1e-4));
   // (it fills back in: deep for its first third, then shallower and fainter to nothing)
-  vK = smoothstep(0., .12, age) * (1. - smoothstep(uLife * .3, uLife, age));
+  vK = smoothstep(0., .1, age) * (1. - smoothstep(uLife * .3, uLife, age));
   // (a full ring: the oldest tenth of its slots, the next to be pressed over, fade out first, so none vanishes at once)
   if (uFull > .5) vK *= smoothstep(0., .1, mod(float(gl_InstanceID) - uHead + uCap, uCap) / uCap);
-  vDep = iB.z; vSeed = fract(iA.w * 7.31 + iA.x * .37);
+  vK *= iB.z; vT = vec3(iC.x, iC.y, 0.); vSeed = fract(iA.w * 7.31 + iA.x * .37 + iA.y * .73);
 }`;
 const SN_FS = `#version 300 es
 precision highp float;
-in vec2 vP, vSun; in float vK, vDep, vSeed; uniform vec3 uShadow, uLit; uniform vec2 uBloom; out vec4 o;
+in vec2 vP, vSun; in float vK, vSeed; flat in vec3 vT; uniform vec3 uShadow, uLit; uniform vec2 uBloom; out vec4 o;
 ${NOISE_GLSL}
-// the sole: x across (its inside at +x), y along (the heel at -1, the toes at +1); 1 inside the dent, 0 outside, soft between
-float sole(vec2 p){
-  float b = length((p - vec2(.06, .36)) / vec2(.8, .6));      // the ball and toes
-  float h = length((p - vec2(-.02, -.56)) / vec2(.62, .42));  // the heel
-  float a = length((p - vec2(-.1, -.1)) / vec2(.45, .5));     // the outer edge of the arch between them
-  float d = min(min(b, h), a) + (vnoise(p * 3.1 + vSeed * 40.) - .5) * .22;   // (crumbled, never a clean stamp)
-  return 1. - smoothstep(.66, 1., d);
+float sdE(vec2 p, vec2 c, vec2 r){ return (length((p - c) / r) - 1.) * min(r.x, r.y); }
+float sdS(vec2 p, vec2 a, vec2 b, float ra, float rb){ vec2 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0., 1.); return length(pa - ba * h) - mix(ra, rb, h); }
+float smin(float a, float b, float k){ float h = clamp(.5 + .5 * (b - a) / k, 0., 1.); return mix(b, a, h) - k * h * (1. - h); }
+// the foot: x across (its outer edge at +x), y along (the heel at -1, the toes at +1); how far outside its edge, under 0 inside
+float shape(vec2 p){
+  int k = int(vT.x + .5); float n = vT.y, d;
+  if (k == 0) {          // a boot: the ball and the heel run together, a little waisted, never two lobes
+    d = smin(sdE(p, vec2(-.04, .36), vec2(.88, .62)), sdE(p, vec2(.06, -.56), vec2(.7, .44)), .5);
+  } else if (k == 1) {   // clawed toes fanned from a small pad
+    d = sdE(p, vec2(0., -.56), vec2(.5, .4));
+    float m = n - 1., fan = .7 + .2 * n;
+    for (int i = 0; i < 5; i++) { if (float(i) > m + .5) break;
+      float a = (float(i) / max(m, 1.) - .5) * fan; vec2 u = vec2(sin(a), cos(a));
+      d = min(d, sdS(p, vec2(0., -.5) + u * .42, vec2(0., -.5) + u * 1.42, .15, .03)); }
+  } else if (k == 2) {   // a wolf's paw: the pad, two toes beside it, two before it, a claw nick before each
+    vec2 q = vec2(abs(p.x), p.y);
+    d = sdE(p, vec2(0., -.4), vec2(.62, .46));
+    d = min(d, sdE(q, vec2(.64, .08), vec2(.23, .3)));
+    d = min(d, sdE(q, vec2(.26, .5), vec2(.23, .31)));
+    d = min(d, min(length(q - vec2(.74, .5)), length(q - vec2(.3, .98))) - .07);
+  } else if (k == 3) {   // a bare foot: the sole, and n toes before it, the big one inside (clawed: a nick before each)
+    float cl = step(9.5, n); n -= cl * 10.; float m = n - 1.;
+    d = smin(sdE(p, vec2(0., -.06), vec2(.86, .5)), sdE(p, vec2(.04, -.6), vec2(.62, .4)), .42);
+    for (int i = 0; i < 5; i++) { if (float(i) > m + .5) break;
+      float t = float(i) / max(m, 1.), r = mix(1.2, .8, t) * .8 / n; vec2 c = vec2(mix(-.6, .62, t), .68 - .2 * t);
+      d = min(d, sdE(p, c, vec2(r, r * 1.15)));
+      if (cl > .5) d = min(d, sdS(p, c + vec2(0., r * 1.3), c + vec2(0., r * 1.3 + .2), .06, .015)); }
+  } else if (k == 4) {   // a slab
+    vec2 q = abs(p) - vec2(.5, .56); d = length(max(q, 0.)) + min(max(q.x, q.y), 0.) - .38;
+  } else if (k == 5) {   // a leg's point, dragged a little as it lifts
+    d = sdS(p, vec2(0., .3), vec2(0., -.7), .5, .1);
+  } else if (k == 7) {   // a rounded stone, its outline uneven and never the same twice
+    float a = atan(p.y, p.x);
+    d = (length(p / vec2(.84, .9)) - 1. - .13 * sin(a * 3. + vSeed * 6.28) - .08 * sin(a * 5. - vSeed * 11.) - .05 * sin(a * 2. + vSeed * 29.)) * .8;
+  } else {               // a body that slides: a length of its furrow, open at both ends so one runs into the next
+    d = abs(p.x) - .8 + smoothstep(.5, 1.3, abs(p.y)) * 1.3;
+  }
+  return d;
+}
+// how deep the dent is there, 0 to 1: a soft bowl, its edge crumbled (never a clean stamp)
+float dent(vec2 p){
+  // (a slab's or a stone's edge is broader and more broken than a foot's: a heavy flat thing crushes the snow round it, and a
+  // straight clean edge would read as a tile laid on the snow)
+  float e = abs(vT.x - 4.) < .5 || vT.x > 6.5 ? 1.6 : 1.;
+  float d = shape(p) + ((vnoise(p * 3.7 + vSeed * 40.) - .5) * .17 + (vnoise(p * 9.5 + vSeed * 23.) - .5) * .07) * e;
+  return 1. - smoothstep(-.22 * e, .1 * e, d);
 }
 void main(){
   if (uBloom.x > 0.) discard;
-  float D = sole(vP);
-  // the dent's walls: the one nearer the sun faces away from it (shadow), the far one faces it (light)
-  float g = sole(vP + vSun) - sole(vP - vSun);
-  float sh = clamp(-g, 0., 1.), li = clamp(g, 0., 1.) * (1. - D * .5);
-  float k = vK * vDep, a = clamp((D * .16 + sh * .5) * k, 0., .8);
-  if (a < .004 && li * k < .004) discard;
-  vec3 c = mix(uShadow * 1.12, uShadow, sh);
-  o = vec4(c * a + uLit * li * .1 * k, a);
+  float D = dent(vP);
+  // the dent's walls: the one nearer the sun faces away from it (shade), the far one faces it (a little light)
+  float g = dent(vP + vSun) - dent(vP - vSun);
+  float sh = clamp(-g, 0., 1.), li = clamp(g, 0., 1.);
+  float a = clamp((D * .1 + sh * .3) * vK, 0., .55);
+  if (a < .004 && li * vK < .01) discard;
+  o = vec4(mix(uShadow * 1.1, uShadow, sh) * a + uLit * li * .06 * vK, a);
 }`;
 // the frame's prints: the slots pressed since the last frame go up, then the ring is drawn (the faded ones collapse)
 function snowDraw(E, bloom) {
@@ -151935,7 +152395,7 @@ function snowDraw(E, bloom) {
     gl.bindBuffer(gl.ARRAY_BUFFER, E.cb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
     gl.bindBuffer(gl.ARRAY_BUFFER, E.ib); gl.bufferData(gl.ARRAY_BUFFER, SN.d, gl.DYNAMIC_DRAW);
-    for (let k = 0; k < 2; k++) { gl.enableVertexAttribArray(1 + k); gl.vertexAttribPointer(1 + k, 4, gl.FLOAT, false, SN.F * 4, k * 16); gl.vertexAttribDivisor(1 + k, 1); }
+    for (let k = 0; k < 3; k++) { gl.enableVertexAttribArray(1 + k); gl.vertexAttribPointer(1 + k, 4, gl.FLOAT, false, SN.F * 4, k * 16); gl.vertexAttribDivisor(1 + k, 1); }
     gl.bindVertexArray(null); SN.lo = SN.hi = 0; SN.wrap = 0;
   }
   gl.bindVertexArray(E.vao); gl.bindBuffer(gl.ARRAY_BUFFER, E.ib);
