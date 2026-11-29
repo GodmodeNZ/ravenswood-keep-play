@@ -1,4 +1,4 @@
-const BUILD_TAG = 'b23b3609@2026-11-29';   // the play log's build version (playlog.js)
+const BUILD_TAG = '4da2019e@2026-11-29';   // the play log's build version (playlog.js)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
 /* ================= CORE: constants, data, pathing ================= */
@@ -120456,13 +120456,16 @@ const TV2 = (() => {
   return { S, CL, load, hot, ctl, draw, ready, anchors, get R() { return R; }, get mesh() { return MESH_; } };
 })();
 
-/* The Silverbolt Crossbows on a rig and clips made from scratch (the owner's "Silver Order - Lightbinder and
-   Silverbolt/Finished Assets": the soldier "Silverbolt Soldier - Tied Hair 8K" of 29 Nov 2026, his hair half tied with
-   a gold clasp and long down his back (the first soldier, of 21 Nov, had a second face on the back of his head), and
-   the crossbow of 21 Nov; both un-rigged; the crossbow's string and its bolts are made by the tool).
-   tools/make_sv2.py -> src/model_sv2.js: 38 bones (the tabard and cape below his belt on four panels, each in two
-   lengths; the crossbow on a bone of its own that moves freely, both fists solved onto it; the string's middle sliding along
-   its groove; a bolt in the groove and one in his right fist), one 1024 x 1536 atlas, 11 clips at 30 frames a second.
+/* The Silverbolt Crossbows on a rig and clips made from scratch (the owner's soldier "Silverbolt - Single Quiver 8K" of
+   29 Nov 2026: his hair short over his head and tied in a ponytail that hangs clear behind it, a hood round his
+   shoulders, a full cape, one quiver on his right hip; it replaces the tied-hair soldier of the same morning and the
+   first of 21 Nov. His crossbow is the owner's of 21 Nov; both files un-rigged; the crossbow's string and its bolts are
+   made by the tool).
+   tools/make_sv2.py -> src/model_sv2.js: 39 bones (the tabard and cape below his belt on four panels, each in two
+   lengths; his ponytail on a bone of its own; the crossbow on a bone of its own that moves freely, both fists solved onto
+   it; the string's middle sliding along its groove; a bolt in the groove and one in his right fist), one 1024 x 1536
+   atlas, 11 clips at 30 frames a second. Nothing here names a bone of his body but hips and head: another body or
+   another crossbow needs no change here.
    ON by default in place of his code-built body (forces_silver_b.js: FORCE_BUILD.silverbolt and its xbow and lhand parts);
    ?sv=old (or the Model Lab's "Crossbow rig" row set to Old) draws that.
    His moves, by the game's own cues (nothing in the game is changed):
