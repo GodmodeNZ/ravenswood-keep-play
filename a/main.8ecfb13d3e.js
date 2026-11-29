@@ -1,4 +1,4 @@
-const BUILD_TAG = '40c59459@2026-11-29';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'b23b3609@2026-11-29';   // the play log's build version (playlog.js)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
 /* ================= CORE: constants, data, pathing ================= */
@@ -152306,7 +152306,7 @@ const CMFX = (() => {
   return { staff, hook, dial, rewind, echo, tickRing, ghost, K };
 })();
 
-/* ================= SNOW UNDERFOOT: footprints and snow thrown up by heavy blows (owner, 28 Nov 2026) =================
+/* ================= SNOW UNDERFOOT: footprints, and clumps of snow thrown up by the biggest blows (owner, 28 Nov 2026) =================
    "if we're using 3d can you also make minions leave snow prints"; "smashes on the snow from steamhammer etc should throw
    snow in the air as well". Only on a map whose theme says snow: true (maps.js THEMES.snowpass, painted, and the 3D scene
    that takes its place, scene3d.js SCENE3D_MAPS.snowpass.theme); every other map is untouched.
@@ -152320,14 +152320,24 @@ const CMFX = (() => {
               ring of SN.cap instances (12 floats each), written once when pressed and drawn in one instanced draw by its own
               small program in the spells' pass (gl.js vfxGL ext), every shape drawn in its fragment shader, so nothing is
               allocated a frame and the CPU only writes a print when a foot comes down.
-     bursts   groundImpactFx(x, z, power): a heavy blow on the snow throws up powder (a low skirt rolling out, a plume rising
-              and drifting down), clumps that arc out under gravity and lie where they land, and a few cold glints. power 1
-              is an ordinary Steam Hammer smash. Hooked in generically, not spell by spell: a crack or a large scorch laid on
-              the ground (game.js decal: the hammers' smash, fxQuake and so boulders, slams and quakes, fxExplode, meteors)
-              and a heavy dust kick (fxDust: landings, burrowers surfacing; never a unit or wall put down: snowPlace). Blows landing together at one
-              spot merge into one burst. GPU particles (vfx.js vfxBurst); on Graphics Low a few plain puffs instead.
-   Graphics Low: prints last SN.lifeLow seconds in a smaller ring, a many-legged foe leaving every other one; bursts are a handful of puffs. Off: SN.on = false. */
-const SN = { on: true, cap: 2048, capLow: 256, life: 12, lifeLow: 6, F: 12, d: null, head: 0, n: 0, lo: 0, hi: 0, wrap: 0, t: 0, used: 0 };
+     clumps   (owner, 29 Nov 2026: "can you remove the smoke cloud from the game for snow, more just wanted small clumps to
+              fly", "on the biggest hits/mortars etc".) No blow on the snow raises a cloud: no powder, plume or glints of
+              ours, and none of the game's own ground dust and smoke either (the hooks at the foot of this file: a dust kick,
+              a quake's dust and stones, an explosion's smoke and earth, the Steam Hammer's smoke puff and dust skirt, the
+              Ironhold bursts' soot and dust, a spell's dust residue, a corpse's thud, and any earth-coloured dust born on
+              the ground). What makes an attack itself stays: flash, sparks, fire, ring, crack and scorch, the shell and its
+              trail, smoke at a muzzle, steam. Only the BIGGEST blows throw anything, and what they throw is a few small
+              clumps of snow (groundImpactFx(x, z, power), power 1 an ordinary Steam Hammer smash): they arc out under
+              gravity, fall, lie where they land for a second and sink back into the snow. Which blows: chosen from what
+              each really passes (the table over the hooks): a big quake, a big explosion, a heavy crack laid on its own;
+              never a dust kick, however many particles it asks for, and never a unit or a wall put down, converted or
+              moved (snowPlace). Blows landing together at one spot merge into one throw, and the whole field throws only
+              so many clumps a third of a second. Each clump is one instance in a ring of SNC.cap, drawn by its own small
+              program (a second gl.js vfxGL ext): a lit, uneven lump, not a sprite of smoke.
+   Graphics Low: prints last SN.lifeLow seconds in a smaller ring, a many-legged foe leaving every other one; a blow throws half
+   as many clumps (3 to 6), never puffs. Off: SN.on = false (the game's own dust comes back with it). SN.puff = true brings the
+   Steam Hammer's smoke puff back on snow; SN.min is the least power that throws anything. */
+const SN = { on: true, min: .7, puff: false, cap: 2048, capLow: 256, life: 12, lifeLow: 6, F: 12, d: null, head: 0, n: 0, lo: 0, hi: 0, wrap: 0, t: 0, used: 0 };
 SN.d = new Float32Array(SN.cap * SN.F);
 const snowOn = () => SN.on && typeof TH !== 'undefined' && TH && !!TH.snow && typeof G !== 'undefined' && G && G.state === 'play';
 const snowLow = () => typeof GFX !== 'undefined' && GFX === 'low';
@@ -152537,11 +152547,12 @@ function snowSteps(c, s) {
 }
 function snowTick() {
   if (typeof G === 'undefined' || !G) return;
-  if (G.time < SN.t - .5) snowClear();   // (a new game: its clock starts again)
+  if (G.time < SN.t - .5) { snowClear(); snowClumpsClear(); }   // (a new game: its clock starts again)
   SN.t = G.time;
   if (!snowOn()) return;
   if (typeof VS !== 'undefined') for (const c of G.creeps) { const s = VS.get(c.id); if (s && s.c === c) snowSteps(c, s); }
   if (SN.n && typeof RD !== 'undefined' && RD && RD.vfx) { const X = RD.vfx; if (!X.ext.includes(SN_EXT)) X.ext.push(SN_EXT); SN_EXT.n = SN.n; }
+  if (G.time < SNC.until && typeof RD !== 'undefined' && RD && RD.vfx) { const X = RD.vfx; if (!X.ext.includes(SNC_EXT)) X.ext.push(SNC_EXT); SNC_EXT.n = 1; }
 }
 
 // the print's program: a quad per instance laid on the ground, the dent drawn in its fragment shader
@@ -152661,57 +152672,217 @@ function snowDraw(E, bloom) {
 }
 const SN_EXT = { n: 0, P: null, vao: null, cb: null, ib: null, draw(bloom) { snowDraw(this, bloom); } };
 
-/* ---- snow thrown up ---- */
-const SN_HIT = { x: new Float32Array(8), z: new Float32Array(8), t: new Float32Array(8).fill(-99), p: new Float32Array(8), i: 0 };
-let SN_COL = null;
-function snowCols() {
-  return SN_COL || (SN_COL = { puff: vfxC('#f4f8ff', 1.4), puff1: vfxC('#d0dcee', 1.2), plume: vfxC('#f8fbff', 1.45), plume1: vfxC('#d8e2f2', 1.2), clump: vfxC('#eef3fb', 1.35), glint: vfxC('#dff0ff', 1.3) });
+/* ---- snow thrown up: small clumps, never a cloud ---- */
+/* One clump: a small uneven lump of snow thrown from (x, y, z) at (vx, vy, vz), falling under SNC.G, lying where it comes
+   down for `rest` seconds and sinking back into the snow over the last of them. Written once into a ring of SNC.cap
+   instances (12 floats); where it is, its landing and its fade are worked out in its vertex shader, so nothing moves on the
+   CPU. Its fragment shader draws the lump: an uneven outline, rounded and lit by the map's own sun (R.sunDir / sunCol / sky,
+   so the lighting panel moves it too): its sunward side as bright as the snow, the other in a cold blue shade, which is what
+   shows it against bright snow; a faint shade on the ground under it once it lies there. Alpha blended, depth tested (a
+   unit in front hides it), nothing additive and nothing in the glow pass. */
+const SNC = { cap: 192, F: 12, G: 11, d: null, head: 0, until: -1, dirty: 0, win: 0, winN: 0 };
+SNC.d = new Float32Array(SNC.cap * SNC.F);
+function snowClump(x, y, z, vx, vy, vz, size, rest, spin) {
+  const g = SNC.G, tl = (vy + Math.sqrt(vy * vy + 2 * g * Math.max(0, y))) / g, o = SNC.head * SNC.F, d = SNC.d;
+  d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = G.time;
+  d[o + 4] = vx; d[o + 5] = vy; d[o + 6] = vz; d[o + 7] = tl;
+  d[o + 8] = size; d[o + 9] = tl + rest; d[o + 10] = Math.random(); d[o + 11] = spin;
+  SNC.head = (SNC.head + 1) % SNC.cap; SNC.dirty = 1; SNC.until = Math.max(SNC.until, G.time + tl + rest);
 }
-// x, z where it lands (cells); power how hard (1: a Steam Hammer smash, up to 3)
+function snowClumpsClear() { SNC.d.fill(0); SNC.head = 0; SNC.until = -1; SNC.dirty = 1; SNC.win = 0; SNC.winN = 0; SN_HIT.t.fill(-99); }
+const SNC_VS = `#version 300 es
+layout(location=0) in vec2 aC; layout(location=1) in vec4 iA; layout(location=2) in vec4 iB; layout(location=3) in vec4 iC;
+uniform mat4 uVP; uniform float uTime, uGrav; uniform vec3 uR, uU, uSunW;
+out vec2 vQ; out vec3 vL; out vec3 vK; flat out vec2 vRot;
+${BEND_GLSL}
+void main(){
+  float age = uTime - iA.w, life = iC.y;
+  if (iC.x <= 0. || age < 0. || age > life) { gl_Position = vec4(2., 2., 2., 1.); return; }
+  float t = min(age, iB.w), on = step(iB.w, age);                 // (it stops where it lands)
+  vec3 p = iA.xyz + iB.xyz * t; p.y -= .5 * uGrav * t * t;
+  float gone = smoothstep(life - .45, life, age);                 // (sinking back into the snow)
+  float sz = iC.x * (1. - .45 * gone);
+  p.y = max(p.y, 0.) + sz * (.55 - .4 * gone);
+  float rot = iC.z * 6.2832 + iC.w * t;
+  vec2 q = aC * 1.7;                                              // (room under it for its shade on the snow)
+  gl_Position = uVP * vec4(bendW(p + (uR * q.x + uU * q.y) * sz), 1.);
+  vQ = q; vRot = vec2(cos(rot), sin(rot));
+  vL = vec3(dot(uSunW, uR), dot(uSunW, uU), dot(uSunW, cross(uR, uU)));
+  vK = vec3(1. - gone, iC.z, on * (1. - gone));
+}`;
+const SNC_FS = `#version 300 es
+precision highp float;
+in vec2 vQ; in vec3 vL; in vec3 vK; flat in vec2 vRot; uniform vec3 uLit, uShade, uCast; uniform vec2 uBloom; out vec4 o;
+${NOISE_GLSL}
+void main(){
+  if (uBloom.x > 0.) discard;
+  float sd = vK.y * 57.;
+  vec2 p = vec2(vQ.x * vRot.x + vQ.y * vRot.y, -vQ.x * vRot.y + vQ.y * vRot.x);   // (the lump's own turned frame)
+  vec2 e = p / vec2(1., .74 + .2 * fract(sd * .37));                                // (longer one way than the other)
+  float ang = atan(e.y, e.x);
+  float edge = .78 + .14 * sin(ang * 3. + sd) + .09 * sin(ang * 5. - sd * 1.7) + .06 * sin(ang * 2. + sd * 2.3);
+  float d = length(e) / edge, a = (1. - smoothstep(.78, 1., d)) * vK.x;
+  // rounded, and lit by the sun: its normal turned back into the view's frame
+  vec2 nl = e / edge, nc = vec2(nl.x * vRot.x - nl.y * vRot.y, nl.x * vRot.y + nl.y * vRot.x);
+  float dif = dot(normalize(vec3(nc, sqrt(max(0., 1. - min(1., d * d))) + .3)), normalize(vL)) + (vnoise(p * 3.3 + sd) - .5) * .55;
+  vec3 col = mix(uShade, uLit, smoothstep(.02, .68, dif));
+  // the shade it lays on the snow once it lies there (down the screen from it: the ground under it, from this camera)
+  float sh = (1. - smoothstep(.5, 1.3, length((vQ - vec2(.1, -.5)) / vec2(1.2, .62)))) * .36 * vK.z * (1. - a);
+  if (a + sh < .01) discard;
+  o = vec4(col * a + uCast * sh, a + sh);
+}`;
+function snowClumpsDraw(E, bloom) {
+  if (bloom || typeof RD === 'undefined' || !RD || !RD.vfx || !(typeof TH !== 'undefined' && TH && TH.snow) || !(G.time < SNC.until)) { E.n = 0; return; }
+  const X = RD.vfx, gl = X.gl, R = X.R;
+  if (!E.P) {
+    E.P = X.prog(SNC_VS, SNC_FS); E.vao = gl.createVertexArray(); E.cb = gl.createBuffer(); E.ib = gl.createBuffer();
+    gl.bindVertexArray(E.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, E.cb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, E.ib); gl.bufferData(gl.ARRAY_BUFFER, SNC.d, gl.DYNAMIC_DRAW);
+    for (let k = 0; k < 3; k++) { gl.enableVertexAttribArray(1 + k); gl.vertexAttribPointer(1 + k, 4, gl.FLOAT, false, SNC.F * 4, k * 16); gl.vertexAttribDivisor(1 + k, 1); }
+    gl.bindVertexArray(null); SNC.dirty = 0;
+  }
+  gl.bindVertexArray(E.vao);
+  if (SNC.dirty) { gl.bindBuffer(gl.ARRAY_BUFFER, E.ib); gl.bufferSubData(gl.ARRAY_BUFFER, 0, SNC.d); SNC.dirty = 0; }
+  const u = E.P.u, sky = R.sky || [.3, .36, .48], m = Math.max(.05, sky[0], sky[1], sky[2]), sun = R.sunDir || [-.5, .8, .3];
+  const sc = R.sunCol || [1, 1, 1], sm = Math.max(.05, sc[0], sc[1], sc[2]);
+  gl.useProgram(E.P.p);
+  gl.uniformMatrix4fv(u.uVP, false, R.vp); gl.uniform3fv(u.uBend, R.bend); gl.uniform1f(u.uTime, G.time); gl.uniform1f(u.uGrav, SNC.G);
+  gl.uniform3fv(u.uR, R.right); gl.uniform3fv(u.uU, R.up); gl.uniform3fv(u.uSunW, sun); gl.uniform2f(u.uBloom, 0, 0);
+  // (its sunward side: the snow's own white, a breath of the sun's colour; its shade and the shade it casts: cold, leaning to the sky)
+  gl.uniform3f(u.uLit, .95 + .05 * sc[0] / sm, .95 + .05 * sc[1] / sm, .95 + .05 * sc[2] / sm);
+  gl.uniform3f(u.uShade, .36 + .1 * sky[0] / m, .47 + .1 * sky[1] / m, .64 + .1 * sky[2] / m);
+  gl.uniform3f(u.uCast, .2 + .08 * sky[0] / m, .27 + .08 * sky[1] / m, .42 + .08 * sky[2] / m);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.enable(gl.DEPTH_TEST);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, SNC.cap);
+  gl.bindVertexArray(null);
+  E.n = 0;   // (drawn: it adds no light, so it must not wake the glow pass)
+}
+const SNC_EXT = { n: 0, P: null, vao: null, cb: null, ib: null, draw(bloom) { snowClumpsDraw(this, bloom); } };
+
+const SN_HIT = { x: new Float32Array(8), z: new Float32Array(8), t: new Float32Array(8).fill(-99), p: new Float32Array(8), i: 0 };
+// x, z where the blow lands (cells); power how hard: 1 an ordinary Steam Hammer smash, up to 3. Only the biggest blows are
+// sent here (the hooks below choose them); what it throws is clumps and nothing else.
 function groundImpactFx(x, z, power) {
-  if (!snowOn() || !(power > .08) || typeof VLIVE !== 'undefined' && !VLIVE) return 0;
+  if (!snowOn() || !(power >= SN.min) || typeof VLIVE !== 'undefined' && !VLIVE) return 0;
   power = Math.min(3, power);
-  // (two blows at one spot within a moment, a slam's crack and its dust: one burst, as hard as the harder, a little more)
-  const H = SN_HIT, t = G.time;
-  for (let k = 0; k < 8; k++) if (t - H.t[k] < .15 && Math.abs(H.x[k] - x) < .6 && Math.abs(H.z[k] - z) < .6) {
-    const extra = power - H.p[k] * .7; if (extra < .15) return 0;
-    H.p[k] = Math.max(H.p[k], power); power = extra; break;
+  // (two blows at one spot within a moment, an explosion and the scorch a spell lays under it: one throw, as hard as the harder,
+  // a little more)
+  const H = SN_HIT, t = G.time; let more = 0;
+  for (let k = 0; k < 8; k++) if (t - H.t[k] >= 0 && t - H.t[k] < .15 && Math.abs(H.x[k] - x) < .6 && Math.abs(H.z[k] - z) < .6) {
+    const extra = power - H.p[k] * .7; if (extra < .3) return 0;
+    H.p[k] = Math.max(H.p[k], power); power = extra; more = 1; break;
   }
   H.x[H.i] = x; H.z[H.i] = z; H.t[H.i] = t; H.p[H.i] = power; H.i = (H.i + 1) & 7;
-  const q = Math.sqrt(power), C = snowCols();
-  const gpu = typeof vfxFid === 'function' && vfxFid().gpu > 0 && typeof VFX_OK !== 'undefined' && VFX_OK > 0;
-  if (!gpu) {   // Graphics Low: a few plain puffs (the atlas particles), no clumps
-    for (let k = 0, n = Math.round(3 + 3 * power); k < n; k++) { const a = k / n * TAU + R_(-.4, .4), v = R_(.5, 1.1) * q;
-      part({ k: 'xpuff', x: x + Math.cos(a) * .1, z: z + Math.sin(a) * .1, h: .12, vx: Math.cos(a) * v, vz: Math.sin(a) * v, vh: R_(.3, .9) * q, drag: 2.6, life: R_(.7, 1.1), max: 1.1, size: R_(.12, .18) * q, col: '#e6eefa', al: .7 }); }
-    return 1;
+  const q = Math.sqrt(power), low = snowLow();
+  let n = Math.round((more ? 0 : low ? 2 : 3.5) + (low ? 1.5 : 3.5) * power);   // (a hammer's smash 7, a Big Bertha 11, at most 14; Graphics Low 3 to 6)
+  // (many blows landing across the field in the same moment: never a blizzard: so many clumps a third of a second, then none)
+  if (t < SNC.win || t - SNC.win > .33) { SNC.win = t; SNC.winN = 0; }
+  n = Math.min(n, (low ? 12 : 40) - SNC.winN); if (n <= 0) return 0; SNC.winN += n;
+  const a0 = Math.random() * TAU;
+  for (let k = 0; k < n; k++) {
+    // (thrown out all round, no two the same way; most of them small, one in five a bigger lump that does not fly as far)
+    const a = a0 + (k + R_(-.4, .4)) / n * TAU, big = Math.random() < .2, ca = Math.cos(a), sa = Math.sin(a);
+    const v = R_(.5, 1.5) * q * (big ? .7 : 1), r0 = R_(.06, .2) * q;
+    snowClump(x + ca * r0, .04, z + sa * r0, ca * v, R_(1.5, 3.1) * Math.pow(q, .8) * (big ? .85 : 1), sa * v,
+      R_(.062, .1) * (big ? 1.45 : 1) * (.85 + .15 * q), R_(.7, 1.3), R_(-9, 9));
   }
-  let n = 0;
-  // a low skirt of powder rolling out over the snow (lifted a little off it, so the soft particles are not faded into it)
-  n += vfxBurst({ x, y: .2, z, shape: 'ring', r: .15 * q, flat: 1, sp: [.9 * q, 2 * q], up: [.1, .5], life: [1.2, 2], size: [.16 * q, .24 * q], grow: 2.4,
-    c0: C.puff, c1: C.puff1, a0: .9, a1: .25, drag: 2.4, grav: .25, layer: VT.SMOKE, add: 0, spin: 1.2, fadeIn: .04 }, 12 * power);
-  // a plume of fine snow thrown up, hanging a moment and sifting back down
-  n += vfxBurst({ x, y: .25, z, shape: 'hemi', r: .15 * q, sp: [.3, 1.2 * q], up: [2.2 * q, 4 * q], life: [1.4, 2.2], size: [.14 * q, .22 * q], grow: 2.4,
-    c0: C.plume, c1: C.plume1, a0: .85, a1: .2, drag: 2.4, grav: 1.6, layer: VT.PUFF, add: 0, spin: .8, fadeIn: .05 }, 8 * power);
-  // clumps arcing out under gravity, lying where they land, then gone
-  n += vfxBurst({ x, y: .1, z, shape: 'hemi', r: .1, sp: [1 * q, 2.6 * q], up: [2.2 * q, 4.2 * q], life: [1.1, 1.8], size: [.06 * q, .11 * q], grow: .85,
-    c0: C.clump, c1: C.clump, a0: 1, a1: .9, drag: .3, grav: 11, layer: VT.DIRT, add: 0, spin: 9, fadeIn: .02 }, 10 * power);
-  // a few cold glints in the thrown snow
-  n += vfxBurst({ x, y: .3, z, shape: 'hemi', r: .2 * q, sp: [.3, 1.4 * q], up: [1.4 * q, 3 * q], life: [.6, 1.1], size: [.03, .05], grow: .5,
-    c0: C.glint, a0: .9, a1: 0, drag: 1.5, grav: 3, layer: VT.STAR, add: 1, spin: 4 }, 4 * power);
   return n;
 }
 
 /* ---- the hooks (wrappers only: the wrapped files are untouched) ---- */
+// A blow on the ground: while one of these runs on a snow map, what it would raise off the ground is left out (the filters
+// below): its dust and smoke, its chips of stone and earth, the hammer's smoke puff. Its flash, sparks, ring, crack or scorch,
+// fire and steam are untouched.
+let SN_GND = 0, SN_OWN = 0;
+function snowGround(f) { return function () { SN_GND++; try { return f.apply(this, arguments); } finally { SN_GND--; } }; }
+// (a colour's tone, once a colour: 1 earth dust, a tan or a brown; 2 steam or snow, near white; 0 anything else: soot, smoke, a spell's own tint)
+const SN_TONE = new Map();
+function snTone(col) {
+  let v = SN_TONE.get(col); if (v !== undefined) return v;
+  const n = typeof col === 'string' && col.length >= 7 ? parseInt(col.slice(1, 7), 16) : NaN, r = (n >> 16 & 255) / 255, g = (n >> 8 & 255) / 255, b = (n & 255) / 255;
+  v = n !== n ? 0 : r > g && g > b && r - b >= .12 && r - b <= .34 && r <= .88 ? 1 : Math.min(r, g, b) >= .8 ? 2 : 0;
+  SN_TONE.set(col, v); return v;
+}
+const SN_CLOUDK = { smoke: 1, xsmoke: 1, xdust: 1, xpuff: 1, chunk: 2, xrock: 2 };
+if (typeof part === 'function') {
+  const _snPart = part;
+  // the plain particles. Inside a blow on the ground: no smoke or dust of any colour but steam's white, and no chips. Anywhere
+  // on the snow: no earth-coloured dust kicked up off the ground (there is no bare earth to raise it from): a landing, a
+  // corpse's thud, a spell's dust spray. Smoke of any other colour, and anything born above the ground (a muzzle, a
+  // shell's trail, a unit's own steam), is left alone.
+  part = function (o) {
+    const K = o && SN_CLOUDK[o.k];
+    if (K && snowOn()) {
+      if (SN_GND > 0) { if (K === 2 || (o.col != null && snTone(o.col) !== 2)) return; }
+      else if (K === 1 && !(o.h > .6) && snTone(o.col) === 1) return;
+    }
+    return _snPart.apply(this, arguments);
+  };
+}
+if (typeof vfxBurst === 'function') {
+  const _snBurst = vfxBurst; let L = null;
+  // the GPU particles, inside a blow on the ground: no see-through smoke, puff or dirt (but steam's white), and no stones
+  vfxBurst = function (o, n) {
+    // (anywhere on the snow: a spell's own dust colour, spellfx.js V3_DUST: the dust a charge trails, v3Line 'dust')
+    if (o && o.add === 0 && typeof V3_DUST !== 'undefined' && o.c0 === V3_DUST && snowOn()) return 0;
+    if (SN_GND > 0 && o && o.add === 0 && snowOn()) {
+      if (!L) { L = {}; for (const k of ['SMOKE', 'PUFF', 'DIRT', 'ROCK', 'SMOKEF']) if (VT[k] != null) L[VT[k]] = k === 'ROCK' ? 2 : 1; }
+      const k = L[o.layer], c = o.c0;
+      if (k === 2 || (k === 1 && !(c && Math.min(c[0], c[1], c[2]) >= .8))) return 0;
+    }
+    return _snBurst.apply(this, arguments);
+  };
+}
+// (the Steam Hammer's smash, unitmodels_dwarf.js dwLand: its lab smoke puff under the face is a cloud on the ground; SN.puff = true brings it back)
+if (typeof hfPuff === 'function') { const _snPuff = hfPuff; hfPuff = function () { if (SN_GND > 0 && !SN.puff && snowOn()) return; return _snPuff.apply(this, arguments); }; }
+// (a spell's low dust left on the ground where it hit, spellfx.js v3P 'dust': none on snow)
+if (typeof v3P === 'function') { const _snV3 = v3P; v3P = function (C, kind) { if (kind === 'dust' && snowOn()) return 0; return _snV3.apply(this, arguments); }; }
+// the blows themselves: the game's shared ones, and the Ironhold slams, bursts and drops that draw their own
+if (typeof shSlamFx === 'function') shSlamFx = snowGround(shSlamFx);
+if (typeof dwLand === 'function') dwLand = snowGround(dwLand);
+if (typeof ihcPileFx === 'function') ihcPileFx = snowGround(ihcPileFx);
+if (typeof ihcBurstFx === 'function') ihcBurstFx = snowGround(ihcBurstFx);
+if (typeof ihfkWreckFx === 'function') ihfkWreckFx = snowGround(ihfkWreckFx);
+if (typeof ragThud === 'function') ragThud = snowGround(ragThud);
+// Which blows throw clumps: the biggest only, by what each really passes (measured in the built game, 29 Nov 2026):
+//   a quake (fxQuake r, mult)   mult >= .6 and r >= .7: a foe's boulder (.7, .6), a boss's slam (1.2 to 1.3, .6 to .7), a
+//                               Groundsplitter or Pressure blow (mult 1 and up); not a foe's ordinary strike at a unit (.6, .5),
+//                               a tremor's pulse (.3) or a small slam (.3 to .55)
+//   an explosion (fxExplode r)  r >= .9: a mortar shell (.95), a Big Bertha or an Incendiary Round (1.9), a cannonball, a
+//                               meteor, a boss's death; not a bomblet, a fused shell or a fire strike
+//   a crack laid on its own     r >= .4: the Steam Hammer's smash (.42, a Pressure Slam .75), a boss falling (.7 to 1); not a
+//                               pile stroke (.35) or a shrapnel fragment (.33)
+//   a Bombard shell             always (1.6): its own blast and crater (ihcDropFx), with no crack or explosion of the game's
+//   a scorch, or the mark a spell's area leaves (spellfx.js sfxDecal: a fire spell's scorch, an earth spell's crack, a
+//                               Flak Screen's 1.2): never: burnt ground is not a blow, and an explosion has thrown its own
+// A dust kick (fxDust) throws nothing however many particles it asks for: landings, burrowers, arrivals, shrines, builds.
+if (typeof fxQuake === 'function') {
+  const _snQuake = fxQuake;
+  fxQuake = function (x, z, r, mult) {
+    SN_GND++; SN_OWN++;
+    try { if (mult >= .6 && r >= .7) groundImpactFx(x, z, r / .56 * Math.min(1.2, mult)); return _snQuake.apply(this, arguments); } finally { SN_GND--; SN_OWN--; }
+  };
+}
+if (typeof fxExplode === 'function') {
+  const _snExplode = fxExplode;
+  fxExplode = function (x, z, r, lv) {
+    SN_GND++; SN_OWN++;
+    try { if (r >= .9) groundImpactFx(x, z, r / .86); return _snExplode.apply(this, arguments); } finally { SN_GND--; SN_OWN--; }
+  };
+}
+// (a Bombard shell coming down, forces_zzzzzz_ironhold_cool.js ihcDropFx: it draws its own blast and crater, and lays no crack)
+if (typeof ihcDropFx === 'function') { const _snDrop = ihcDropFx; ihcDropFx = function (C, x, z) { SN_GND++; try { groundImpactFx(x, z, 1.6); return _snDrop.apply(this, arguments); } finally { SN_GND--; } }; }
+if (typeof sfxDecal === 'function') { const _snMark = sfxDecal; sfxDecal = function () { SN_OWN++; try { return _snMark.apply(this, arguments); } finally { SN_OWN--; } }; }
 if (typeof decal === 'function') {
   const _snDecal = decal;
-  // a crack in the ground is a heavy blow (r .42 a Steam Hammer smash: power 1); a large scorch an explosion on it (a fire
-  // strike's small one, under .45, is not)
   decal = function (k, x, z, r, col, life) {
-    if (k === 'crack') groundImpactFx(x, z, r / .42); else if (k === 'scorch' && r >= .45) groundImpactFx(x, z, r / .6);
+    if (k === 'crack' && !SN_OWN && r >= .4) groundImpactFx(x, z, r / .42);
     return _snDecal.apply(this, arguments);
   };
 }
-// a unit or a wall put down, converted or moved on the snow: no burst and no dust (owner, 29 Nov 2026: "the puffs of snow that
+// a unit or a wall put down, converted or moved on the snow: nothing at all (owner, 29 Nov 2026: "the puffs of snow that
 // appear after placing a unit look bad, remove entirely"); every other map keeps its dust
 let SN_PLACE = 0;
 function snowPlace(f) { return function () { SN_PLACE++; try { return f.apply(this, arguments); } finally { SN_PLACE--; } }; }
@@ -152720,7 +152891,7 @@ if (typeof convert === 'function') convert = snowPlace(convert);
 if (typeof moveTowerTo === 'function') moveTowerTo = snowPlace(moveTowerTo);
 if (typeof fxDust === 'function') {
   const _snDust = fxDust;
-  fxDust = function (x, z, n) { if (SN_PLACE && snowOn()) return; if (n >= 6) groundImpactFx(x, z, Math.min(1.4, n / 12)); return _snDust.apply(this, arguments); };
+  fxDust = function (x, z, n) { if (SN_PLACE && snowOn()) return; SN_GND++; try { return _snDust.apply(this, arguments); } finally { SN_GND--; } };
 }
 if (typeof drawCreeps === 'function') {
   const _snCreeps = drawCreeps;
