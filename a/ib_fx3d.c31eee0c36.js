@@ -20,9 +20,10 @@ const activeSparks  = [];  // Crisp steel-on-plate & axe-shear spark needles
 const activeArcs    = [];  // Axe cleave slash arcs, shield-shove shockwave arcs, spinning shield rim blurs & dust puffs
 const liveShields   = [];  // Active Spinning Shields tracked from IHC_DRAW.ihcShield
 
+const axeRibbons = new Map();
 function resetEvents() {
   activeGrounds.length = 0; activeShards.length = 0; activeSparks.length = 0;
-  activeArcs.length = 0; liveShields.length = 0;
+  activeArcs.length = 0; liveShields.length = 0; axeRibbons.clear();
 }
 if (typeof HF_RESETS !== 'undefined') HF_RESETS.push(resetEvents);
 
@@ -647,14 +648,18 @@ void main() {
     // Brushed dark-steel / hot-edge crescent slash or shield-bash concussive arc!
     vec2 p = vUV * 2.0 - 1.0;
     float r = length(p);
-    float ang = atan(p.y, p.x); // front = +Y (PI/2) or +X (0)
-    float arcMask = smoothstep(-1.15, -0.35, ang) * (1.0 - smoothstep(0.35, 1.15, ang));
+    float ang = atan(p.y, p.x); // +X = forward (0), +Y = up (+PI/2)
+    float arcMask = smoothstep(-0.95, -0.25, ang) * (1.0 - smoothstep(0.55, 1.30, ang));
     float band = exp(-pow((r - 0.78) / 0.11, 2.0));
     float edge = exp(-pow((r - 0.86) / 0.035, 2.0));
-    float sweep = smoothstep(prog * 1.6 - 0.9, prog * 1.6 - 0.15, (ang + 1.15) / 2.30);
-    float a = (band * 0.72 + edge * 0.95) * arcMask * (1.0 - sweep * 0.65) * alpha;
+    // Overhead cleave (hot > 0.5) sweeps top-to-bottom (+1.30 -> -0.95) chasing the bearded axe!
+    float uArc = hot > 0.5 ? (1.30 - ang) / 2.25 : (ang + 0.95) / 2.25;
+    float headMask = smoothstep(prog * 1.45 - 0.55, prog * 1.45 + 0.06, uArc);
+    float tailMask = 1.0 - smoothstep(prog * 1.45 + 0.08, prog * 1.45 + 0.30, uArc);
+    float sweep = hot > 0.5 ? (headMask * tailMask) : (1.0 - smoothstep(prog * 1.6 - 0.9, prog * 1.6 - 0.15, uArc) * 0.65);
+    float a = (band * 0.75 + edge * 1.0) * arcMask * sweep * alpha;
     if (a < 0.008) discard;
-    vec3 c = mix(col, mix(vec3(0.95, 0.94, 0.90), vec3(1.0, 0.58, 0.18), hot), edge * 0.75);
+    vec3 c = mix(col, mix(vec3(0.95, 0.94, 0.90), vec3(1.0, 0.62, 0.20), hot), edge * 0.78);
     if (uBloom > 0.5) {
       float b = edge * hot * arcMask * alpha * 0.45;
       if (b < 0.01) discard;
@@ -664,18 +669,56 @@ void main() {
     o = vec4(c * a, a);
     return;
   } else if (kind < 2.5) {
-    // Subtle spinning bronze-steel motion-blur ring tightly hugging the flying 3D shield rim!
-    if (uBloom > 0.5) discard;
+    // High-RPM Whirling Vortex & Brushed-Steel Rim Blur around the Flying Spinning Shield!
+    // hot == 0: main vortex plane (metallic rim blur + sweeping spiral wind-shear arcs)
+    // hot > 0.5: stacked upper/lower 3D slipstream eddy rings for full 3D volume!
     vec2 p = vUV * 2.0 - 1.0;
     float r = length(p);
+    if (r > 1.0) discard;
     float ang = atan(p.y, p.x);
-    float rim = exp(-pow((r - 0.86) / 0.09, 2.0));
-    float streaks = 0.55 + 0.45 * cos(ang * 3.0 - prog * 28.0);
-    float a = rim * streaks * alpha;
+    float spin = prog * 24.0 + vMeta.w;
+    // Spiral coordinate wraps smoothly around the spinning rim (logarithmic-ish twist outward)
+    float sAng1 = ang - spin + r * 4.2;
+    float sAng2 = ang - spin * 1.35 + r * 6.5 + 2.1;
+    // 1) Crisp tight brushed-steel & brass rim speed-blur hugging the spinning shield edge (r ~ 0.52..0.68)
+    float rimBand = exp(-pow((r - 0.58) / 0.075, 2.0));
+    float rimStreaks = pow(0.5 + 0.5 * cos(ang * 2.0 - spin * 1.15), 1.6) * 0.85 + 0.15;
+    float rimGlint = exp(-pow((r - 0.56) / 0.028, 2.0)) * pow(0.5 + 0.5 * cos(ang * 3.0 - spin * 1.4), 3.0);
+    // 2) Sweeping 3-arm whirling wind-vortex crescents whipping outward (r ~ 0.62..0.96)
+    float w1 = exp(-pow((r - 0.74 - 0.06 * sin(sAng1 * 2.0)) / 0.065, 2.0));
+    float w1Arc = smoothstep(-0.15, 0.75, cos(sAng1 * 2.0)) * (0.65 + 0.35 * sin(sAng1 * 2.0 + 1.2));
+    float w2 = exp(-pow((r - 0.86 - 0.05 * cos(sAng2 * 3.0)) / 0.055, 2.0));
+    float w2Arc = smoothstep(0.05, 0.82, cos(sAng2 * 3.0));
+    // Fade outer edge cleanly to zero at r = 1.0
+    float outerFade = 1.0 - smoothstep(0.86, 1.0, r);
+    // Inner cutout so we don't paint over the sculpted 3D shield center face!
+    float innerMask = smoothstep(0.42, 0.53, r);
+    float windA = (w1 * w1Arc * 0.78 + w2 * w2Arc * 0.58) * outerFade * innerMask;
+    float metalA = (rimBand * rimStreaks * 0.68 + rimGlint * 0.95) * innerMask;
+    if (hot > 0.5) {
+      // Upper/lower 3D slipstream eddy rings: thinner crisp wind ribbons!
+      float eddy = exp(-pow((r - 0.72) / 0.052, 2.0)) * smoothstep(0.0, 0.80, cos(sAng1 * 2.0 + 1.8));
+      float a = eddy * outerFade * innerMask * alpha * 0.85;
+      if (a < 0.008 || uBloom > 0.5) discard;
+      vec3 c = mix(vec3(0.76, 0.78, 0.82), vec3(0.95, 0.88, 0.74), eddy);
+      o = vec4(c * a, a);
+      return;
+    }
+    if (uBloom > 0.5) {
+      float b = rimGlint * innerMask * alpha * 0.42;
+      if (b < 0.01) discard;
+      o = vec4(vec3(1.0, 0.84, 0.52) * b, 0.0);
+      return;
+    }
+    float a = clamp(metalA + windA, 0.0, 1.0) * alpha;
     if (a < 0.008) discard;
-    o = vec4(col * a, a);
+    vec3 windCol = vec3(0.78, 0.80, 0.84);
+    vec3 brassCol = vec3(0.96, 0.80, 0.48);
+    vec3 c = mix(windCol, brassCol, clamp(metalA / max(0.01, metalA + windA), 0.0, 1.0));
+    c = mix(c, vec3(1.0, 0.95, 0.82), clamp(rimGlint * 0.85, 0.0, 1.0));
+    o = vec4(c * a, a);
     return;
-  } else {
+  } else if (kind < 3.5) {
     // Ground dust puff
     if (uBloom > 0.5) discard;
     vec2 p = vUV * 2.0 - 1.0;
@@ -684,6 +727,39 @@ void main() {
     float puff = pow(1.0 - r * r, 1.8) * alpha;
     if (puff < 0.008) discard;
     o = vec4(col * puff, puff);
+    return;
+  } else if (kind < 4.5) {
+    // 3D Live-Tracked Swept Bearded-Axe Ribbon Trail (vUV.x: 0=tail..1=axe blade, vUV.y: 0=socket..1=razor outer edge)
+    float tail = pow(clamp(vUV.x, 0.0, 1.0), 1.35) * smoothstep(0.0, 0.14, vUV.x);
+    float body = smoothstep(0.02, 0.28, vUV.y) * (1.0 - smoothstep(0.94, 1.0, vUV.y));
+    float streaks = 0.72 + 0.28 * sin(vUV.y * 32.0 + vMeta.w * 4.0);
+    float edgeHot = exp(-pow((vUV.y - 0.88) / 0.11, 2.0));
+    float razor = exp(-pow((vUV.y - 0.92) / 0.045, 2.0));
+    float a = (body * 0.58 * streaks + edgeHot * 0.88) * tail * alpha;
+    if (a < 0.008) discard;
+    vec3 steel = vec3(0.56, 0.60, 0.68) * (0.75 + 0.35 * streaks);
+    vec3 molten = vec3(1.0, 0.42, 0.06);
+    vec3 whiteHot = vec3(1.0, 0.86, 0.52);
+    vec3 c = mix(steel, molten, clamp(edgeHot * 1.15 * hot, 0.0, 1.0));
+    c = mix(c, whiteHot, clamp(razor * tail * hot, 0.0, 1.0));
+    if (uBloom > 0.5) {
+      float b = (edgeHot * 0.55 + razor * 0.65) * tail * hot * alpha;
+      if (b < 0.01) discard;
+      o = vec4(c * b, 0.0);
+      return;
+    }
+    o = vec4(c * a, a);
+    return;
+  } else {
+    // Tight Forged-Hot Glint locked strictly along the Bearded Axe Cutting Edge (ZERO body halo!)
+    float across = abs(vUV.y * 2.0 - 1.0);
+    float core = exp(-across * across * 14.0);
+    float rim = exp(-across * across * 3.8);
+    float along = smoothstep(0.0, 0.20, vUV.x) * (1.0 - smoothstep(0.84, 1.0, vUV.x));
+    float a = (core * 1.10 + rim * 0.42) * along * alpha;
+    if (a < 0.006) discard;
+    vec3 c = mix(vec3(1.0, 0.34, 0.04), vec3(1.0, 0.88, 0.54), core * (0.55 + 0.45 * hot));
+    o = vec4(c * a * (uBloom > 0.5 ? 0.52 : 1.0), uBloom > 0.5 ? 0.0 : a);
     return;
   }
 }`;
@@ -709,10 +785,61 @@ function pushQ(p0, p1, p2, p3, col, alpha, kind, prog, hot, seed) {
   }
 }
 
+function sampleLiveAxes() {
+  if (!userEnabled || typeof G === 'undefined' || !G || !Array.isArray(G.towers)) return;
+  const now = G.time;
+  for (const t of G.towers) {
+    if (!t || !t.def || t.def.unit !== 'ironbreaker') continue;
+    const ba = t.ihBlowAt;
+    if (ba == null || !t.tipW || !t._ibEdge) continue;
+    const u = now - ba;
+    if (u < 0 || u > 0.56) continue;
+    let rec = axeRibbons.get(t);
+    if (!rec || rec.blowAt !== ba) {
+      rec = { blowAt: ba, pts: [], lastSampleT: -1, lastSparkT: -1, edge: null };
+      axeRibbons.set(t, rec);
+    }
+    const h = t.tipW, e = t._ibEdge;
+    const inner = [h[0] + (e[0] - h[0]) * 0.25, h[1] + (e[1] - h[1]) * 0.25, h[2] + (e[2] - h[2]) * 0.25];
+    const outer = [h[0] + (e[0] - h[0]) * 1.04, h[1] + (e[1] - h[1]) * 1.04, h[2] + (e[2] - h[2]) * 1.04];
+    // Tight molten-forged edge glow locked strictly to the axe blade (heats during raise, peaks on downswing, cools after hit)
+    const heat = u < 0.14 ? Math.min(1, u / 0.12) * 0.85
+               : u < 0.32 ? 1.0
+               : Math.max(0, 1 - (u - 0.32) / 0.14);
+    rec.edge = heat > 0.02 ? { inner, outer, heat } : null;
+    // Record ribbon ONLY on the downward overhead cleave (0.125s .. 0.325s), never trailing backward during the wind-up!
+    if (u >= 0.125 && u <= 0.325 && now > rec.lastSampleT + 0.008) {
+      rec.pts.push({ inner, outer, t: now });
+      rec.lastSampleT = now;
+      if (rec.pts.length > 20) rec.pts.shift();
+    }
+    // Shed tiny crisp forged embers directly off the swinging axe blade edge itself!
+    if (u >= 0.05 && u <= 0.30 && now > rec.lastSparkT + 0.036) {
+      rec.lastSparkT = now;
+      spawnSparks(outer, 2, 0.55, null, true);
+    }
+  }
+  // Prune expired ribbon samples (> 0.17s old)
+  for (const [t, rec] of axeRibbons.entries()) {
+    while (rec.pts.length && now - rec.pts[0].t > 0.17) rec.pts.shift();
+    if (!rec.pts.length && (!rec.edge || now - rec.blowAt > 0.52)) axeRibbons.delete(t);
+  }
+}
+
+function cr3(p0, p1, p2, p3, s) {
+  const s2 = s * s, s3 = s2 * s;
+  return [
+    0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * s + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * s2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * s3),
+    0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * s + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * s2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * s3),
+    0.5 * ((2 * p1[2]) + (-p0[2] + p2[2]) * s + (2 * p0[2] - 5 * p1[2] + 4 * p2[2] - p3[2]) * s2 + (-p0[2] + 3 * p1[2] - 3 * p2[2] + p3[2]) * s3),
+  ];
+}
+
 const IB_FX_EXT = {
   n: 0, pg: null, vao: null, bP: null, bU: null, bC: null, bM: null,
   draw(bloom) {
-    if (!activeSparks.length && !activeArcs.length && !liveShields.length) return;
+    if (!bloom) sampleLiveAxes();
+    if (!activeSparks.length && !activeArcs.length && !liveShields.length && !axeRibbons.size) return;
     const X = RD.vfx, g = X.gl, R = X.R;
     if (!this.pg) {
       this.pg = X.prog(IB_FX_VS, IB_FX_FS);
@@ -731,16 +858,70 @@ const IB_FX_EXT = {
     const runPass = (wantAlpha) => {
       _qN = 0;
       if (wantAlpha) {
-        // Subtle metallic spinning rim motion-blur ring around flying 3D shields
+        // Real 3D live-tracked Catmull-Rom smooth swept bearded-axe blade ribbon trail (Breaker's Blow!)
+        const nowT = typeof G !== 'undefined' && G ? G.time : 0;
+        for (const [, rec] of axeRibbons.entries()) {
+          const pts = rec.pts;
+          if (pts.length >= 2) {
+            // Smooth 4x Catmull-Rom subdivision so the swept steel crescent has ZERO polygonal corners!
+            const sm = [];
+            const SUB = 4;
+            for (let i = 0; i < pts.length - 1; i++) {
+              const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+              for (let s = 0; s < SUB; s++) {
+                const f = s / SUB;
+                sm.push({ inner: cr3(p0.inner, p1.inner, p2.inner, p3.inner, f), outer: cr3(p0.outer, p1.outer, p2.outer, p3.outer, f), t: p1.t + (p2.t - p1.t) * f });
+              }
+            }
+            const lastP = pts[pts.length - 1];
+            sm.push({ inner: lastP.inner, outer: lastP.outer, t: lastP.t });
+            for (let i = 0; i < sm.length - 1; i++) {
+              const p0 = sm[i], p1 = sm[i + 1];
+              const u0 = Math.max(0, 1 - Math.max(0, nowT - p0.t) / 0.17);
+              const u1 = Math.max(0, 1 - Math.max(0, nowT - p1.t) / 0.17);
+              if (u0 <= 0.01 && u1 <= 0.01) continue;
+              if (_qN >= MAX_Q) break;
+              const idxQ = _qN++;
+              const quad = [p0.inner, p1.inner, p1.outer, p0.inner, p1.outer, p0.outer];
+              const uvs  = [[u0, 0], [u1, 0], [u1, 1], [u0, 0], [u1, 1], [u0, 1]];
+              for (let k = 0; k < 6; k++) {
+                const v = idxQ * 6 + k;
+                _qPos[v*3] = quad[k][0]; _qPos[v*3+1] = quad[k][1]; _qPos[v*3+2] = quad[k][2];
+                _qUV[v*2] = uvs[k][0]; _qUV[v*2+1] = uvs[k][1];
+                _qCol[v*4] = 1.0; _qCol[v*4+1] = 0.92; _qCol[v*4+2] = 0.85; _qCol[v*4+3] = 0.95;
+                _qMet[v*4] = 4; _qMet[v*4+1] = u1; _qMet[v*4+2] = 1.0; _qMet[v*4+3] = rec.blowAt;
+              }
+            }
+          }
+        }
+        // Multi-layered 3D whirling wind-vortex & brushed-steel rim blur around flying 3D shields!
         for (const sh of liveShields) {
           const S = sh.S, age = sh.age, d = typeof ihcShieldD === 'function' ? ihcShieldD(S, age) : 0;
           const x = S.x0 + S.ux * d, z = S.z0 + S.uz * d;
           const arc = Math.sin(Math.PI * Math.min(1, d / Math.max(0.1, S.L)));
           const y = sh.h + 0.10 * arc + 0.01;
           const fade = Math.min(1, (sh.life - age) * 14);
-          const rad = sh.r * 1.48;
-          pushQ([x - rad, y, z - rad], [x + rad, y, z - rad], [x + rad, y, z + rad], [x - rad, y, z + rad],
-                [0.82, 0.72, 0.52], 0.36 * fade, 2, age, 0, sh.seed);
+          // Match the shield's exact forward/return aerodynamic banking tilt!
+          const bank = age < S.Tout ? 0.14 : -0.14;
+          const bx = S.ux, bz = S.uz, px = -bz, pz = bx;
+          const cb = Math.cos(bank), sb = Math.sin(bank);
+          // Basis vectors in the banked shield plane: t1 along flight (tilted), t2 across flight
+          const t1 = [bx * cb, -sb, bz * cb];
+          const t2 = [px, 0, pz];
+          const pushBanked = (cy, rad, al, hot, seedOff) => {
+            pushQ(
+              [x + (-t1[0] - t2[0]) * rad, cy + (-t1[1] - t2[1]) * rad, z + (-t1[2] - t2[2]) * rad],
+              [x + ( t1[0] - t2[0]) * rad, cy + ( t1[1] - t2[1]) * rad, z + ( t1[2] - t2[2]) * rad],
+              [x + ( t1[0] + t2[0]) * rad, cy + ( t1[1] + t2[1]) * rad, z + ( t1[2] + t2[2]) * rad],
+              [x + (-t1[0] + t2[0]) * rad, cy + (-t1[1] + t2[1]) * rad, z + (-t1[2] + t2[2]) * rad],
+              [0.88, 0.82, 0.68], al * fade, 2, age, hot, sh.seed + seedOff
+            );
+          };
+          // Main mid-plane whirling rim blur + spiral wind-shear arcs
+          pushBanked(y, sh.r * 2.15, 0.88, 0.0, 0.0);
+          // Upper & lower 3D slipstream eddy layers for full 3D cyclone volume!
+          pushBanked(y + 0.055, sh.r * 1.85, 0.56, 1.0, 1.9);
+          pushBanked(y - 0.042, sh.r * 1.72, 0.46, 1.0, 4.1);
         }
         // Slash arcs, shield-shove shockwave arcs & dust puffs
         for (const a of activeArcs) {
@@ -770,6 +951,23 @@ const IB_FX_EXT = {
           }
         }
       } else {
+        // Tight forged-hot glint locked strictly along the bearded axe blade itself (ZERO body halo!)
+        for (const [, rec] of axeRibbons.entries()) {
+          if (!rec.edge) continue;
+          const a0 = rec.edge.inner, a1 = rec.edge.outer, heat = rec.edge.heat;
+          const dx = a1[0] - a0[0], dy = a1[1] - a0[1], dz = a1[2] - a0[2];
+          const dl = Math.hypot(dx, dy, dz) || 1;
+          const ux = dx / dl, uy = dy / dl, uz = dz / dl;
+          const mx = (a0[0] + a1[0]) * 0.5, my = (a0[1] + a1[1]) * 0.5, mz = (a0[2] + a1[2]) * 0.5;
+          const vx = cam[0] - mx, vy = cam[1] - my, vz = cam[2] - mz;
+          let sx = uy * vz - uz * vy, sy = uz * vx - ux * vz, sz = ux * vy - uy * vx;
+          const sl = Math.hypot(sx, sy, sz) || 1;
+          const w = 0.048 * (0.7 + 0.3 * heat);
+          sx = sx / sl * w; sy = sy / sl * w; sz = sz / sl * w;
+          pushQ([a0[0]-sx, a0[1]-sy, a0[2]-sz], [a1[0]-sx, a1[1]-sy, a1[2]-sz],
+                [a1[0]+sx, a1[1]+sy, a1[2]+sz], [a0[0]+sx, a0[1]+sy, a0[2]+sz],
+                [1.0, 0.52, 0.10], 0.92 * heat, 5, 0, heat, rec.blowAt);
+        }
         for (const sp of activeSparks) {
           const sk = Math.min(1, sp.age / sp.life);
           const al = Math.pow(1 - sk, 1.15);
@@ -959,8 +1157,6 @@ function onShieldShove(t, c, ux, uz) {
 function onBreakersBlow(t, c, x, z, ux, uz, len, lost) {
   if (!userEnabled) return;
   const h = c ? foeMid(c)[1] : 0.48;
-  // Overhead downward axe-cleave flash arc
-  addSlashArc([x - ux * 0.18, h + 0.12, z - uz * 0.18], ux, uz, 0.42, 0.86, [0.95, 0.52, 0.18], 0.20, 0.90, true);
   // Nano Banana 3 POM directional axe-split ground chasm with glowing sheared iron slag!
   addGroundDecal(x + ux * 0.38, z + uz * 0.38, 0.58, Math.min(1.05, len * 0.58), 3.1, 1, ux, uz, 0.062);
   // Violent cone of tumbling 3D curved dark-iron armor-plate shards with cooling red-hot sheared edges!
@@ -1033,9 +1229,15 @@ function step(now) {
   }
 
   const on = userEnabled;
+  let liveAxe = axeRibbons.size > 0;
+  if (!liveAxe && on && typeof G !== 'undefined' && G && Array.isArray(G.towers)) {
+    for (const t of G.towers) {
+      if (t && t.def && t.def.unit === 'ironbreaker' && t.ihBlowAt != null && now >= t.ihBlowAt && now - t.ihBlowAt <= 0.56) { liveAxe = true; break; }
+    }
+  }
   IB_GROUND_EXT.n = on && activeGrounds.length ? 1 : 0;
   IB_METAL_EXT.n  = on && (liveShields.length || activeShards.length) ? 1 : 0;
-  IB_FX_EXT.n     = on && (activeSparks.length || activeArcs.length || liveShields.length) ? 1 : 0;
+  IB_FX_EXT.n     = on && (activeSparks.length || activeArcs.length || liveShields.length || liveAxe) ? 1 : 0;
 }
 
 /* ---- Clean Non-Invasive Hooks ---- */
@@ -1119,11 +1321,24 @@ function installHooks() {
       } else {
         entry.age = q.age; entry.life = q.life; entry.seen = now;
       }
-      // Subtle kicked-up road dust beneath low-flying spinning iron shield!
-      if (now - entry.dustT > 0.065) {
+      // Kicked-up road dust + whirling tangential rim sparks flung off the high-RPM spinning iron shield!
+      if (now - entry.dustT > 0.048) {
         entry.dustT = now;
         const d = typeof ihcShieldD === 'function' ? ihcShieldD(q.S, q.age) : 0;
-        spawnDust([q.S.x0 + q.S.ux * d, 0.06, q.S.z0 + q.S.uz * d], 1, 0.08, 0.28);
+        const sx = q.S.x0 + q.S.ux * d, sz = q.S.z0 + q.S.uz * d;
+        const arc = Math.sin(Math.PI * Math.min(1, d / Math.max(0.1, q.S.L)));
+        const sy = q.h + 0.10 * arc;
+        spawnDust([sx, 0.06, sz], 1, 0.09, 0.32);
+        // Tangential spark flung off the spinning brass/iron rim!
+        const rAng = q.seed + q.age * 26.0;
+        const rx = Math.cos(rAng) * q.s * 1.15, rz = Math.sin(rAng) * q.s * 1.15;
+        const tx = -Math.sin(rAng), tz = Math.cos(rAng);
+        activeSparks.push({
+          x: sx + rx, y: sy + (Math.random() - 0.5) * 0.04, z: sz + rz,
+          vx: tx * 1.65 + q.S.ux * 0.5, vy: 0.15 + Math.random() * 0.35, vz: tz * 1.65 + q.S.uz * 0.5,
+          hot: false, w: 0.0046, maxLen: 0.055, age: 0, life: 0.12 + Math.random() * 0.08, seed: Math.random() * 10,
+        });
+        while (activeSparks.length > 220) activeSparks.shift();
       }
     };
     IHC_DRAW.ihcShield._ib3d = true;
@@ -1142,7 +1357,31 @@ function installHooks() {
     ihcShieldHit = wrapped;
   }
 
-  // 4) Breaker's Blow (ihcPlateBurst & IHC_DRAW.ihcShards -> 3D curved hot-edge armor shards + POM axe-cleft chasm!)
+  // 4) Breaker's Blow: suppress ALL legacy body-aura cast swirls (BOTH IHC_CASTFX and SFX_CUSTOM, since ihcReg()
+  //    copies IHC_CASTFX -> SFX_CUSTOM at boot before lazy ib_fx3d loads!), lock cd so full swing finishes,
+  //    focus all windup/swing FX directly on the bearded axe blade itself, and drive 3D armor shards + POM chasm!
+  for (const id of ['ih_breakerblow', 'ih_shieldshove', 'ih_bulwark']) {
+    if (typeof IHC_CASTFX !== 'undefined' && typeof IHC_CASTFX[id] === 'function' && !IHC_CASTFX[id]._ib3d) {
+      const origCF = IHC_CASTFX[id];
+      IHC_CASTFX[id] = function () { if (userEnabled) return; return origCF.apply(this, arguments); };
+      IHC_CASTFX[id]._ib3d = true;
+    }
+    if (typeof SFX_CUSTOM !== 'undefined' && typeof SFX_CUSTOM[id] === 'function' && !SFX_CUSTOM[id]._ib3d) {
+      const origSC = SFX_CUSTOM[id];
+      SFX_CUSTOM[id] = function () { if (userEnabled) return; return origSC.apply(this, arguments); };
+      SFX_CUSTOM[id]._ib3d = true;
+    }
+  }
+  if (typeof ABIL !== 'undefined' && ABIL.ih_breakerblow && ABIL.ih_breakerblow.cast && !ABIL.ih_breakerblow.cast._ib3d) {
+    const origBB = ABIL.ih_breakerblow.cast;
+    const wrapped = function (t, st, c, ab, K) {
+      const ret = origBB.apply(this, arguments);
+      try { if (t) t.cd = Math.max(t.cd || 0, 0.90); } catch (e) {}
+      return ret;
+    };
+    wrapped._ib3d = true;
+    ABIL.ih_breakerblow.cast = wrapped;
+  }
   if (typeof ihcPlateBurst === 'function' && !ihcPlateBurst._ib3d) {
     const origPB = ihcPlateBurst;
     const wrapped = function (C, c, x, z, ux, uz, len, cosH, lost) {
@@ -1220,6 +1459,7 @@ return {
     shards: activeShards.length,
     sparks: activeSparks.length,
     arcs: activeArcs.length,
+    ribbons: axeRibbons.size,
   }),
 };
 })();
