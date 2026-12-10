@@ -1,4 +1,4 @@
-const BUILD_TAG = 'fd79474f+@2026-12-10';   // the play log's build version (playlog.js)
+const BUILD_TAG = '2ce812b0+@2026-12-10';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -112090,46 +112090,142 @@ function solveGnollFK(mesh, bonesOut) {
   }
 }
 
-/* ---------- Fluid 4-Phase Weighted Biomechanical Gait + Overlapping Action ----------
-   Cycle u in [0, 1):
-     0.00 = Contact (heel/paw strike ahead of COM)
-     0.12 = Down / Weight-Absorption (planted knee compresses, pelvis drops, weight shifts over planted foot!)
-     0.32 = Passing / High-Point (planted leg extends & pushes body up, swing leg folds to clear ground)
-     0.50 = Opposite Contact -> continuous, asymmetric, gravity-driven fluid motion!
-   Forces propagate upward with natural phase lag: pelvis -> spine (-0.38) -> chest (-0.72) -> arms (-0.55) -> forearms (-1.08) -> wrists/weapons (-1.56) -> head (-0.92)! */
-const _legTmp = [0, 0, 0];
-function _evalGnollLeg(u, stride, kneeLift, weightDip, out) {
-  // u in [0, 1): 0..0.54 stance (grounded weight-bearing), 0.54..1.0 swing (tuck & forward reach)
-  const STANCE = .54;
-  let thigh, shin, foot;
-  if (u < STANCE) {
-    const s = u / STANCE; // 0 (contact) -> 1 (toe-off)
-    // Smooth stance sweep: slightly eases through mid-stance weight bearing, accelerates into toe-off push!
-    const sweep = s + .07 * Math.sin(s * Math.PI * 2);
-    thigh = (-stride * .92) + sweep * (stride * 1.98);
-    // Double-bump knee biomechanics: soft contact -> sharp weight-absorption dip at s=0.22 -> powerful extension -> pre-bend at toe-off!
-    const absorb = Math.exp(-Math.pow((s - .22) / .16, 2)) * (.34 * weightDip);
-    const preFlex = Math.pow(Math.max(0, (s - .72) / .28), 2) * (.32 * kneeLift);
-    shin = .12 + absorb + preFlex;
-    // Foot rolls flat at contact, pushes strongly down (plantarflex) at toe-off!
-    const slap = Math.exp(-Math.pow(s / .14, 2)) * -.14;
-    const push = Math.pow(Math.max(0, (s - .62) / .38), 1.6) * .42;
-    foot = slap + push - absorb * .35;
-  } else {
-    const w = (u - STANCE) / (1 - STANCE); // 0 (toe-off) -> 1 (next contact)
-    // Cubic ease-in-out forward whip with subtle reach overshoot right before heel strike!
-    const e = w * w * (3 - 2 * w);
-    const reach = Math.sin(w * Math.PI) * .12 * stride;
-    thigh = (stride * 1.06) - e * (stride * 1.98) - reach;
-    // High fluid knee tuck peaking at w=0.40, then smoothly unfolding forward before footstrike!
-    const tuck = Math.pow(Math.sin(Math.pow(w, .82) * Math.PI), 1.35);
-    shin = .12 + tuck * (kneeLift * 1.28) + (1 - w) * (1 - w) * (.22 * kneeLift);
-    // Dorsiflex toes upward during swing to clear Alpine grass, level off for strike!
-    foot = .36 * Math.pow(1 - w, 2.2) - Math.sin(w * Math.PI) * .34;
-  }
-  out[0] = thigh; out[1] = shin; out[2] = foot;
-  return out;
+/* ---------- The gait: feet that hold the road ----------
+   Each foot is PLACED, not swung: while it is down its toe is carried straight back along the ground at exactly the pace the
+   ground passes (so it cannot slide), then lifted over and set down ahead. The leg (thigh, shin, foot) is solved to reach
+   that toe under whatever the pelvis is doing (its bob, sway, hunch, a hit's stagger). The stride is what each body's own
+   legs can reach, measured once a kind; a cycle covers the stride over the stance's share of it, and drawGnollLive counts
+   the phase on that length. (Before: the thighs swung through set angles and the phase was counted on a set length that
+   the swing did not match: a planted foot slid a sixth of the gnoll's height each step and hung over the ground.) */
+const _gnsm01 = x => { const u = x < 0 ? 0 : x > 1 ? 1 : x; return u * u * (3 - 2 * u); };
+const _gnWrapPi = a => a > Math.PI ? a - TAU : a < -Math.PI ? a + TAU : a;
+const _gnS = [0, 0, 0, 0];      // [toe z from its stance centre, toe height over the ground, stance weight, foot pitch]
+
+// _gWorld of one bone from its parent's, as solveGnollFK does
+function _gFKOne(mesh, i) {
+  const d = mesh.dOff[i], o = _gOff[i], r = _gRot[i], s = _gScl[i];
+  M4.trs(_gLoc, d[0] + o[0], d[1] + o[1], d[2] + o[2], r[1], r[0], r[2], s[0], s[1], s[2]);
+  const p = mesh.par[i];
+  if (p < 0) _gWorld[i].set(_gLoc); else M4.mul(_gWorld[i], _gWorld[p], _gLoc);
 }
+
+// the foot's pitch through a cycle (+ lifts the heel over the toe): flat as the weight comes on, the heel rising into the
+// push-off, folded back through the swing, opened again for the landing
+function _gnFootPitch(u, duty, k) {
+  if (u < duty) { const s = u / duty; return s < .3 ? -.10 * k * (1 - _gnsm01(s / .3)) : .55 * k * _gnsm01((s - .3) / .7); }
+  const w = (u - duty) / (1 - duty);
+  return w < .3 ? k * (.55 + .35 * _gnsm01(w / .3)) : k * (.90 - 1.00 * _gnsm01((w - .3) / .7));
+}
+
+// a toe's path through one cycle: u 0 the foot lands .. duty it leaves .. 1 it lands again. Fills _gnS.
+function _gnEvalToe(u, duty, S, lift, pawK) {
+  if (u < duty) {
+    const s = u / duty;
+    _gnS[0] = S * (.5 - s); _gnS[1] = 0; _gnS[2] = Math.sin(s * Math.PI);
+  } else {
+    const w = (u - duty) / (1 - duty), w2 = w * w, w3 = w2 * w;
+    // leaves and lands moving back at (most of) the ground's pace
+    const m = -S * (1 - duty) / duty * .6;
+    _gnS[0] = (2 * w3 - 3 * w2 + 1) * (-S * .5) + (w3 - 2 * w2 + w) * m + (-2 * w3 + 3 * w2) * (S * .5) + (w3 - w2) * m;
+    const b = Math.sin(Math.PI * w * (1.28 - .28 * w));      // (peaks a little early: the foot is picked up quickly and set down gently)
+    _gnS[1] = lift * b * b; _gnS[2] = 0;
+  }
+  _gnS[3] = _gnFootPitch(u, duty, pawK);
+}
+
+const _GN_LEGS = [[GNOLL_B.thighL, GNOLL_B.shinL, GNOLL_B.footL], [GNOLL_B.thighR, GNOLL_B.shinR, GNOLL_B.footR]];
+const _gnFitOpts = { move: 1, speed: 1, yaw: 0, cast: 0, lunge: 0, hit: 0, hitRx: null, relHit: Math.PI, dizzy: 0, enraged: 0, seed: 0, phys: null };
+
+// what a kind's legs measure and the stride they can reach: once a kind on a mesh
+function _gnGait(mesh, type, st) {
+  const all = mesh._gg || (mesh._gg = {});
+  if (all[type]) return all[type];
+  const R = mesh.rest, Tl = mesh.tails, legs = [];
+  for (let k = 0; k < 2; k++) {
+    const up = _GN_LEGS[k][0], lo = _GN_LEGS[k][1], paw = _GN_LEGS[k][2];
+    const d1 = [R[lo][0] - R[up][0], R[lo][1] - R[up][1], R[lo][2] - R[up][2]];
+    const d2 = [R[paw][0] - R[lo][0], R[paw][1] - R[lo][1], R[paw][2] - R[lo][2]];
+    const d3 = [Tl[paw][0] - R[paw][0], Tl[paw][1] - R[paw][1], Tl[paw][2] - R[paw][2]];
+    const l1 = Math.hypot(d1[1], d1[2]), l2 = Math.hypot(d2[1], d2[2]), x0 = d1[0] + d2[0];
+    const dl0 = _gnWrapPi(Math.atan2(d2[2], d2[1]) - Math.atan2(d1[2], d1[1]));
+    const L = { up, lo, paw, par: mesh.par[up], d1, d2, d3, l1, l2, x0, dl0, sgn: Math.abs(dl0) > .06 ? Math.sign(dl0) : 1, cdl: Math.cos(dl0), sdl: Math.sin(dl0), pa0: Math.atan2(d3[2], d3[1]),
+      maxD: Math.hypot(x0, l1 + l2) * .992, minD: Math.max(Math.hypot(x0, Math.abs(l1 - l2)) + .012, (l1 + l2) * .3),
+      hz: R[up][2], tx: Tl[paw][0], gy: Tl[paw][1], tz: Tl[paw][2], zc: 0 };
+    // the stance's middle: mostly under the hip, where the leg reaches as far ahead as behind
+    L.zc = L.tz + ((L.hz + d3[2] * .5) - L.tz) * .75;
+    legs.push(L);
+  }
+  const mode = st.mode, walk = mode === 'caster' || mode === 'necro' || mode === 'shamble';
+  // runners leave the ground between steps (each foot down under half the cycle); casters and the dead walk
+  const duty = st.duty != null ? st.duty : mode === 'shamble' ? .60 : walk ? .56 : mode === 'sprint' ? .40 : .45;
+  // the stride asked for is the kind's own (st.stride, the old thigh swing): as far as the leg's length carries it
+  const len = legs[0].l1 + legs[0].l2 + Math.hypot(legs[0].d3[1], legs[0].d3[2]) * .5;
+  const Gt = all[type] = { legs, duty, run: !walk, S: 2 * len * Math.sin(st.stride) * .86, crouch: walk ? .016 : .034,
+    lift: st.knee * (walk ? .11 : .15), pawK: walk ? .7 : 1, offR: .5 + (mode === 'shamble' ? .06 : 0) };
+  // walked through once: the body rides lower, then the stride is shortened, until no planted leg is asked for more than
+  // its length (and raised again if one is folded tighter than it can go)
+  let sunk = 0, tight = false;
+  for (let tries = 0; tries < 24; tries++) {
+    _gnStrain = 0; _gnSquash = 0;
+    for (let i = 0; i < 48; i++) poseGnollLive(mesh, type, i / 48 * TAU, 0, _gnFitOpts);
+    if (_gnSquash > 1) { Gt.crouch -= .006; tight = true; if (_gnStrain > .985) Gt.S *= .94; continue; }
+    if (_gnStrain <= .985) break;
+    if (!tight && sunk < .04) { Gt.crouch += .008; sunk += .008; } else Gt.S *= .94;
+  }
+  _gnPlanted = false;
+  return Gt;
+}
+// the ground one cycle covers, in the model's units (x the creep's scale in the world)
+function _gnCycle(Gt) { return Gt.S / Gt.duty; }
+// (for sim/gnoll_gait_audit.js)
+function gnollGaitInfo(mesh, type) { const Gt = _gnGait(mesh, type, GNOLL_STYLE[type] || GNOLL_STYLE.gnoll); return { cycle: _gnCycle(Gt), stance: Gt.duty, offR: Gt.offR, S: Gt.S, crouch: Gt.crouch }; }
+
+// one leg solved so its toe is at (tx, ty, tz) in model space, the foot pitched by pawRx: the shin bends (rx) until the leg
+// is the right length, the thigh takes the turn that lays it on the target with the knee's hinge kept level (written out
+// as the bone's yaw, pitch and roll), the foot turns (rx). (The foot's lie is set as if the knee's hinge were square to
+// the body: under a rolling pelvis that leaves the toe out by a few thousandths of the gnoll's height.)
+const _gnR = new Float64Array(9);
+let _gnStrain = 0, _gnSquash = 0, _gnPlanted = false;   // the furthest a planted leg was asked to reach since last cleared (over its full length), and the tightest fold (under its least)
+function _gnLegIK(mesh, L, tx, ty, tz, pawRx) {
+  const Wp = _gWorld[L.par], o = mesh.dOff[L.up], R = _gnR;
+  const hx = Wp[0] * o[0] + Wp[4] * o[1] + Wp[8] * o[2] + Wp[12], hy = Wp[1] * o[0] + Wp[5] * o[1] + Wp[9] * o[2] + Wp[13], hz = Wp[2] * o[0] + Wp[6] * o[1] + Wp[10] * o[2] + Wp[14];
+  const cp = Math.cos(pawRx), sp = Math.sin(pawRx), d1 = L.d1, d2 = L.d2, d3 = L.d3;
+  const px = d3[0], py = cp * d3[1] - sp * d3[2], pz = sp * d3[1] + cp * d3[2];      // the paw as it should lie, model space
+  let ax = tx - px, ay = ty - py, az = tz - pz, b = 0, c = 0, t = 0;
+  {
+    const vx = ax - hx, vz = az - hz, hor2 = vx * vx + vz * vz; let vy = ay - hy;
+    // (a swing's fold never brings the ankle up into the hip: an ankle too near is let down under where it was asked)
+    if (hor2 + vy * vy < L.minD * L.minD || vy > 0) vy = -Math.sqrt(Math.max(1e-6, L.minD * L.minD - hor2));
+    // into the parent's frame
+    let lx = Wp[0] * vx + Wp[1] * vy + Wp[2] * vz, ly = Wp[4] * vx + Wp[5] * vy + Wp[6] * vz, lz = Wp[8] * vx + Wp[9] * vy + Wp[10] * vz;
+    const len = Math.sqrt(lx * lx + ly * ly + lz * lz) || 1e-6, want = clamp(len, L.minD, L.maxD);
+    if (_gnPlanted) { if (len > _gnStrain * L.maxD) _gnStrain = len / L.maxD; if (len * _gnSquash < L.minD) _gnSquash = L.minD / len; }
+    lx /= len; ly /= len; lz /= len;
+    // the bend that makes the leg this long
+    const wyz2 = Math.max(1e-8, want * want - L.x0 * L.x0);
+    const xb = clamp((wyz2 - L.l1 * L.l1 - L.l2 * L.l2) / (2 * L.l1 * L.l2), -1, 1), yb = L.sgn * Math.sqrt(1 - xb * xb);
+    b = L.sgn * Math.acos(xb) - L.dl0;
+    const cb = xb * L.cdl + yb * L.sdl, sb = yb * L.cdl - xb * L.sdl;
+    let wx = L.x0 / want, wy = (d1[1] + cb * d2[1] - sb * d2[2]) / want, wz = (d1[2] + sb * d2[1] + cb * d2[2]) / want;
+    // the upper bone's turn: the frame (leg, hinge) at rest onto the frame (target, hinge), the hinge being x made square to the leg
+    let k = Math.sqrt((1 - wx * wx) * (1 - wx * wx) + (wx * wy) * (wx * wy) + (wx * wz) * (wx * wz)) || 1; const e3x = (1 - wx * wx) / k, e3y = -wx * wy / k, e3z = -wx * wz / k;
+    const e2x = e3y * wz - e3z * wy, e2y = e3z * wx - e3x * wz, e2z = e3x * wy - e3y * wx;
+    k = Math.sqrt((1 - lx * lx) * (1 - lx * lx) + (lx * ly) * (lx * ly) + (lx * lz) * (lx * lz)) || 1; const f3x = (1 - lx * lx) / k, f3y = -lx * ly / k, f3z = -lx * lz / k;
+    const f2x = f3y * lz - f3z * ly, f2y = f3z * lx - f3x * lz, f2z = f3x * ly - f3y * lx;
+    R[0] = lx * wx + f2x * e2x + f3x * e3x; R[1] = lx * wy + f2x * e2y + f3x * e3y; R[2] = lx * wz + f2x * e2z + f3x * e3z;
+    R[3] = ly * wx + f2y * e2x + f3y * e3x; R[4] = ly * wy + f2y * e2y + f3y * e3y; R[5] = ly * wz + f2y * e2z + f3y * e3z;
+    R[6] = lz * wx + f2z * e2x + f3z * e3x; R[7] = lz * wy + f2z * e2y + f3z * e3y; R[8] = lz * wz + f2z * e2z + f3z * e3z;
+    // the paw: its lie brought into the lower bone's frame (the parent's, back through the upper's turn and the bend)
+    const qx0 = Wp[0] * px + Wp[1] * py + Wp[2] * pz, qy0 = Wp[4] * px + Wp[5] * py + Wp[6] * pz, qz0 = Wp[8] * px + Wp[9] * py + Wp[10] * pz;
+    let qy = R[1] * qx0 + R[4] * qy0 + R[7] * qz0, qz = R[2] * qx0 + R[5] * qy0 + R[8] * qz0;
+    t = cb * qy + sb * qz; qz = -sb * qy + cb * qz; qy = t;              // Rx(-b)
+    c = _gnWrapPi(Math.atan2(qz, qy) - L.pa0);
+  }
+  // R = Ry . Rx . Rz, the order solveGnollFK turns a bone in
+  _setR(L.up, Math.asin(clamp(-R[5], -1, 1)), Math.atan2(R[2], R[8]), Math.atan2(R[3], R[4]));
+  _setR(L.lo, b, 0, 0); _setR(L.paw, c, 0, 0);
+}
+
 
 function poseGnollLive(mesh, type, ph, dt, opts) {
   const B = GNOLL_B;
@@ -112143,17 +112239,19 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
   const enraged = opts.enraged || 0;
   const speed = opts.speed || 1;
   const wt = st.weight || 1.0;
+  const Gt = _gnGait(mesh, type, st);      // (first: measuring a kind's stride poses it)
 
   clearGnollPose();
 
   // Normalized gait phase u in [0, 1) — Left foot strikes at u=0.0, Right foot strikes at u=0.5
   const uL = ((ph / TAU) % 1 + 1) % 1;
-  const limpOff = st.mode === 'shamble' ? .06 : 0; // undead shamblers have an uneven dragging limp!
-  const uR = (uL + .5 + limpOff) % 1;
+  const uR = (uL + Gt.offR) % 1;
 
   // 1. Pelvis — Carrying Real Weight!
   // Asymmetric gravity-driven bounce: sharp weight-absorption DROP at u=0.11 & 0.61, smooth buoyant crest at u=0.34 & 0.84!
-  const dropWave = Math.sin(ph * 2 - 2.35) * .64 - Math.cos(ph * 4 - 4.70) * .16;
+  // (a runner is lowest in the middle of each stance and highest in the air between steps; a walker vaults over its planted leg)
+  const dropWave = Gt.run ? Math.sin(ph * 2 - TAU * Gt.duty - Math.PI * .5) * .72
+                          : Math.sin(ph * 2 - 2.35) * .64 - Math.cos(ph * 4 - 4.70) * .16;
   const idleBreath = Math.sin(vt * 2.8 + (opts.seed || 0)) * (1 - move * .65);
   const pelvisY = (dropWave - .14) * st.bob * move + idleBreath * .008;
   // Lateral weight shift directly OVER the planted foot (+X Left stance, -X Right stance)!
@@ -112166,19 +112264,11 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
   const pelvisRy = -Math.cos(ph - .10) * st.twist * .58 * move;
   // Forward lean into each weight catch!
   const catchPitch = Math.max(0, -dropWave) * .055 * wt * move;
-  _setO(B.pelvis, pelvisX, pelvisY, pelvisZ);
+  // (the moving body rides a little lower, knees bent, so the legs have the reach for the stride)
+  _setO(B.pelvis, pelvisX, pelvisY - Gt.crouch * move, pelvisZ);
   _setR(B.pelvis, st.hunch * .32 + catchPitch + lunge * .16, pelvisRy, pelvisRz);
 
-  // 2. Legs — 4-Phase Stance/Swing Biomechanics with Knee Compression & Toe-Off!
-  _evalGnollLeg(uL, st.stride * move, st.knee * move, wt * move, _legTmp);
-  _setR(B.thighL, _legTmp[0], -pelvisRy * .18, .025 + Math.max(0, -latWave) * .04 * move);
-  _setR(B.shinL,  _legTmp[1], 0, 0);
-  _setR(B.footL,  _legTmp[2], 0, 0);
-
-  _evalGnollLeg(uR, st.stride * move * (st.mode === 'shamble' ? .76 : 1), st.knee * move * (st.mode === 'shamble' ? .72 : 1), wt * move, _legTmp);
-  _setR(B.thighR, _legTmp[0], -pelvisRy * .18, -.025 - Math.max(0, latWave) * .04 * move);
-  _setR(B.shinR,  _legTmp[1], 0, 0);
-  _setR(B.footR,  _legTmp[2], 0, 0);
+  // 2. Legs: solved last (below, after the hit reactions), under whatever the pelvis ends up doing
 
   // 3. Traveling Wave Up Spine -> Chest -> Neck -> Head (Overlapping Follow-Through!)
   const breath = Math.sin(vt * 2.9 + (opts.seed || 0)) * .032;
@@ -112412,6 +112502,16 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
     _addR(B.chest, fp * .65, fr * .35, fr * .5);
     _addR(B.head,  fp * .85, fr * .5,  fr * .4);
     _addR(B.jaw,   h * .32, 0, 0);
+  }
+
+  // 2 (here). The legs: each toe where its place in the stride puts it, the leg solved to reach it. (A stagger's knee
+  //    buckle and a struck leg's hitch come of themselves: the hit drops and turns the pelvis over feet that stay put.)
+  _gFKOne(mesh, B.pelvis);
+  for (let k = 0; k < 2; k++) {
+    const L = Gt.legs[k], drag = k && st.mode === 'shamble' ? .55 : 1;      // (the dead drag one foot)
+    _gnEvalToe(k ? uR : uL, Gt.duty, Gt.S, Gt.lift * drag, Gt.pawK);
+    _gnPlanted = _gnS[1] === 0;
+    _gnLegIK(mesh, L, L.tx, L.gy + _gnS[1] * move, L.tz + (L.zc - L.tz + _gnS[0]) * move, _gnS[3] * move);
   }
 
   // 5. Real-time muscle & soft-tissue physics (footstrike impulses timed to real weight-catch u=0.04 & 0.54!)
@@ -113634,9 +113734,11 @@ function drawGnollLive(defaultType, baseMat, phIn, o) {
     const dist = Math.hypot(c.x - st.lx, c.y - st.lz);
     st.lx = c.x; st.lz = c.y;
     const sc = typeof cscale === 'function' ? cscale(type) * (c.elite ? ELITE_SC : 1) * (c.grow || 1) : 1.5;
-    const strideWorld = (style.strideC || .92) * sc;
+    // (a cycle's length is what the planted feet sweep, measured from the kind's own legs: _gnGait. Before, a set length
+    //  a kind, strideC, that the legs' swing did not match)
+    const strideWorld = _gnCycle(_gnGait(mesh, type, style)) * sc;
     if (dist < 1.5) {
-      st.ph += (dist / Math.max(.35, strideWorld)) * TAU;
+      st.ph += (dist / Math.max(.08, strideWorld)) * TAU;
       if (dt > .001) {
         const instV = dist / dt;
         st.spd += (instV - st.spd) * Math.min(1, dt * 10);
@@ -113647,7 +113749,12 @@ function drawGnollLive(defaultType, baseMat, phIn, o) {
     const frozen = (c.stunT > 0 && c.frostT > 0) || !!(c.ccCoffin && c.ccCoffin.until > G.time && G.time >= (c.ccCoffin.visAt || 0));
     const rooted = c.rootT > G.time;
     const baseSpd = Math.max(.4, c.def ? c.def.spd : 1);
-    move = frozen ? 0 : rooted ? .15 : clamp(realSpd / (baseSpd * .65), 0, 1);
+    // (the stride keeps its full length down to a fifth of the kind's pace: shortened under a slow, as it was from 65%, the
+    //  feet no longer covered the ground the phase was counted on. The change itself is eased, a quarter second.)
+    const mvT = frozen ? 0 : rooted ? .15 : clamp(realSpd / (baseSpd * .2), 0, 1);
+    if (st.mv == null) st.mv = mvT;
+    st.mv += (mvT - st.mv) * Math.min(1, dt * 9);
+    move = st.mv;
   }
 
   const frozen = c && ((c.stunT > 0 && c.frostT > 0) || !!(c.ccCoffin && c.ccCoffin.until > G.time && G.time >= (c.ccCoffin.visAt || 0)));
@@ -114164,6 +114271,11 @@ function _bsp(p, v, tgt, k, d, dt) {
   v += a * dt; p += v * dt;
   return [p, v];
 }
+// (the same step written straight into the spring's two fields: no array made for it, 23 of them a beast a frame)
+function _bspP(P, kp, kv, tgt, k, d, dt) {
+  const v = P[kv] + ((tgt - P[kp]) * k - P[kv] * d) * dt;
+  P[kv] = v; P[kp] += v * dt;
+}
 function _bWrap(u) { return ((u % 1) + 1) % 1; }
 
 function _emitStepDust(c, weight) {
@@ -114278,42 +114390,42 @@ function stepBeastPhys(P, dt, opts) {
   const isSquishy = (sac || 0) > 1.15;
   const kBody = Math.max(58, 125 / Math.sqrt(wt));
   const dBody = Math.max(5.5, 9.2 / Math.sqrt(wt));
-  [P.bodyY,  P.bodyYV]  = _bsp(P.bodyY,  P.bodyYV,  0, kBody, dBody, h);
-  [P.bodyRx, P.bodyRxV] = _bsp(P.bodyRx, P.bodyRxV, 0, kBody * .92, dBody * .95, h);
-  [P.bodyRz, P.bodyRzV] = _bsp(P.bodyRz, P.bodyRzV, 0, kBody * .88, dBody * .92, h);
+  _bspP(P, 'bodyY', 'bodyYV', 0, kBody, dBody, h);
+  _bspP(P, 'bodyRx', 'bodyRxV', 0, kBody * .92, dBody * .95, h);
+  _bspP(P, 'bodyRz', 'bodyRzV', 0, kBody * .88, dBody * .92, h);
 
   const kAbd = isSquishy ? 62 : 105, dAbd = isSquishy ? 4.4 : 6.8;
-  [P.abdY, P.abdYV] = _bsp(P.abdY, P.abdYV, 0, kAbd, dAbd, h);
-  [P.abdX, P.abdXV] = _bsp(P.abdX, P.abdXV, -dyaw * (isSquishy ? .22 : .10), kAbd * .85, dAbd * .88, h);
+  _bspP(P, 'abdY', 'abdYV', 0, kAbd, dAbd, h);
+  _bspP(P, 'abdX', 'abdXV', -dyaw * (isSquishy ? .22 : .10), kAbd * .85, dAbd * .88, h);
 
   const aeroTgt = dead ? 0 : -(downThrust || 0) * .35;
-  [P.wingLag, P.wingLagV] = _bsp(P.wingLag, P.wingLagV, aeroTgt, 95, 6.8, h);
-  [P.memLag,  P.memLagV]  = _bsp(P.memLag,  P.memLagV,  aeroTgt * 1.4, 72, 5.2, h);
+  _bspP(P, 'wingLag', 'wingLagV', aeroTgt, 95, 6.8, h);
+  _bspP(P, 'memLag', 'memLagV', aeroTgt * 1.4, 72, 5.2, h);
 
   const kM = isSquishy ? 78 : Math.max(105, 155 / Math.sqrt(wt));
   const dM = isSquishy ? 5.2 : Math.max(7.2, 9.4 / Math.sqrt(wt));
   const kB = isSquishy ? 68 : Math.max(82, 108 / Math.sqrt(wt));
   const dB = isSquishy ? 4.6 : Math.max(5.6, 7.0 / Math.sqrt(wt));
 
-  [P.m1Y, P.m1YV] = _bsp(P.m1Y, P.m1YV, 0, kM, dM, h);
-  [P.m1Z, P.m1ZV] = _bsp(P.m1Z, P.m1ZV, 0, kM * .94, dM * .95, h);
-  [P.m2Y, P.m2YV] = _bsp(P.m2Y, P.m2YV, 0, kM, dM, h);
-  [P.m2Z, P.m2ZV] = _bsp(P.m2Z, P.m2ZV, -dyaw * (isSquishy ? .18 : .06), kM * .94, dM * .95, h);
-  [P.bY,  P.bYV]  = _bsp(P.bY,  P.bYV,  0, kB, dB, h);
-  [P.bZ,  P.bZV]  = _bsp(P.bZ,  P.bZV,  0, kB * 1.05, dB * 1.05, h);
-  [P.h1,  P.h1V]  = _bsp(P.h1,  P.h1V,  0, 165, 9.8, h);
-  [P.h2,  P.h2V]  = _bsp(P.h2,  P.h2V,  0, 165, 9.8, h);
+  _bspP(P, 'm1Y', 'm1YV', 0, kM, dM, h);
+  _bspP(P, 'm1Z', 'm1ZV', 0, kM * .94, dM * .95, h);
+  _bspP(P, 'm2Y', 'm2YV', 0, kM, dM, h);
+  _bspP(P, 'm2Z', 'm2ZV', -dyaw * (isSquishy ? .18 : .06), kM * .94, dM * .95, h);
+  _bspP(P, 'bY', 'bYV', 0, kB, dB, h);
+  _bspP(P, 'bZ', 'bZV', 0, kB * 1.05, dB * 1.05, h);
+  _bspP(P, 'h1', 'h1V', 0, 165, 9.8, h);
+  _bspP(P, 'h2', 'h2V', 0, 165, 9.8, h);
 
   // Secondary tail whip, ears, mane & turn-banking inertia!
   const tailTgt = dead ? 0 : Math.sin(ph - .85) * .36 * Math.min(1, speed + .2);
-  [P.sec1Y, P.sec1YV] = _bsp(P.sec1Y, P.sec1YV, tailTgt - dyaw * .24, 62, 5.4, h);
-  [P.sec1X, P.sec1XV] = _bsp(P.sec1X, P.sec1XV, 0, 72, 6.2, h);
-  [P.sec2Y, P.sec2YV] = _bsp(P.sec2Y, P.sec2YV, P.sec1Y * 1.48 - P.sec1YV * .09, 46, 4.4, h);
-  [P.sec2X, P.sec2XV] = _bsp(P.sec2X, P.sec2XV, P.sec1X * 1.38, 56, 5.2, h);
-  [P.ear,   P.earV]   = _bsp(P.ear,   P.earV,   0, 128, 7.6, h);
-  [P.mane,  P.maneV]  = _bsp(P.mane,  P.maneV,  0, 78, 6.4, h);
+  _bspP(P, 'sec1Y', 'sec1YV', tailTgt - dyaw * .24, 62, 5.4, h);
+  _bspP(P, 'sec1X', 'sec1XV', 0, 72, 6.2, h);
+  _bspP(P, 'sec2Y', 'sec2YV', P.sec1Y * 1.48 - P.sec1YV * .09, 46, 4.4, h);
+  _bspP(P, 'sec2X', 'sec2XV', P.sec1X * 1.38, 56, 5.2, h);
+  _bspP(P, 'ear', 'earV', 0, 128, 7.6, h);
+  _bspP(P, 'mane', 'maneV', 0, 78, 6.4, h);
   const bankTgt = dead ? 0 : clamp(-dyaw * (rig === 'flyer' ? .20 : .085), -.48, .48);
-  [P.bank,  P.bankV]  = _bsp(P.bank,  P.bankV,  bankTgt, 62, 8.2, h);
+  _bspP(P, 'bank', 'bankV', bankTgt, 62, 8.2, h);
 }
 
 /* ================= SKELETON POSE BUFFER & COLUMN-MAJOR 3x4 PACKER (GL + EMBER) ================= */
@@ -114471,153 +114583,298 @@ function applyBeastMusclePose(rig, P, st, isDead) {
   }
 }
 
-/* ================= 4-PHASE WEIGHTED BIOMECHANICAL GAIT SOLVERS ================= */
-const _qLegTmp = [0, 0, 0, 0]; // [upper, lower/knee, paw, stanceWeight]
+/* ================= PLANTED-FOOT GAITS (10 Dec 2026: the run fixes) =================
+   A leg's toe is given a place, and the leg is solved to reach it:
+   - while the foot is down its toe is carried straight back through the body at exactly the ground's pace (the cycle's
+     length is the stance's sweep over its share of the cycle), on the ground's height, so a planted foot cannot slide,
+     sink or float, whatever the trunk above it does (bob, pitch, roll, a hit's flinch: the legs are solved after them);
+   - the swing carries it forward on one smooth arc that leaves and meets the ground at the ground's pace, so nothing pops
+     where a step ends;
+   - the stance's sweep is measured from each body's own legs (what they can reach from a slight crouch), and the ground a
+     cycle covers follows from it. sim/beast_gait_audit.js measures all of it.
+   Everything here works on numbers and the scratch below: nothing is allocated while a beast is drawn. */
+const _bsm01 = x => { const u = x < 0 ? 0 : x > 1 ? 1 : x; return u * u * (3 - 2 * u); };
+const _gT = [0, 0, 0];                       // a toe's target, model space
+const _gS = [0, 0, 0, 0];                    // [toe z from its stance centre, toe height over the ground, stance weight, paw pitch]
 
-// 4-Phase Quadruped FRONT Leg: firm grounded stance (paw stays on dirt!) + crisp tucked swing reach!
-function _evalQuadLeg(u, stride, lift, wt, stanceFrac, out) {
-  let up, lo, paw, stW = 0;
-  if (u < stanceFrac) {
-    const s = u / stanceFrac; // 0 (paw strike) -> 1 (push-off)
-    const sweep = s + .06 * Math.sin(s * Math.PI * 2);
-    up = (-stride * .88) + sweep * (stride * 1.76);
-    // Subtle weight-bearing elbow flex at mid-stance, extending cleanly down at push-off so front paw stays planted!
-    const absorb = Math.exp(-Math.pow((s - .28) / .20, 2)) * (.14 * Math.min(1.4, wt));
-    const extOff = Math.pow(Math.max(0, (s - .62) / .38), 1.4) * (-.14 * stride);
-    lo = .04 + absorb + extOff;
-    // Counter-level front paw flat on the ground through stance!
-    paw = clamp(-(up + lo) * .42, -.28, .28);
-    stW = Math.sin(s * Math.PI);
-  } else {
-    const w = (u - stanceFrac) / (1 - stanceFrac); // 0 (lift-off) -> 1 (next contact)
-    const e = w * w * (3 - 2 * w);
-    const reach = Math.sin(w * Math.PI) * .12 * stride;
-    up = (stride * .88) - e * (stride * 1.76) - reach;
-    const tuck = Math.pow(Math.sin(Math.pow(w, .82) * Math.PI), 1.25);
-    lo = .04 + tuck * (lift * .88);
-    paw = .22 * Math.pow(1 - w, 1.8) - Math.sin(w * Math.PI) * .28;
-  }
-  out[0] = up; out[1] = lo; out[2] = paw; out[3] = stW;
-  return out;
+// _bWorld of one bone from its parent's (parents come first in every rig), as solveBeastFK does
+function _bFKOne(mesh, i) {
+  const d = mesh.dOff[i], o = _bOff[i], r = _bRot[i], s = _bScl[i];
+  M4.trs(_bLoc, d[0] + o[0], d[1] + o[1], d[2] + o[2], r[1], r[0], r[2], s[0], s[1], s[2]);
+  const p = mesh.par[i];
+  if (p < 0) _bWorld[i].set(_bLoc); else M4.mul(_bWorld[i], _bWorld[p], _bLoc);
 }
 
-// 4-Phase Digitigrade Canine HIND Leg (hip -> knee -> hock -> paw):
-// Keeps hind paws FIRMLY GROUNDED throughout stance (extending downward at push-off!) and sweeps low & forward under the belly on swing!
-function _evalQuadHindLeg(u, stride, lift, wt, stanceFrac, out) {
-  let th, sh, paw, stW = 0;
-  if (u < stanceFrac) {
-    const s = u / stanceFrac; // 0 (hind footstrike under belly) -> 1 (powerful ground push-off)
-    const sweep = s + .05 * Math.sin(s * Math.PI * 2);
-    th = (-stride * .86) + sweep * (stride * 1.66);
-    // Counter-angle shin so hind paw stays PLANTED on the ground (extends straight down at push-off instead of kicking up!)
-    const touchFlex = (1 - s) * (1 - s) * (.16 * stride);
-    const midAbsorb = Math.exp(-Math.pow((s - .35) / .22, 2)) * (.08 * Math.min(1.4, wt));
-    const pushExt   = Math.pow(Math.max(0, (s - .45) / .55), 1.25) * (-.42 * stride);
-    sh = touchFlex + midAbsorb + pushExt;
-    // Hock/paw counter-levels flat on the dirt through stance, pushing down into toe-off!
-    paw = clamp(-(th + sh) * .58, -.32, .22);
-    stW = Math.sin(s * Math.PI);
-  } else {
-    const w = (u - stanceFrac) / (1 - stanceFrac); // 0 (lift-off) -> 1 (forward gather & plant)
-    const e = w * w * (3 - 2 * w);
-    const gather = Math.sin(w * Math.PI) * .12 * stride;
-    th = (stride * .80) - e * (stride * 1.66) - gather;
-    // Compact low clearance fold ONLY while driving forward under the belly — NEVER kicking up behind the rump!
-    const arch = Math.sin(w * Math.PI);
-    const startExt = (1 - w) * (1 - w) * (-.42 * stride);
-    const endFlex  = w * w * (.16 * stride);
-    sh = startExt + endFlex + Math.pow(arch, 1.35) * (lift * .54);
-    // Hock flexes forward during swing so the hind paw tucks neatly under the belly!
-    paw = -arch * (lift * .42) - clamp(th + sh, -.4, .4) * .25;
-  }
-  out[0] = th; out[1] = sh; out[2] = paw; out[3] = stW;
-  return out;
+// the paw's pitch through a leg's cycle (radians about x; + lifts the heel over the toe): flat as the weight comes on,
+// the heel rising into the push-off, folded back through the swing, opened again for the landing
+function _pawPitch(u, duty, k) {
+  if (u < duty) { const s = u / duty; return s < .3 ? -.12 * k * (1 - _bsm01(s / .3)) : .58 * k * _bsm01((s - .3) / .7); }
+  const w = (u - duty) / (1 - duty);
+  return w < .3 ? k * (.58 + .40 * _bsm01(w / .3)) : k * (.98 - 1.10 * _bsm01((w - .3) / .7));
 }
 
-// Precompute exact rest-pose 2-link leg geometry (socket, knee, foot in each leg's vertical plane) for analytical IK!
-function _getCrawlerLegGeom(mesh) {
-  if (mesh._cLegGeom) return mesh._cLegGeom;
-  const g = {};
-  const sb = { 1: [6, 7], 2: [10, 11], 3: [14, 15], 4: [18, 19] };
-  for (const sl in sb) {
-    const [fi, ti] = sb[sl];
-    const S = mesh.rest[fi], K = mesh.rest[ti], F = mesh.tails[ti];
-    if (!S || !K || !F) continue;
-    const dx = F[0] - S[0], dz = F[2] - S[2];
-    const rF = Math.hypot(dx, dz);
-    if (rF < .03) continue;
-    const ux = dx / rF, uz = dz / rF;
-    const kR = (K[0] - S[0]) * ux + (K[2] - S[2]) * uz, kY = K[1] - S[1];
-    const fR = rF, fY = F[1] - S[1];
+// a toe's path through one cycle: u 0 the foot lands .. duty it leaves .. 1 it lands again.
+// S the stance's sweep, lift the swing's height, pawK the paw's play. Fills _gS.
+function _evalToe(u, duty, S, lift, pawK) {
+  if (u < duty) {
+    const s = u / duty;
+    _gS[0] = S * (.5 - s); _gS[1] = 0; _gS[2] = Math.sin(s * Math.PI);
+  } else {
+    const w = (u - duty) / (1 - duty), w2 = w * w, w3 = w2 * w;
+    // leaves and lands moving back at (most of) the ground's pace: a little follow-through behind, a reach and a paw back before the strike
+    const m = -S * (1 - duty) / duty * .6;
+    _gS[0] = (2 * w3 - 3 * w2 + 1) * (-S * .5) + (w3 - 2 * w2 + w) * m + (-2 * w3 + 3 * w2) * (S * .5) + (w3 - w2) * m;
+    const b = Math.sin(Math.PI * w * (1.28 - .28 * w));      // (peaks a little early: the foot is picked up quickly and set down gently)
+    _gS[1] = lift * b * b; _gS[2] = 0;
+  }
+  _gS[3] = _pawPitch(u, duty, pawK);
+}
+
+/* ---- quadrupeds: shoulder or hip -> upper -> lower -> paw, the toe placed ---- */
+const _QL_BONES = [
+  [BEAST_QB.fUpL, BEAST_QB.fLoL, BEAST_QB.fPawL, BEAST_QB.fShL, 1],
+  [BEAST_QB.fUpR, BEAST_QB.fLoR, BEAST_QB.fPawR, BEAST_QB.fShR, 1],
+  [BEAST_QB.hThL, BEAST_QB.hShL, BEAST_QB.hPawL, BEAST_QB.pelvis, 0],
+  [BEAST_QB.hThR, BEAST_QB.hShR, BEAST_QB.hPawR, BEAST_QB.pelvis, 0],
+];
+const _wrapPi = a => a > Math.PI ? a - TAU : a < -Math.PI ? a + TAU : a;
+
+// what a body's legs measure, and the stride they can reach: once a mesh
+function _quadGait(mesh, st, speed) {
+  if (mesh._qg) return mesh._qg;
+  const R = mesh.rest, Tl = mesh.tails, legs = [];
+  for (let k = 0; k < 4; k++) {
+    const [up, lo, paw, par, front] = _QL_BONES[k];
+    const d1 = [R[lo][0] - R[up][0], R[lo][1] - R[up][1], R[lo][2] - R[up][2]];
+    const d2 = [R[paw][0] - R[lo][0], R[paw][1] - R[lo][1], R[paw][2] - R[lo][2]];
+    const d3 = [Tl[paw][0] - R[paw][0], Tl[paw][1] - R[paw][1], Tl[paw][2] - R[paw][2]];
+    const l1 = Math.hypot(d1[1], d1[2]), l2 = Math.hypot(d2[1], d2[2]), x0 = d1[0] + d2[0];
+    const dl0 = _wrapPi(Math.atan2(d2[2], d2[1]) - Math.atan2(d1[2], d1[1]));
+    // the elbow points back, the stifle forward: the rest pose says so unless the leg is sculpted straight
+    const sgn = Math.abs(dl0) > .06 ? Math.sign(dl0) : (front ? -1 : 1);
+    legs.push({ up, lo, paw, par, front, d1, d2, d3, l1, l2, x0, dl0, sgn, cdl: Math.cos(dl0), sdl: Math.sin(dl0), pa0: Math.atan2(d3[2], d3[1]),
+      maxD: Math.hypot(x0, l1 + l2) * .992, minD: Math.max(Math.hypot(x0, Math.abs(l1 - l2)) + .012, (l1 + l2) * .3),
+      hx: R[up][0], hy: R[up][1], hz: R[up][2],                 // the leg's root at rest
+      tx: Tl[paw][0], gy: Tl[paw][1], tz: Tl[paw][2], zc: 0 }); // the toe at rest; the ground under it
+  }
+  const heavy = st.kind === 'heavy' || st.kind === 'armored';
+  const pawK = st.pawK != null ? st.pawK : heavy ? .55 : 1;
+  const crouchWant = st.crouch != null ? st.crouch : st.kind === 'armored' ? .028 : heavy ? .04 : .055;
+  const sweepCap = st.sweep != null ? st.sweep : st.kind === 'armored' ? .27 : heavy ? .36 : .42;
+  // the stance's middle: mostly under the leg's own root, where it can reach as far ahead as behind
+  for (const L of legs) L.zc = L.tz + ((L.hz + L.d3[2] * .5) - L.tz) * .75;
+  // can every leg hold its toe to the ground along a stance of sweep S, the body sunk by `crouch`?
+  const ok = (S, crouch) => {
+    for (const L of legs) for (let i = 0; i <= 8; i++) {
+      const s = i / 8, th = _pawPitch(s * .5, .5, pawK), c = Math.cos(th), sn = Math.sin(th);
+      const ay = L.gy - (c * L.d3[1] - sn * L.d3[2]), az = L.zc + S * (.5 - s) - (sn * L.d3[1] + c * L.d3[2]);
+      const d = Math.hypot(L.tx - L.d3[0] - L.hx, ay - (L.hy - crouch), az - L.hz);
+      if (d > L.maxD * .94 || d < L.minD * 1.02) return false;
+    }
+    return true;
+  };
+  let crouch = crouchWant, S = 0;
+  for (let tries = 0; tries < 6 && S < sweepCap * .72; tries++, crouch += .012) {
+    let lo = 0, hi = sweepCap;
+    if (ok(hi, crouch)) lo = hi; else for (let i = 0; i < 14; i++) { const m = (lo + hi) / 2; if (ok(m, crouch)) lo = m; else hi = m; }
+    S = lo;
+    if (S >= sweepCap * .72) break;
+  }
+  S = Math.max(.06, S);
+  const dutyT = st.dutyT != null ? st.dutyT : st.kind === 'armored' ? .60 : heavy ? .56 : .52;
+  const dutyG = st.dutyG != null ? st.dutyG : heavy ? .44 : .40;
+  // (lever: how far ahead of the hips the body's middle is, where a pitch turns)
+  const Q = mesh._qg = { legs, S, crouch, pawK, dutyT, dutyG, lift: (st.lift || .6) * (heavy ? .085 : .105), lever: Math.max(0, (legs[0].hz + legs[2].hz) * .5 - R[BEAST_QB.pelvis][2]) };
+  // the trunk moves over the legs (a gallop lifts and drops the shoulders by a good part of a leg's length): the stride is
+  // walked through once at the beast's own pace; the body rides lower, then the stride is shortened, until no planted leg
+  // is asked for more than its length (and raised again if one is folded tighter than it can go)
+  // (at a full gallop and at a trot both: a wolf slowed by frost trots on the same legs)
+  const o = _qFitOpts;
+  let sunk = 0, tight = false;
+  for (let tries = 0; tries < 20; tries++) {
+    _qStrain = 0; _qSquash = 0;
+    for (let i = 0; i < 96; i++) { o.speed = i < 48 ? 3 : .5; poseQuadLive(mesh, mesh.id, st, i / 48 * TAU, 0, o); }
+    if (_qSquash > 1) { Q.crouch -= .006; tight = true; if (_qStrain > .985) Q.S *= .94; continue; }
+    if (_qStrain <= .985) break;
+    if (!tight && sunk < .05) { Q.crouch += .008; sunk += .008; } else Q.S *= .94;
+  }
+  _qPlanted = false;
+  return Q;
+}
+const _qFitOpts = { legOff: null, gallop: null, move: 1, speed: 1, yaw: 0, cast: 0, lunge: 0, hit: 0, relHit: Math.PI, dizzy: 0, enraged: 0, seed: 0, phys: null, creep: null };
+// how much of a gallop a beast's pace makes of its trot (0 .. 1)
+function _quadGallop(st, speed) { return st.gait === 'canine' ? clamp(Math.max(st.runBias || 0, (speed - .82) / .82), 0, 1) : 0; }
+// the ground one cycle covers, in body lengths: the stance's sweep over the stance's share of the cycle
+function _quadCycle(Q, gallop) { return Q.S / (Q.dutyT + (Q.dutyG - Q.dutyT) * gallop); }
+
+// one leg solved so its toe is at (tx, ty, tz) in model space, the paw pitched by pawRx: the lower bone bends (rx) until
+// the leg is the right length, the upper bone takes the shortest turn that lays it on the target with its hinge kept
+// level (written out as the bone's yaw, pitch and roll), the paw turns (rx). (The paw's lie is set as if the leg's hinge were square to the body:
+// under a rolling trunk that leaves the toe out by under a hundredth of the body's length.)
+const _qR = new Float64Array(9);
+let _qStrain = 0, _qSquash = 0, _qPlanted = false;   // the furthest a planted leg was asked to reach since last cleared (over its full length), and the tightest fold (under its least)
+function _quadLegIK(mesh, L, tx, ty, tz, pawRx) {
+  const Wp = _bWorld[L.par], o = mesh.dOff[L.up], R = _qR;
+  const hx = Wp[0] * o[0] + Wp[4] * o[1] + Wp[8] * o[2] + Wp[12], hy = Wp[1] * o[0] + Wp[5] * o[1] + Wp[9] * o[2] + Wp[13], hz = Wp[2] * o[0] + Wp[6] * o[1] + Wp[10] * o[2] + Wp[14];
+  const cp = Math.cos(pawRx), sp = Math.sin(pawRx), d1 = L.d1, d2 = L.d2, d3 = L.d3;
+  const px = d3[0], py = cp * d3[1] - sp * d3[2], pz = sp * d3[1] + cp * d3[2];      // the paw as it should lie, model space
+  let ax = tx - px, ay = ty - py, az = tz - pz, b = 0, c = 0, t = 0;
+  {
+    const vx = ax - hx, vz = az - hz, hor2 = vx * vx + vz * vz; let vy = ay - hy;
+    // (a swing's fold never brings the ankle up into the hip: an ankle too near is let down under where it was asked)
+    if (hor2 + vy * vy < L.minD * L.minD || vy > 0) vy = -Math.sqrt(Math.max(1e-6, L.minD * L.minD - hor2));
+    // into the parent's frame
+    let lx = Wp[0] * vx + Wp[1] * vy + Wp[2] * vz, ly = Wp[4] * vx + Wp[5] * vy + Wp[6] * vz, lz = Wp[8] * vx + Wp[9] * vy + Wp[10] * vz;
+    const len = Math.sqrt(lx * lx + ly * ly + lz * lz) || 1e-6, want = clamp(len, L.minD, L.maxD);
+    if (_qPlanted) { if (len > _qStrain * L.maxD) _qStrain = len / L.maxD; if (len * _qSquash < L.minD) _qSquash = L.minD / len; }
+    lx /= len; ly /= len; lz /= len;
+    // the bend that makes the leg this long
+    const wyz2 = Math.max(1e-8, want * want - L.x0 * L.x0);
+    const xb = clamp((wyz2 - L.l1 * L.l1 - L.l2 * L.l2) / (2 * L.l1 * L.l2), -1, 1), yb = L.sgn * Math.sqrt(1 - xb * xb);
+    b = L.sgn * Math.acos(xb) - L.dl0;
+    const cb = xb * L.cdl + yb * L.sdl, sb = yb * L.cdl - xb * L.sdl;
+    let wx = L.x0 / want, wy = (d1[1] + cb * d2[1] - sb * d2[2]) / want, wz = (d1[2] + sb * d2[1] + cb * d2[2]) / want;
+    // the upper bone's turn: the frame (leg, hinge) at rest onto the frame (target, hinge), the hinge being x made square to the leg
+    let k = Math.sqrt((1 - wx * wx) * (1 - wx * wx) + (wx * wy) * (wx * wy) + (wx * wz) * (wx * wz)) || 1; const e3x = (1 - wx * wx) / k, e3y = -wx * wy / k, e3z = -wx * wz / k;
+    const e2x = e3y * wz - e3z * wy, e2y = e3z * wx - e3x * wz, e2z = e3x * wy - e3y * wx;
+    k = Math.sqrt((1 - lx * lx) * (1 - lx * lx) + (lx * ly) * (lx * ly) + (lx * lz) * (lx * lz)) || 1; const f3x = (1 - lx * lx) / k, f3y = -lx * ly / k, f3z = -lx * lz / k;
+    const f2x = f3y * lz - f3z * ly, f2y = f3z * lx - f3x * lz, f2z = f3x * ly - f3y * lx;
+    R[0] = lx * wx + f2x * e2x + f3x * e3x; R[1] = lx * wy + f2x * e2y + f3x * e3y; R[2] = lx * wz + f2x * e2z + f3x * e3z;
+    R[3] = ly * wx + f2y * e2x + f3y * e3x; R[4] = ly * wy + f2y * e2y + f3y * e3y; R[5] = ly * wz + f2y * e2z + f3y * e3z;
+    R[6] = lz * wx + f2z * e2x + f3z * e3x; R[7] = lz * wy + f2z * e2y + f3z * e3y; R[8] = lz * wz + f2z * e2z + f3z * e3z;
+    // the paw: its lie brought into the lower bone's frame (the parent's, back through the upper's turn and the bend)
+    const qx0 = Wp[0] * px + Wp[1] * py + Wp[2] * pz, qy0 = Wp[4] * px + Wp[5] * py + Wp[6] * pz, qz0 = Wp[8] * px + Wp[9] * py + Wp[10] * pz;
+    let qy = R[1] * qx0 + R[4] * qy0 + R[7] * qz0, qz = R[2] * qx0 + R[5] * qy0 + R[8] * qz0;
+    t = cb * qy + sb * qz; qz = -sb * qy + cb * qz; qy = t;              // Rx(-b)
+    c = _wrapPi(Math.atan2(qz, qy) - L.pa0);
+  }
+  // R = Ry . Rx . Rz, the order solveBeastFK turns a bone in
+  bSetR(L.up, Math.asin(clamp(-R[5], -1, 1)), Math.atan2(R[2], R[8]), Math.atan2(R[3], R[4]));
+  bSetR(L.lo, b, 0, 0); bSetR(L.paw, c, 0, 0);
+}
+
+/* ---- crawlers: socket -> femur -> tibia, the foot's tip placed ---- */
+const _CL_BONES = [
+  [BEAST_CB.L1f, BEAST_CB.L1t, 1, 0], [BEAST_CB.R1f, BEAST_CB.R1t, 1, 1],
+  [BEAST_CB.L2f, BEAST_CB.L2t, 2, 0], [BEAST_CB.R2f, BEAST_CB.R2t, 2, 1],
+  [BEAST_CB.L3f, BEAST_CB.L3t, 3, 0], [BEAST_CB.R3f, BEAST_CB.R3t, 3, 1],
+  [BEAST_CB.L4f, BEAST_CB.L4t, 4, 0], [BEAST_CB.R4f, BEAST_CB.R4t, 4, 1],
+];
+const CRAWL_STANCE = .60;
+function _crawlGait(mesh, st) {
+  if (mesh._cg) return mesh._cg;
+  const pairs = (mesh.meta && mesh.meta.pairs) || [1, 2, 4], R = mesh.rest, Tl = mesh.tails, legs = [];
+  const beetle = !(st.kind === 'spider' || st.kind === 'drider');
+  for (const [fi, ti, slot, right] of _CL_BONES) {
+    const pi = pairs.indexOf(slot);
+    if (pi < 0) continue;
+    const S = R[fi], K = R[ti], F = Tl[ti];
+    const dx = F[0] - S[0], dz = F[2] - S[2], fR = Math.hypot(dx, dz);
+    if (fR < .03) continue;
+    const ux = dx / fR, uz = dz / fR, kR = (K[0] - S[0]) * ux + (K[2] - S[2]) * uz, kY = K[1] - S[1], fY = F[1] - S[1];
     const L1 = Math.hypot(kR, kY), L2 = Math.hypot(fR - kR, fY - kY);
     if (L1 < .02 || L2 < .02) continue;
-    g[sl] = {
-      ux, uz, fR, fY, L1, L2,
-      a0: Math.atan2(kY, kR),
-      b0: Math.atan2(fY - kY, fR - kR),
-      minD: Math.abs(L1 - L2) + .022,
-      maxD: L1 + L2 - .012,
-    };
+    // alternating tripods (or fours), a small wave running back along each side
+    const grp = (pi & 1) ? .5 : 0, wave = pi * (beetle ? .035 : .05);
+    legs.push({ f: fi, t: ti, slot, right, ux, uz, fR, fY, L1, L2, ca0: kR / L1, sa0: kY / L1, cb0: (fR - kR) / L2, sb0: (fY - kY) / L2, cal: ux, sal: uz,
+      al0: Math.atan2(uz, ux), minD: Math.abs(L1 - L2) + .022, maxD: (L1 + L2) * .985,
+      sx: S[0], sy: S[1], sz: S[2], fx: F[0], fy: F[1], fz: F[2], off: (right ? (grp ? 0 : .5) : grp) + wave });
   }
-  return mesh._cLegGeom = g;
+  // the longest stance every leg can hold with its tip on its line (its reach, and no more than a 60 degree swing at the socket)
+  const ok = Sw => {
+    for (const L of legs) for (let i = -1; i <= 1; i += 2) {
+      const tx = L.fx - L.sx, tz = L.fz + i * Sw * .5 - L.sz, d = Math.hypot(Math.hypot(tx, tz), L.fY);
+      if (d > L.maxD * .97 || d < L.minD * 1.08 || Math.abs(_wrapPi(Math.atan2(tz, tx) - L.al0)) > 1.05) return false;
+    }
+    return true;
+  };
+  const cap = (st.strideK || .44) * CRAWL_STANCE * 1.15;
+  let lo = 0, hi = cap;
+  if (ok(hi)) lo = hi; else for (let i = 0; i < 14; i++) { const m = (lo + hi) / 2; if (ok(m)) lo = m; else hi = m; }
+  return mesh._cg = { legs, S: Math.max(.04, lo), lift: (beetle ? .075 : .11) * ((st.lift || .54) / .54) };
+}
+function _crawlCycle(C) { return C.S / CRAWL_STANCE; }
+
+// one leg solved so its tip is at (tx, ty, tz) in model space: the femur yaws at the socket and pitches in the leg's own
+// plane, the tibia bends in it (knee up). The turns are exact (written out as the bones' yaw, pitch and roll).
+function _crawlLegIK(mesh, L, tx, ty, tz) {
+  const Wp = _bWorld[mesh.par[L.f]], o = mesh.dOff[L.f];
+  const hx = Wp[0] * o[0] + Wp[4] * o[1] + Wp[8] * o[2] + Wp[12], hy = Wp[1] * o[0] + Wp[5] * o[1] + Wp[9] * o[2] + Wp[13], hz = Wp[2] * o[0] + Wp[6] * o[1] + Wp[10] * o[2] + Wp[14];
+  const vx = tx - hx, vy = ty - hy, vz = tz - hz;
+  const lx = Wp[0] * vx + Wp[1] * vy + Wp[2] * vz, ly = Wp[4] * vx + Wp[5] * vy + Wp[6] * vz, lz = Wp[8] * vx + Wp[9] * vy + Wp[10] * vz;
+  // (every angle here is carried as its cosine and sine, from the lengths: eight legs a beast, and a swarm of them)
+  const t0 = Math.sqrt(lx * lx + lz * lz), tR = t0 > .02 ? t0 : .02;
+  const cy = t0 > 1e-5 ? (L.cal * lx + L.sal * lz) / t0 : 1, sy = t0 > 1e-5 ? (L.sal * lx - L.cal * lz) / t0 : 0;   // the socket's yaw: the leg's rest heading less the target's
+  const d0 = Math.sqrt(tR * tR + ly * ly), d = clamp(d0, L.minD, L.maxD), ce = tR / d0, se = ly / d0;
+  // the femur's lift over the socket-to-tip line, by the two bones' lengths
+  const x = clamp((L.L1 * L.L1 + d * d - L.L2 * L.L2) / (2 * L.L1 * d), -1, 1), sx = Math.sqrt(1 - x * x);
+  const ca = ce * x - se * sx, sa = se * x + ce * sx;
+  let bx = d * ce - L.L1 * ca, by = d * se - L.L1 * sa; const bn = Math.sqrt(bx * bx + by * by) || 1; bx /= bn; by /= bn;   // the tibia's line
+  const cF = ca * L.ca0 + sa * L.sa0, sF = sa * L.ca0 - ca * L.sa0;            // the femur's turn from rest
+  const cB = bx * L.cb0 + by * L.sb0, sB = by * L.cb0 - bx * L.sb0;            // the tibia's line from rest
+  const cT = cB * cF + sB * sF, sT = sB * cF - cB * sF, nx = -L.uz, nz = L.ux; // the tibia's turn on the femur
+  // femur: Ry(yaw) . Rot(n, dF)
+  let t = 1 - cF;
+  const r02 = nx * nz * t, r22 = cF + nz * nz * t;
+  bSetR(L.f, Math.asin(clamp(nx * sF, -1, 1)), Math.atan2(cy * r02 + sy * r22, -sy * r02 + cy * r22), Math.atan2(nz * sF, cF));
+  // tibia: Rot(n, dT)
+  t = 1 - cT;
+  bSetR(L.t, Math.asin(clamp(nx * sT, -1, 1)), Math.atan2(nx * nz * t, cT + nz * nz * t), Math.atan2(nz * sT, cT));
 }
 
-// Exact 2-Link Planar IK for ANY spider or beetle leg (works identically for flat scarabs AND tall arched big spiders!):
-function _solveCrawlerLegIK(lg, liftY, dR, out) {
-  const tR = Math.max(.06, lg.fR + dR);
-  const tY = lg.fY + liftY;
-  const d = clamp(Math.hypot(tR, tY), lg.minD, lg.maxD);
-  const cosA = clamp((lg.L1 * lg.L1 + d * d - lg.L2 * lg.L2) / (2 * lg.L1 * d), -1, 1);
-  const a = Math.atan2(tY, tR) + Math.acos(cosA); // knee-UP arachnid/insect arch!
-  const nKR = lg.L1 * Math.cos(a), nKY = lg.L1 * Math.sin(a);
-  const b = Math.atan2(tY - nKY, tR - nKR);
-  const dFem = a - lg.a0;
-  const dTib = (b - lg.b0) - dFem;
-  out[0] = clamp(dFem, -.95, .95);
-  out[1] = clamp(dTib, -1.25, 1.25);
-  return out;
+// for the audit (sim/beast_gait_audit.js): the ground a cycle covers and each leg's toe bone, landing time and stance share
+function beastGaitInfo(mesh, id, st, speed) {
+  if (mesh.rig === 'quad') {
+    const Q = _quadGait(mesh, st, speed), g = _quadGallop(st, speed), duty = Q.dutyT + (Q.dutyG - Q.dutyT) * g;
+    const off = [0, .50 * (1 - g) + .14 * g, .56 * (1 - g) + .50 * g, .06 * (1 - g) + .64 * g];
+    return { cycle: _quadCycle(Q, g), sweep: Q.S, crouch: Q.crouch, legs: Q.legs.map((L, k) => ({ n: ['FL', 'FR', 'HL', 'HR'][k], b: L.paw, off: off[k], stance: duty, ground: L.gy })) };
+  }
+  if (mesh.rig === 'crawler') {
+    const C = _crawlGait(mesh, st);
+    return { cycle: _crawlCycle(C), sweep: C.S, legs: C.legs.map(L => ({ n: (L.right ? 'R' : 'L') + L.slot, b: L.t, off: L.off, stance: CRAWL_STANCE, ground: L.fy })) };
+  }
+  return null;
 }
 
-// 4-Phase Grounded Arthropod Leg Cycle: [hipYaw, footLiftY, radialPush, stanceWeight]
-function _evalCrawlerLeg(u, swing, stepH, out) {
-  const STANCE = .58;
-  let yawS, liftY, dR, stW = 0;
-  if (u < STANCE) {
-    const s = u / STANCE;
-    yawS = (1 - 2 * s) * swing;
-    liftY = 0;
-    dR = Math.sin(s * Math.PI) * .014;
-    stW = Math.sin(s * Math.PI);
-  } else {
-    const w = (u - STANCE) / (1 - STANCE);
-    const e = w * w * (3 - 2 * w);
-    yawS = (-1 + 2 * e) * swing;
-    const arch = Math.pow(Math.sin(w * Math.PI), .82);
-    liftY = arch * stepH;
-    dR = arch * .032;
-  }
-  out[0] = yawS; out[1] = liftY; out[2] = dR; out[3] = stW;
-  return out;
-}
+const _bPhysOpts = { rig: 'quad', ph: 0, speed: 0, yaw: 0, hit: 0, relHit: 0, cast: 0, lunge: 0, musc: 1, sac: 1, weight: 1, dead: false, slam: 0,
+  flex1: 0, flex2: 0, flexH1: 0, flexH2: 0, strikeA: false, strikeB: false, strikeC: false, strikeD: false, downThrust: 0, creep: null };
+const _qToe = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];   // each leg's _gS this frame
+
+const _qKeep = k => { const t = _qToe[k]; t[0] = _gS[0]; t[1] = _gS[1]; t[2] = _gS[2]; t[3] = _gS[3]; };
 
 function poseQuadLive(mesh, type, st, ph, dt, opts) {
   const move = opts.move, speed = opts.speed, cast = opts.cast, lunge = opts.lunge, hit = opts.hit, dizzy = opts.dizzy, enraged = opts.enraged;
   const wt = st.weight || 1;
+  const Q = _quadGait(mesh, st, speed);      // (first: measuring a body's stride poses it)
   clearBeastPose();
 
-  const isCanine = st.gait === 'canine';
   const isHeavyBody = st.kind === 'heavy' || st.kind === 'armored';
-  const gallop = isCanine ? clamp(Math.max(st.runBias || 0, (speed - .82) / .82), 0, 1) * move : 0;
+  // the legs keep the gait's own timing whatever `move` is (the cycle's length was counted with it); the trunk's play fades with move
+  const gRaw = opts.gallop != null ? opts.gallop : _quadGallop(st, speed);
+  const gallop = gRaw * move;
   const trot = move * (1 - gallop);
 
   // Normalized 0..1 cycle per leg:
-  // - Heavy / Trot: diagonal pairs (FL=0, HR=0.08, FR=0.50, HL=0.58) with 60% grounded stance!
-  // - Predatory Rotary Gallop: FL=0.00, FR=0.14 (staggered forehand catch!), HL=0.50, HR=0.64 (explosive hind drive!), 48% stance!
+  // - Heavy / Trot: diagonal pairs (FL=0, HR=0.06, FR=0.50, HL=0.56)
+  // - Predatory Rotary Gallop: FL=0.00, FR=0.14 (staggered forehand catch), HL=0.50, HR=0.64 (hind drive), then a moment in the air
   const u0 = _bWrap(ph / TAU);
-  const uFL = u0;
-  const uFR = _bWrap(u0 + .50 * (1 - gallop) + .14 * gallop);
-  const uHL = _bWrap(u0 + .56 * (1 - gallop) + .50 * gallop);
-  const uHR = _bWrap(u0 + .06 * (1 - gallop) + .64 * gallop);
+  const duty = Q.dutyT + (Q.dutyG - Q.dutyT) * gRaw;
+  let oFR = .50 * (1 - gRaw) + .14 * gRaw, oHL = .56 * (1 - gRaw) + .50 * gRaw, oHR = .06 * (1 - gRaw) + .64 * gRaw;
+  // A live beast changing between trot and gallop (hasted, slowed): a leg takes up its new place in the cycle only while it
+  // is in the air. Moved while planted, its foot would be dragged over the ground.
+  const lo = opts.legOff;
+  if (lo) {
+    if (!(lo[0] >= 0)) { lo[0] = oFR; lo[1] = oHL; lo[2] = oHR; }
+    else {
+      // (only ever forward: the swing is hurried to its new place. Taken back, the leg would come down again where it left.)
+      const k = dt * 1.6;
+      if (_bWrap(u0 + lo[0]) >= duty) { const d = _bWrap(oFR - lo[0]); if (d < .995) lo[0] = _bWrap(lo[0] + Math.min(d, k)); }
+      if (_bWrap(u0 + lo[1]) >= duty) { const d = _bWrap(oHL - lo[1]); if (d < .995) lo[1] = _bWrap(lo[1] + Math.min(d, k)); }
+      if (_bWrap(u0 + lo[2]) >= duty) { const d = _bWrap(oHR - lo[2]); if (d < .995) lo[2] = _bWrap(lo[2] + Math.min(d, k)); }
+    }
+    oFR = lo[0]; oHL = lo[1]; oHR = lo[2];
+  }
+  const uFL = u0, uFR = _bWrap(u0 + oFR), uHL = _bWrap(u0 + oHL), uHR = _bWrap(u0 + oHR);
 
   // Detect exact footstrike crossings (u wraps past 0!) for real weighted impulses!
   let strikeA = false, strikeB = false, strikeC = false, strikeD = false;
@@ -114629,52 +114886,56 @@ function poseQuadLive(mesh, type, st, ph, dt, opts) {
     opts.phys.lastU1 = uFL; opts.phys.lastU2 = uFR; opts.phys.lastU3 = uHL; opts.phys.lastU4 = uHR;
   }
 
-  const stanceF = .62 - .13 * gallop;
-  const amp = st.amp * (.84 + .22 * gallop) * move;
-  const lift = st.lift * (.84 + .20 * gallop) * move;
-
-  _evalQuadLeg(uFL, amp, lift, wt * move, stanceF, _qLegTmp);
-  const fUpL = _qLegTmp[0], fLoL = _qLegTmp[1], fPawL = _qLegTmp[2], stFL = _qLegTmp[3];
-  _evalQuadLeg(uFR, amp, lift, wt * move, stanceF, _qLegTmp);
-  const fUpR = _qLegTmp[0], fLoR = _qLegTmp[1], fPawR = _qLegTmp[2], stFR = _qLegTmp[3];
-  const hMul = isHeavyBody ? .96 : 1.04;
-  _evalQuadHindLeg(uHL, amp * hMul, lift * .90, wt * move, stanceF, _qLegTmp);
-  const hThL = _qLegTmp[0], hShL = _qLegTmp[1], hPawL = _qLegTmp[2], stHL = _qLegTmp[3];
-  _evalQuadHindLeg(uHR, amp * hMul, lift * .90, wt * move, stanceF, _qLegTmp);
-  const hThR = _qLegTmp[0], hShR = _qLegTmp[1], hPawR = _qLegTmp[2], stHR = _qLegTmp[3];
+  // every toe's place in its cycle: the stance's sweep is the body's own (Q.S), its share of the cycle the gait's
+  const lift = Q.lift * (1 + .25 * gRaw);
+  _evalToe(uFL, duty, Q.S, lift, Q.pawK); _qKeep(0);
+  _evalToe(uFR, duty, Q.S, lift, Q.pawK); _qKeep(1);
+  _evalToe(uHL, duty, Q.S, lift * .8, Q.pawK * .6); _qKeep(2);
+  _evalToe(uHR, duty, Q.S, lift * .8, Q.pawK * .6); _qKeep(3);
+  const stFL = _qToe[0][2], stFR = _qToe[1][2], stHL = _qToe[2][2], stHR = _qToe[3][2];
 
   // 1. Weighted Pelvis: crisp grounded stride drop without rubbery sideways S-curving!
   const dropWave = Math.sin(ph * 2 - 2.35) * .68 - Math.cos(ph * 4 - 4.70) * .18;
-  const gallDrop = -Math.exp(-Math.pow((u0 - .14) / .14, 2)) * .75 + Math.exp(-Math.pow((u0 - .58) / .18, 2)) * .62;
+  // (each bump measured the short way round the cycle: read straight off u0 the first one was cut off where the cycle wraps,
+  //  and the body jumped a fiftieth of its length once a stride)
+  // The gallop's rise and fall follows its footfalls (fronts down 0 .. .54, hinds .5 .. 1): the body sinks onto the fronts,
+  // sinks less onto the hinds, and is highest as the hinds throw it forward. (Before, the bumps sat at .14 and .58.)
+  const gd1 = u0 - .24 - Math.round(u0 - .24), gd2 = u0 - .74 - Math.round(u0 - .74), gd3 = u0 - .96 - Math.round(u0 - .96);
+  const gallDrop = -Math.exp(-(gd1 * gd1) / (.14 * .14)) * .62 - Math.exp(-(gd2 * gd2) / (.13 * .13)) * .34 + Math.exp(-(gd3 * gd3) / (.11 * .11)) * .52;
+  // the back's bend, + gathered (the fronts about to leave, the hinds swinging in under the belly), - stretched (the hinds pushing off, the fronts reaching)
+  const gather = Math.cos(ph - TAU * .45) * st.spineFlex * gallop;
   const idleB = Math.sin(vt * 2.8 + (opts.seed || 0)) * (1 - move * .65);
   const pelvY = ((dropWave - .12) * st.bob * trot + (gallDrop - .12) * st.bob * 1.15 * gallop) + idleB * .008 + cast * .04;
   const latShift = Math.sin(ph - .28) * (st.shiftX || .018) * (trot + .35 * gallop);
   const surgeZ = Math.cos(ph * 2 - 1.15) * (isHeavyBody ? .010 : .018) * wt * move;
   const bank = opts.phys ? opts.phys.bank * (isHeavyBody ? .40 : .85) : 0;
   const pelvRoll = (Math.sin(ph - .34) * st.roll * (trot + .45 * gallop)) + bank;
-  const pelvPitch = (-Math.sin(ph - .25) * st.spineFlex * .50 * gallop) + Math.max(0, -dropWave) * (isHeavyBody ? .025 : .05) * wt * trot - cast * .22 + lunge * .14;
+  // (the pelvis tucks under as the back gathers and tips forward as it stretches; before, the whole body pitched nose up over its planted fronts)
+  const pelvPitch = (-gather * .30) + Math.max(0, -dropWave) * (isHeavyBody ? .025 : .05) * wt * trot - cast * .22 + lunge * .14;
   const yawK = isHeavyBody ? .028 : .075;
   const pelvYaw = -Math.cos(ph - .12) * yawK * trot;
 
-  bSetO(BEAST_QB.pelvis, latShift, pelvY, surgeZ);
+  // (the running body rides a little lower, legs bent, so they have the reach for the stride)
+  // (the gathered back's pitch turns about the body's middle, not the hips: the hips rise by what the pitch would have sunk the chest)
+  bSetO(BEAST_QB.pelvis, latShift, pelvY - Q.crouch * move + gather * .30 * Q.lever, surgeZ);
   bSetR(BEAST_QB.pelvis, pelvPitch, pelvYaw, pelvRoll);
 
   // 2. Clean Traveling Wave Up Spine -> Chest -> Neck -> Head (solid ribcage on heavy beasts!)
   const breath = Math.sin(vt * 3.0 + (opts.seed || 0)) * .022;
-  const spFlex = Math.cos(ph - .42) * st.spineFlex * gallop;
+  const spFlex = gather * .50;
   const spNod  = Math.max(0, -Math.sin(ph * 2 - 2.75)) * (isHeavyBody ? .024 : .055) * wt * trot;
   const spRoll = -Math.sin(ph - .62) * st.roll * .52 * (trot + .4 * gallop);
   const spYaw  =  Math.cos(ph - .45) * yawK * 1.05 * trot;
   bSetR(BEAST_QB.spine, spFlex + spNod + breath - cast * .15 + lunge * .16, spYaw, spRoll);
 
-  const chFlex = Math.cos(ph - .82) * st.spineFlex * .85 * gallop;
+  const chFlex = gather * .40;
   const chNod  = Math.max(0, -Math.sin(ph * 2 - 3.08)) * (isHeavyBody ? .022 : .050) * wt * trot;
   const chRoll = -Math.sin(ph - .92) * st.roll * .45 * (trot + .35 * gallop);
   const chYaw  =  Math.cos(ph - .76) * yawK * 1.10 * trot;
   bSetR(BEAST_QB.chest, chFlex + chNod + breath - cast * .18, chYaw, chRoll);
 
   // Neck & Head counter-stabilize gaze onto target with delayed weighted nod!
-  const hdNod = Math.sin(ph * 2 - 3.35) * (isHeavyBody ? .028 : .050) * wt * trot - Math.cos(ph - 1.12) * st.spineFlex * .55 * gallop;
+  const hdNod = Math.sin(ph * 2 - 3.35) * (isHeavyBody ? .028 : .050) * wt * trot - gather * .34;
   const hdStabY = -(pelvYaw + spYaw + chYaw) * .72;
   const hdStabZ = -(pelvRoll + spRoll + chRoll) * .68;
   bSetR(BEAST_QB.neck, -spFlex * .55 - spNod * .5 - cast * .32 + lunge * .22 + (dizzy ? Math.sin(vt * 7.5) * .18 : 0), hdStabY * .45, hdStabZ * .45);
@@ -114688,36 +114949,35 @@ function poseQuadLive(mesh, type, st, ph, dt, opts) {
   bSetR(BEAST_QB.earL, earPin, -.12, -.08);
   bSetR(BEAST_QB.earR, earPin,  .12,  .08);
 
-  // 3. Articulated Front & Hind Legs with Shoulder-Blade Heave!
-  const shHeaveL = Math.max(0, stFL) * .09 * wt;
-  const shHeaveR = Math.max(0, stFR) * .09 * wt;
-  const castFront = cast * (st.kind === 'heavy' ? .52 : .24);
-  bSetR(BEAST_QB.fShL, fUpL * .18 - shHeaveL - castFront * .38, 0, .03 + shHeaveL * .5);
-  bSetR(BEAST_QB.fUpL, fUpL * .84 - castFront * .85, 0, 0);
-  bSetR(BEAST_QB.fLoL, fLoL + castFront * .55, 0, 0);
-  bSetR(BEAST_QB.fPawL, fPawL, 0, 0);
-
-  bSetR(BEAST_QB.fShR, fUpR * .18 - shHeaveR - castFront * .38, 0, -.03 - shHeaveR * .5);
-  bSetR(BEAST_QB.fUpR, fUpR * .84 - castFront * .85, 0, 0);
-  bSetR(BEAST_QB.fLoR, fLoR + castFront * .55, 0, 0);
-  bSetR(BEAST_QB.fPawR, fPawR, 0, 0);
-
-  bSetR(BEAST_QB.hThL, hThL, 0, .025); bSetR(BEAST_QB.hShL, hShL * .88, 0, 0); bSetR(BEAST_QB.hPawL, hPawL, 0, 0);
-  bSetR(BEAST_QB.hThR, hThR, 0, -.025); bSetR(BEAST_QB.hShR, hShR * .88, 0, 0); bSetR(BEAST_QB.hPawR, hPawR, 0, 0);
-
   // Flowing counterbalance tail wave!
   bSetR(BEAST_QB.tail1, -.14 * gallop + Math.cos(ph - .9) * .26 * gallop, Math.sin(ph - .8) * .28 * move, 0);
   bSetR(BEAST_QB.tail2, Math.cos(ph - 1.5) * .34 * gallop, Math.sin(ph - 1.4) * .36 * move, 0);
 
+  // the springs (footfalls, a hit's flinch, the muscles) move the trunk too: before the legs, which are then solved under it
   if (opts.phys) {
-    stepBeastPhys(opts.phys, dt, {
-      rig: 'quad', ph, speed: move * speed, yaw: opts.yaw, hit, relHit: opts.relHit, cast, lunge,
-      musc: st.musc, sac: 1, weight: wt, dead: false, slam: 0,
-      flex1: .22 + stFL * .95 + gallop * .38, flex2: .22 + stFR * .95 + gallop * .38,
-      flexH1: .20 + stHL * .95 + gallop * .45, flexH2: .20 + stHR * .95 + gallop * .45,
-      strikeA, strikeB, strikeC, strikeD, creep: opts.creep,
-    });
+    const o = _bPhysOpts;
+    o.rig = 'quad'; o.ph = ph; o.speed = move * speed; o.yaw = opts.yaw; o.hit = hit; o.relHit = opts.relHit; o.cast = cast; o.lunge = lunge;
+    o.musc = st.musc; o.sac = 1; o.weight = wt; o.dead = false; o.slam = 0;
+    o.flex1 = .22 + stFL * .95 + gallop * .38; o.flex2 = .22 + stFR * .95 + gallop * .38;
+    o.flexH1 = .20 + stHL * .95 + gallop * .45; o.flexH2 = .20 + stHR * .95 + gallop * .45;
+    o.strikeA = strikeA; o.strikeB = strikeB; o.strikeC = strikeC; o.strikeD = strikeD; o.downThrust = 0; o.creep = opts.creep;
+    stepBeastPhys(opts.phys, dt, o);
     applyBeastMusclePose('quad', opts.phys, st, false);
+  }
+
+  // 3. The legs: shoulder blades rock with the stride, then each leg is solved so its toe is where the stride puts it
+  const castFront = cast * (st.kind === 'heavy' ? .52 : .24);
+  _bFKOne(mesh, BEAST_QB.pelvis); _bFKOne(mesh, BEAST_QB.spine); _bFKOne(mesh, BEAST_QB.chest);
+  for (let k = 0; k < 4; k++) {
+    const L = Q.legs[k], t = _qToe[k], sg = (k & 1) ? -1 : 1;
+    if (L.front) {
+      const heave = t[2] * .09 * wt * move;
+      bSetR(L.par, -(t[0] / Q.S) * .30 * move - heave - castFront * .38, 0, sg * (.03 + heave * .5));
+      _bFKOne(mesh, L.par);
+    }
+    _qPlanted = t[1] === 0;
+    _quadLegIK(mesh, L, L.tx, L.gy + t[1] * move, L.tz + (L.zc - L.tz + t[0]) * move, t[3] * move);
+    if (L.front && castFront > 0) { bAddR(L.up, -castFront * .85, 0, 0); bAddR(L.lo, castFront * .55, 0, 0); }
   }
 }
 
@@ -114818,7 +115078,6 @@ function poseCrawlerLive(mesh, type, st, ph, dt, opts) {
   const wt = st.weight || 1;
   clearBeastPose();
 
-  const pairs = (mesh.meta && mesh.meta.pairs) || [1, 2, 4];
   const isSpider = st.kind === 'spider' || st.kind === 'drider';
   const isDrider = st.kind === 'drider';
   const isBeetle = !isSpider;
@@ -114867,61 +115126,27 @@ function poseCrawlerLive(mesh, type, st, ph, dt, opts) {
     }
   }
 
-  // 4. 4-Phase Grounded Arthropod Legs (Alternating Tripod / Tetrapod with front-to-back metachronal wave!)
-  const slotBones = {
-    1: [BEAST_CB.L1f, BEAST_CB.L1t, BEAST_CB.R1f, BEAST_CB.R1t],
-    2: [BEAST_CB.L2f, BEAST_CB.L2t, BEAST_CB.R2f, BEAST_CB.R2t],
-    3: [BEAST_CB.L3f, BEAST_CB.L3t, BEAST_CB.R3f, BEAST_CB.R3t],
-    4: [BEAST_CB.L4f, BEAST_CB.L4t, BEAST_CB.R4f, BEAST_CB.R4t],
-  };
-
+  // 4. The legs (alternating tripods or fours, a small wave running back along each side): every tip is carried straight
+  //    back along the ground at the ground's pace while it is down, lifted over and set down ahead; the leg is solved to it
+  const C = _crawlGait(mesh, st), legs = C.legs;
+  _bFKOne(mesh, BEAST_CB.thorax);
   let flexL = 0, flexR = 0;
-  const legGeom = _getCrawlerLegGeom(mesh);
-  const ikTmp = [0, 0];
-  for (let pi = 0; pi < pairs.length; pi++) {
-    const slot = pairs[pi];
-    const [Lf, Lt, Rf, Rt] = slotBones[slot];
-    const grp = (pi & 1) ? .5 : 0;
-    const wave = pi * (isBeetle ? .035 : .05);
-    const uL = _bWrap(uA + grp + wave);
-    const uR = _bWrap(uA + (grp ? 0 : .5) + wave);
-    const frontRear = (slot === 1 && isSpider) ? cast * .26 : 0;
-
-    const lg = legGeom[String(slot)];
-    const ux = lg ? lg.ux : 1, uz = lg ? lg.uz : 0;
-    const angComp = Math.min(1.32, 1 / Math.max(.68, Math.abs(ux)));
-    const slotSwing = st.swing * angComp * move;
-    const stepH = (isSpider ? .155 : .105) * (st.lift / .54) * move;
-
-    _evalCrawlerLeg(uL, slotSwing, stepH, _qLegTmp);
-    if (lg) {
-      _solveCrawlerLegIK(lg, _qLegTmp[1] + frontRear, _qLegTmp[2] + frontRear * .25, ikTmp);
-      bSetR(Lf, -uz * ikTmp[0], -_qLegTmp[0], ux * ikTmp[0]);
-      bSetR(Lt, -uz * ikTmp[1], 0, ux * ikTmp[1]);
-    } else {
-      bSetR(Lf, 0, -_qLegTmp[0], _qLegTmp[1] * 2.5);
-    }
-    flexL += _qLegTmp[3] * .45;
-
-    _evalCrawlerLeg(uR, slotSwing, stepH, _qLegTmp);
-    if (lg) {
-      _solveCrawlerLegIK(lg, _qLegTmp[1] + frontRear, _qLegTmp[2] + frontRear * .25, ikTmp);
-      bSetR(Rf, -uz * ikTmp[0], _qLegTmp[0], -ux * ikTmp[0]);
-      bSetR(Rt, -uz * ikTmp[1], 0, -ux * ikTmp[1]);
-    } else {
-      bSetR(Rf, 0, _qLegTmp[0], -_qLegTmp[1] * 2.5);
-    }
-    flexR += _qLegTmp[3] * .45;
+  for (let i = 0; i < legs.length; i++) {
+    const L = legs[i];
+    _evalToe(_bWrap(uA + L.off), CRAWL_STANCE, C.S, C.lift, 0);
+    const rear = (L.slot === 1 && isSpider) ? cast * .26 : 0;      // (a spider rears its front pair as it casts)
+    _crawlLegIK(mesh, L, L.fx, L.fy + _gS[1] * move + rear, L.fz + _gS[0] * move);
+    if (L.right) flexR += _gS[2] * .45; else flexL += _gS[2] * .45;
   }
 
   if (opts.phys) {
-    stepBeastPhys(opts.phys, dt, {
-      rig: 'crawler', ph, speed: move * speed, yaw: opts.yaw, hit, relHit: opts.relHit, cast, lunge,
-      musc: st.musc, sac: st.sac || 1, weight: wt, dead: false, slam: 0,
-      flex1: .22 + Math.abs(Math.sin(ph)) * .62, flex2: .22 + Math.abs(Math.cos(ph)) * .62,
-      flexH1: flexL, flexH2: flexR,
-      strikeA, strikeB, creep: opts.creep,
-    });
+    const o = _bPhysOpts;
+    o.rig = 'crawler'; o.ph = ph; o.speed = move * speed; o.yaw = opts.yaw; o.hit = hit; o.relHit = opts.relHit; o.cast = cast; o.lunge = lunge;
+    o.musc = st.musc; o.sac = st.sac || 1; o.weight = wt; o.dead = false; o.slam = 0;
+    o.flex1 = .22 + Math.abs(Math.sin(ph)) * .62; o.flex2 = .22 + Math.abs(Math.cos(ph)) * .62;
+    o.flexH1 = flexL; o.flexH2 = flexR;
+    o.strikeA = strikeA; o.strikeB = strikeB; o.strikeC = false; o.strikeD = false; o.downThrust = 0; o.creep = opts.creep;
+    stepBeastPhys(opts.phys, dt, o);
     applyBeastMusclePose('crawler', opts.phys, st, false);
   }
 }
@@ -114942,6 +115167,7 @@ function _bEnsureState(c) {
   return st;
 }
 
+const _bLiveOpts = { move: 0, speed: 0, yaw: 0, cast: 0, gallop: null, legOff: null, lunge: 0, hit: 0, relHit: 0, dizzy: 0, enraged: 0, seed: 0, phys: null, creep: null };
 function drawBeastLive(defaultType, baseMat, phIn, o) {
   const c = o && o.c;
   const type = (c && c.type) || defaultType;
@@ -114950,7 +115176,7 @@ function drawBeastLive(defaultType, baseMat, phIn, o) {
   if (!mesh) return;
   const stDef = BEAST_STYLE[id] || BEAST_STYLE.wolf;
 
-  let st = null, dt = 0, yaw = 0, ph = phIn, move = 0, realSpd = 0;
+  let st = null, dt = 0, yaw = 0, ph = phIn, move = 0, realSpd = 0, cyc = 0;
   if (c) {
     st = _bEnsureState(c);
     dt = Math.min(.05, Math.max(0, vt - st.lastVt));
@@ -114970,9 +115196,17 @@ function drawBeastLive(defaultType, baseMat, phIn, o) {
         const hz = (stDef.wingHz || 1.85) * (.72 + .34 * clamp(st.spd / Math.max(.5, c.def ? c.def.spd : 1), .3, 1.8));
         st.ph += TAU * hz * dt;
       } else {
-        const gallStretch = (stDef.gait === 'canine') ? (1 + .26 * clamp((st.spd - .82) / .82, 0, 1)) : 1;
-        const strideWorld = (stDef.strideK || .75) * worldSc * gallStretch;
-        st.ph += (dist / Math.max(.22, strideWorld)) * TAU;
+        // the phase is the ground covered, in cycles: a cycle's length is what the gait's planted feet sweep (measured from
+        // the body's own legs, _quadGait / _crawlGait), so the feet hold the road at any pace, slowed or hasted.
+        // (Before: a cycle was a set length a kind, strideK, that the legs' swing did not match: a wolf's planted foot slid half its body's length.)
+        if (mesh.rig === 'quad') {
+          // (how much of a gallop it is follows the pace over about a second: the gait does not snap as a slow lands)
+          const gT = _quadGallop(stDef, st.spd);
+          st.gal = st.gal == null ? gT : st.gal + (gT - st.gal) * Math.min(1, dt * 1.2);
+          cyc = _quadCycle(_quadGait(mesh, stDef, st.spd), st.gal);
+        }
+        else cyc = _crawlCycle(_crawlGait(mesh, stDef));
+        st.ph += (dist / Math.max(.05, cyc * worldSc)) * TAU;
       }
     }
     ph = st.ph;
@@ -114980,7 +115214,12 @@ function drawBeastLive(defaultType, baseMat, phIn, o) {
     const frozen = c.stunT > 0 && c.frostT > 0;
     const rooted = c.rootT > G.time;
     const baseSpd = Math.max(.4, c.def ? c.def.spd : 1);
-    move = frozen ? 0 : rooted ? .18 : (mesh.rig === 'flyer' ? 1 : clamp(realSpd / (baseSpd * .55), 0, 1));
+    // (the stride keeps its full length down to a fifth of the beast's pace: shortened under a slow, as it was from 55%, the
+    //  feet no longer covered the ground the phase was counted on. The change of state itself is eased, a quarter second.)
+    const mvT = frozen ? 0 : rooted ? .18 : (mesh.rig === 'flyer' ? 1 : clamp(realSpd / (baseSpd * .2), 0, 1));
+    if (st.mv == null) st.mv = mvT;
+    st.mv += (mvT - st.mv) * Math.min(1, dt * 9);
+    move = st.mv;
   } else {
     move = 1; realSpd = (CREEPS[id] && CREEPS[id].spd) || 1;
   }
@@ -114990,16 +115229,17 @@ function drawBeastLive(defaultType, baseMat, phIn, o) {
   const relHit = c && c.hdx != null ? Math.atan2(c.hdx, c.hdz) - yaw : Math.PI;
   const cast = (o && o.cast) || 0;
 
-  const opts = {
-    move, speed: realSpd, yaw, cast,
-    lunge: c ? (c.lunge || 0) : 0,
-    hit: c ? (c.hit || 0) : 0,
-    relHit, dizzy: dizzy ? 1 : 0,
-    enraged: c && (c.rageT > 0 || c.enraged) ? 1 : 0,
-    seed: c ? c.anim : 0,
-    phys: st ? st.phys : null,
-    creep: c,
-  };
+  const opts = _bLiveOpts;      // (one for every beast: nothing is made a draw)
+  opts.move = move; opts.speed = realSpd; opts.yaw = yaw; opts.cast = cast;
+  opts.gallop = st && st.gal != null ? st.gal : null;
+  opts.legOff = st && mesh.rig === 'quad' ? (st.legOff || (st.legOff = [-1, 0, 0])) : null;
+  opts.lunge = c ? (c.lunge || 0) : 0;
+  opts.hit = c ? (c.hit || 0) : 0;
+  opts.relHit = relHit; opts.dizzy = dizzy ? 1 : 0;
+  opts.enraged = c && (c.rageT > 0 || c.enraged) ? 1 : 0;
+  opts.seed = c ? c.anim : 0;
+  opts.phys = st ? st.phys : null;
+  opts.creep = c;
 
   if (mesh.rig === 'quad') poseQuadLive(mesh, id, stDef, ph, dt, opts);
   else if (mesh.rig === 'flyer') poseFlyerLive(mesh, id, stDef, ph, dt, opts);
