@@ -1,4 +1,4 @@
-const BUILD_TAG = '884d641a+@2026-12-10';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'fd79474f+@2026-12-10';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -1326,6 +1326,72 @@ const talReqs = t => t.reqs || (t.req ? [t.req] : []);
 function talReqMet(type, picks, t) { return talReqs(t).every(([r, c]) => { const q = talAt(type, r, c); return !q || talRankOf(picks, q.id) >= q.max; }); }
 // 'maxed' | 'partial' (some ranks and can take more) | 'avail' (open, none yet) | 'req' (arrow talent not maxed) | 'locked' (row not open)
 // every row is a choice of two: returns the talent in talent i's row that rules it out, if any
+// Per-unit point cap (force runs) & mutually exclusive round Spell nodes (prunes locked spell chains cleanly in-place)
+const TAL_UNIT_CAP = 15;
+const talNeedOf = (type, t) => (t && t.need != null ? t.need : (talTierOf(type)[t ? t.r : 0] || 0));
+function talTreeCap(type) {
+  const f = typeof oldRules === 'function' ? !oldRules() : !!(typeof G !== 'undefined' && G && G.force && !G.vs);
+  const tl = typeof TALENTS !== 'undefined' && TALENTS[type];
+  return f && tl && !tl.noCap ? (tl.capPts || TAL_UNIT_CAP) : 0;
+}
+function talAtCap(type, picks) { const cap = talTreeCap(type); return cap > 0 && talSpent(picks) >= cap; }
+function talSpellChosen(type, picks) {
+  const f = typeof oldRules === 'function' ? !oldRules() : !!(typeof G !== 'undefined' && G && G.force && !G.vs);
+  const tl = f && typeof TALENTS !== 'undefined' && TALENTS[type];
+  if (!tl) return null;
+  for (const q of tl.list) if (q.spell && talRankOf(picks, q.id) > 0) return q;
+  return null;
+}
+// round Spell nodes in this tree that talent t specifically depends on (itself, arrow ancestors, or dedicated t.sp targets)
+function talSpellDeps(type, t, seen) {
+  const tl = typeof TALENTS !== 'undefined' && TALENTS[type];
+  if (!tl || !t) return [];
+  if (t.spell) return [t];
+  seen = seen || {};
+  if (seen[t.id]) return [];
+  seen[t.id] = 1;
+  const out = [], add = q => { if (q && !out.includes(q)) out.push(q); };
+  for (const [r, c] of talReqs(t)) { const q = talAt(type, r, c); if (q) for (const s of talSpellDeps(type, q, seen)) add(s); }
+  if (!out.length && !t.noSpellLock) {
+    if (t.spellLock) {
+      const s = tl.list.find(q => q.spell === t.spellLock);
+      if (s) add(s);
+    } else if (t.tag === 'Spell' && typeof t.sp === 'function') {
+      let entries = [];
+      try { entries = [].concat(t.sp(t.max || 1)).filter(e => e && e.ab); } catch (e) { entries = []; }
+      if (entries.length) {
+        const abIds = [...new Set(entries.map(e => e.ab))];
+        const nodes = abIds.map(id => tl.list.find(q => q.spell === id)).filter(Boolean);
+        if (nodes.length === abIds.length) for (const s of nodes) add(s);
+      }
+    }
+  }
+  return out;
+}
+// returns the chosen round Spell node that rules out talent i (another spell or its dedicated chain/upgrades), or null
+function talSpellTaken(type, picks, i) {
+  const tl = typeof TALENTS !== 'undefined' && TALENTS[type], t = tl && tl.list[i];
+  if (!t || talRankOf(picks, i) > 0) return null;
+  const ch = talSpellChosen(type, picks);
+  if (!ch) return null;
+  const deps = talSpellDeps(type, t);
+  return deps.length && !deps.some(s => s.id === ch.id) ? ch : null;
+}
+// returns a round Spell node that talent t requires before it can be learned (when no spell is locked out yet)
+function talSpellNeed(type, picks, t) {
+  const f = typeof oldRules === 'function' ? !oldRules() : !!(typeof G !== 'undefined' && G && G.force && !G.vs);
+  const tl = f && typeof TALENTS !== 'undefined' && TALENTS[type];
+  if (!tl || !t || t.spell) return null;
+  if (tl.forgeTrack && !talSpellChosen(type, picks)) return { id: -1, name: 'a Signature Spell' };
+  const deps = talSpellDeps(type, t);
+  return deps.length === 1 && talRankOf(picks, deps[0].id) <= 0 ? deps[0] : null;
+}
+// mutually exclusive fork choice within a tier (t.fork: shared group id): returns the chosen rival node, or null
+function talForkTaken(type, picks, i) {
+  const tl = typeof TALENTS !== 'undefined' && TALENTS[type], t = tl && tl.list[i];
+  if (!t || !t.fork || talRankOf(picks, i) > 0) return null;
+  return tl.list.find(q => q.id !== t.id && q.fork === t.fork && talRankOf(picks, q.id) > 0) || null;
+}
 // a tree takes one capstone (Omniscience: two): returns the capstone that rules talent i out, if any
 function talCapTaken(type, picks, i) {
   const tl = TALENTS[type], t = tl.list[i];
@@ -1336,11 +1402,12 @@ function talCapTaken(type, picks, i) {
 function talNodeState(type, picks, i) {
   const t = TALENTS[type].list[i], n = talRankOf(picks, i);
   if (n >= t.max) return 'maxed';
-  if (n) return 'partial';
   if (tomeHas(type, i)) return 'maxed';   // learned from a Tome of Mastery
-  if (talCapTaken(type, picks, i)) return 'excl';
-  if (!talRowOpen(t.r, type, picks) || (typeof schoolOpen === 'function' && !schoolOpen(type))) return 'locked';
-  if (!talReqMet(type, picks, t)) return 'req';
+  if (talSpellTaken(type, picks, i) || talForkTaken(type, picks, i) || talCapTaken(type, picks, i)) return 'excl';
+  if (talAtCap(type, picks)) return n ? 'open' : 'locked';
+  if (n) return 'partial';
+  if (talTierPts(picks) < talNeedOf(type, t) || (typeof schoolOpen === 'function' && !schoolOpen(type))) return 'locked';
+  if (talSpellNeed(type, picks, t) || !talReqMet(type, picks, t)) return 'req';
   return 'avail';
 }
 // the Champion's talents open with the Champion itself (player level CHAMP_LEVEL in a force run, or once one stands on the field)
@@ -1353,7 +1420,7 @@ function champTalLocked(type) {
 }
 function talCanLearn(type, picks, i) {
   const t = TALENTS[type].list[i];
-  return !!t && !champTalLocked(type) && !tomeHas(type, i) && talRankOf(picks, i) < t.max && talRowOpen(t.r, type, picks) && talReqMet(type, picks, t) && !talCapTaken(type, picks, i) && !(t.spell && oldRules());   // (a force's spell talents: force runs only)
+  return !!t && !champTalLocked(type) && !tomeHas(type, i) && !talAtCap(type, picks) && talRankOf(picks, i) < t.max && talTierPts(picks) >= talNeedOf(type, t) && !talSpellNeed(type, picks, t) && talReqMet(type, picks, t) && !talSpellTaken(type, picks, i) && !talForkTaken(type, picks, i) && !talCapTaken(type, picks, i) && !(t.spell && oldRules());   // (a force's spell talents: force runs only)
 }
 // tier stats with the learned talents applied (picks defaults to the current run's choices)
 function talentStats(type, tier, picks, spec) {
@@ -1634,13 +1701,13 @@ function describeWave(n) {
 /* ---- Pathing: Dijkstra flow field from the gate, 8-way, no corner cutting ---- */
 function passable(blk, i, j, di, dj) {
   const ni = i + di, nj = j + dj;
-  if (!inGrid(ni, nj) || blk[idx(ni, nj)]) return false;
-  if (di && dj && (blk[idx(i + di, j)] || blk[idx(i, j + dj)])) return false;
+  if (!inGrid(ni, nj) || blk[idx(ni, nj)] || rockAt(idx(ni, nj))) return false;   // (rockAt: a map's rocks and trunks in the grid, solids.js)
+  if (di && dj && (blk[idx(i + di, j)] || blk[idx(i, j + dj)] || rockAt(idx(i + di, j)) || rockAt(idx(i, j + dj)))) return false;
   return true;
 }
 function flowField(blk) {
   const dist = new Float64Array(N).fill(Infinity), done = new Uint8Array(N);
-  for (const i of exitCols()) { const k = idx(i, ROWS - 1); if (!blk[k]) dist[k] = 0; }
+  for (const i of exitCols()) { const k = idx(i, ROWS - 1); if (!blk[k] && !rockAt(k)) dist[k] = 0; }
   for (;;) {
     let k = -1, b = Infinity;
     for (let n = 0; n < N; n++) if (!done[n] && dist[n] < b) { b = dist[n]; k = n; }
@@ -1941,6 +2008,7 @@ function canBuild(i, j) {
   if (!inGrid(i, j)) return { ok: false, msg: 'Build inside the field.' };
   const k = idx(i, j);
   if (resAt(k)) return { ok: false, msg: 'The road must stay clear.' };
+  if (rockAt(k)) return { ok: false, msg: 'A rock is in the way.' };   // (a map's rocks and trunks in the grid: solids.js)
   if (G.blk[k] || G.tAt[k]) return { ok: false, msg: 'Something is already built there.' };
   return canBlock(i, j);
 }
@@ -2396,6 +2464,7 @@ function update(dt) {
   if (G.sendQ && G.sendQ.length) { for (const s of G.sendQ) s.t -= dt; while (G.sendQ.length && G.sendQ[0].t <= 0) { const c = spawn(G.sendQ.shift()); c.sent = 1; } }   // Tower Wars: minions the other keep sent
   if (G.state === 'demo') { G.demoT -= dt; if (G.demoT <= 0) { demoSpawn(); G.demoT = R(.7, 1.5); } }
   updateCreeps(dt);
+  solidsResolve();   // no foe walks through a map's rocks and trunks (solids.js)
   updateDrops(dt);
   if (G.state === 'play') updateAge(dt);
   if (G.state === 'play' && G.lore && typeof loreTick === 'function') loreTick(dt);   // a study under way at the keep (abilities.js)
@@ -2409,6 +2478,7 @@ function update(dt) {
   updateProjs(dt);
   updateEProjs(dt);
   updateFx(dt);
+  solidsResolve();   // (and none is left inside one by a shove, a pull or a knock-back this frame)
   if (G.state === 'play' && G.phase === 'wave' && !G.spawnQ.length && !(G.creeps.length && (!G.camps || G.creeps.some(c => !c.camp)))) waveCleared();   // (Tower Wars: a camp's guardians beside the maze are not the wave's)
 }
 
@@ -5132,13 +5202,13 @@ function impact(p) {
       if (tg) {
         const d = p.dir || [0, 0, 1], l = Math.hypot(d[0], d[2]) || 1, amt = st.dmg * pow;
         hurt(tg, amt, 'phys', src, false, [d[0] / l * .12 * pow, d[2] / l * .12 * pow]); onHit(tg, st, src, amt);
-        if (typeof onGnollArrow === 'function') onGnollArrow(tg, p, src, amt);
         if (!tg.dead && fusOn('huntvenom')) dose(tg, { poison: 3 + 3 * (src.tier || 0), poisonT: 3, caps: {} }, src);
         if (!tg.dead) tagged('rx', () => arrowFus(tg, src, amt));
         if (st.nthStun && pow >= (st.nthM || 9)) stun(tg, st.nthStun);
         if (src && src.def && src.def.unit && typeof groveArrow === 'function') groveArrow(p, tg, st, src, amt, pow);
         if (src && src.def && src.def.force && typeof forceHook === 'function') dsAs('proc', () => forceHook('impact', p, tg, st, src, amt, pow));   // the Grove's archers: snares, pins, flyers dragged down, kestrel arrows (forces.js)
         if (bleeds(tg)) { fxBlood(tg, d[0], d[2], (tg.dead ? 1 : .5) * (p.rain ? .5 : 1) + .15 * lv); }
+        if (typeof onGnollArrow === 'function') onGnollArrow(tg, p, src, amt);
         if (pow > 1) fxSpark(p.x, p.z, p.h, '#ffe08a', 12);
         if (tg.dead && st.pw && st.pw.quiver && (p.qn || 0) < 12) {   // Windrunner's Quiver: a killing arrow flies on
           const hit = p.qhit || new Set(); hit.add(tg);
@@ -5767,6 +5837,218 @@ const SIEGE_SAY_F = {
   ogre: 'This ogre ignores your maze and smashes the units in its way. This first one hits softly; later ogres hit hard.',
 };
 
+/* The solid objects of the Ember-rendered maps: rocks, tree trunks and props the foes walk round (src/solids.js).
+   Written by tools/embersolids.mjs from the maps' Ember files: do not edit by hand, run it again when a map changes.
+   <map id>: [[x, y, r, kind, name]] - x columns from the grid's left edge, y rows from its far edge, r the footprint
+   radius, all in cells; kind rock | trunk | prop. */
+const EMBER_SOLIDS = {
+  snowpass: [
+    [-5.257,-2.458,0.194,"trunk","tf-snow-spruce-tall 1 (imported-tf-snow-spruce-tall)"],
+    [-3.69,-0.197,0.129,"trunk","tf-snow-fir-mid 2 (imported-tf-snow-fir-mid)"],
+    [16.225,-1.78,0.176,"trunk","tf-snow-spruce-tall 3 (imported-tf-snow-spruce-tall)"],
+    [16.893,0.091,0.155,"trunk","tf-snow-fir-mid 4 (imported-tf-snow-fir-mid)"],
+    [14.737,-3.183,0.11,"trunk","tf-snow-fir-mid 5 (imported-tf-snow-fir-mid)"],
+    [-6.323,16.219,0.128,"trunk","tf-snow-fir-mid 7 (imported-tf-snow-fir-mid)"],
+    [-10.788,17.232,0.189,"trunk","tf-snow-spruce-tall 8 (imported-tf-snow-spruce-tall)"],
+    [13.072,3.862,0.132,"trunk","tf-snow-fir-mid 11 (imported-tf-snow-fir-mid)"],
+    [-17.841,16.274,0.153,"trunk","tf-snow-fir-mid 14 (imported-tf-snow-fir-mid)"],
+    [5.973,19.159,0.102,"trunk","tf-snow-fir-mid 15 (imported-tf-snow-fir-mid)"],
+    [15.999,-6.607,0.083,"trunk","tf-snow-stunted-lean-b 17 (imported-tf-snow-stunted-lean-b)"],
+    [-1.947,-9.956,0.101,"trunk","tf-snow-stunted-lean-b 18 (imported-tf-snow-stunted-lean-b)"],
+    [16.509,-10.538,0.123,"trunk","tf-snow-stunted-lean-b 21 (imported-tf-snow-stunted-lean-b)"],
+    [-10.414,-12.552,0.115,"trunk","tf-snow-stunted-lean-b 22 (imported-tf-snow-stunted-lean-b)"],
+    [-7.213,-13.207,0.092,"trunk","tf-snow-stunted-lean-b 24 (imported-tf-snow-stunted-lean-b)"],
+    [-0.865,-13.463,0.097,"trunk","tf-snow-stunted-lean-b 25 (imported-tf-snow-stunted-lean-b)"],
+    [-17.276,-5.791,0.687,"trunk","tf-snow-stunted-lean-a 26 (imported-tf-snow-stunted-lean-a)"],
+    [-18.892,-5.713,0.1,"trunk","tf-snow-stunted-lean-b 29 (imported-tf-snow-stunted-lean-b)"],
+    [20.203,-10.371,0.092,"trunk","tf-snow-stunted-lean-b 30 (imported-tf-snow-stunted-lean-b)"],
+    [-21.856,-6.938,0.718,"trunk","tf-snow-stunted-lean-a 31 (imported-tf-snow-stunted-lean-a)"],
+    [14.854,-10.234,0.103,"trunk","tf-snow-stunted-lean-b 34 (imported-tf-snow-stunted-lean-b)"],
+    [-4.648,-5.594,0.088,"trunk","tf-snow-stunted-lean-b 35 (imported-tf-snow-stunted-lean-b)"],
+    [-9.698,-11.994,0.525,"trunk","tf-snow-stunted-lean-a 36 (imported-tf-snow-stunted-lean-a)"],
+    [19.898,-10.14,0.116,"trunk","tf-snow-stunted-lean-b 37 (imported-tf-snow-stunted-lean-b)"],
+    [10.858,-12.286,0.08,"trunk","tf-snow-stunted-lean-b 38 (imported-tf-snow-stunted-lean-b)"],
+    [15.334,-7.044,0.768,"trunk","tf-snow-stunted-lean-a 39 (imported-tf-snow-stunted-lean-a)"],
+    [13.68,-12.459,0.511,"trunk","tf-snow-stunted-lean-a 41 (imported-tf-snow-stunted-lean-a)"],
+    [-21.345,-13.704,0.119,"trunk","tf-snow-stunted-lean-b 42 (imported-tf-snow-stunted-lean-b)"],
+    [32.503,3.254,0.071,"trunk","tf-snow-fir-mid 43 (imported-tf-snow-fir-mid)"],
+    [29.254,20.725,0.059,"trunk","tf-snow-fir-mid 44 (imported-tf-snow-fir-mid)"],
+    [-4.242,16.232,0.11,"trunk","tf-snow-stunted-lean-b 45 (imported-tf-snow-stunted-lean-b)"],
+    [1.301,20.367,0.053,"trunk","tf-snow-fir-mid 46 (imported-tf-snow-fir-mid)"],
+    [17.806,-1.596,0.051,"trunk","tf-snow-fir-mid 47 (imported-tf-snow-fir-mid)"],
+    [-3.785,18.303,0.058,"trunk","tf-snow-fir-mid 48 (imported-tf-snow-fir-mid)"],
+    [-4.07,20.078,0.106,"trunk","tf-snow-stunted-lean-b 49 (imported-tf-snow-stunted-lean-b)"],
+    [30.702,15.988,0.071,"trunk","tf-snow-stunted-lean-b 51 (imported-tf-snow-stunted-lean-b)"],
+    [11.981,6.739,0.065,"trunk","tf-snow-fir-mid 52 (imported-tf-snow-fir-mid)"],
+    [2.64,19.563,0.129,"trunk","tf-snow-stunted-lean-b 53 (imported-tf-snow-stunted-lean-b)"],
+    [-10.314,15.787,0.07,"trunk","tf-snow-stunted-lean-b 54 (imported-tf-snow-stunted-lean-b)"],
+    [-14.265,-1.661,0.081,"trunk","tf-snow-stunted-lean-b 55 (imported-tf-snow-stunted-lean-b)"],
+    [-23.132,19.919,0.092,"trunk","tf-snow-fir-mid 56 (imported-tf-snow-fir-mid)"],
+    [3.244,20.641,0.063,"trunk","tf-snow-fir-mid 57 (imported-tf-snow-fir-mid)"],
+    [10.189,-3.75,0.121,"trunk","tf-snow-stunted-lean-b 58 (imported-tf-snow-stunted-lean-b)"],
+    [-14.3,-1.542,0.058,"trunk","tf-snow-fir-mid 59 (imported-tf-snow-fir-mid)"],
+    [33.022,16.441,0.102,"trunk","tf-snow-stunted-lean-b 60 (imported-tf-snow-stunted-lean-b)"],
+    [26.132,22.058,0.083,"trunk","tf-snow-stunted-lean-b 61 (imported-tf-snow-stunted-lean-b)"],
+    [32.569,2.457,0.072,"trunk","tf-snow-stunted-lean-b 62 (imported-tf-snow-stunted-lean-b)"],
+    [-1.231,18.314,0.097,"trunk","tf-snow-fir-mid 63 (imported-tf-snow-fir-mid)"],
+    [-4.211,4.291,0.587,"rock","rb-charcoal-pebble-06 66 (imported-rb-charcoal-pebble-06)"],
+    [-5.055,0.891,0.379,"rock","rb-charcoal-pebble-06 67 (imported-rb-charcoal-pebble-06)"],
+    [-21.122,5.344,0.829,"rock","rb-fractured-01 69 (imported-rb-fractured-01)"],
+    [-21.357,13.702,0.66,"rock","rb-charcoal-pebble-06 70 (imported-rb-charcoal-pebble-06)"],
+    [-12.726,16.483,0.825,"rock","rb-charcoal-pebble-06 72 (imported-rb-charcoal-pebble-06)"],
+    [-4.553,12.003,0.472,"rock","rb-long-granite-02 73 (imported-rb-long-granite-02)"],
+    [-7.988,17.477,0.805,"rock","rb-angular-mid-05 74 (imported-rb-angular-mid-05)"],
+    [-25.752,2.787,0.45,"rock","rb-upright-03 75 (imported-rb-upright-03)"],
+    [-23.937,3.451,0.833,"rock","rb-fractured-01 76 (imported-rb-fractured-01)"],
+    [-13.604,1.211,0.365,"rock","rb-long-granite-02 77 (imported-rb-long-granite-02)"],
+    [36.005,3.986,0.619,"rock","rb-angular-mid-05 78 (imported-rb-angular-mid-05)"],
+    [11.935,11.119,0.811,"rock","rb-angular-mid-05 79 (imported-rb-angular-mid-05)"],
+    [11.755,2.069,0.484,"rock","rb-upright-03 80 (imported-rb-upright-03)"],
+    [40.052,2.359,1.141,"rock","rb-angular-mid-05 81 (imported-rb-angular-mid-05)"],
+    [12.753,10.048,0.504,"rock","rb-upright-03 82 (imported-rb-upright-03)"],
+    [1.592,17.136,0.691,"rock","rb-angular-mid-05 83 (imported-rb-angular-mid-05)"],
+    [7.24,-3.9,0.783,"rock","rb-upright-03 84 (imported-rb-upright-03)"],
+    [-0.091,-6.79,0.534,"rock","rb-fractured-01 85 (imported-rb-fractured-01)"],
+    [-8.315,2.509,0.244,"trunk","Tf Snow Spruce Tall_24890 (imported-tf-snow-spruce-tall)"],
+    [-1.664,-3.779,0.222,"trunk","Tf Snow Spruce Tall_21932 (imported-tf-snow-spruce-tall)"],
+    [12.081,-1.288,0.224,"trunk","Tf Snow Spruce Tall_44991 (imported-tf-snow-spruce-tall)"],
+    [-6.711,3.008,0.182,"trunk","Tf Snow Spruce Tall_55657 (imported-tf-snow-spruce-tall)"],
+    [-9.966,7.159,0.242,"trunk","Tf Snow Spruce Tall_71429 (imported-tf-snow-spruce-tall)"],
+    [25.278,7.844,0.268,"trunk","Tf Snow Spruce Tall_99598 (imported-tf-snow-spruce-tall)"],
+    [-2.53,13.983,1.013,"trunk","Tf Snow Stunted Lean A_11588 (imported-tf-snow-stunted-lean-a)"],
+    [2.75,-0.68,0.228,"prop","Sm Islandfirepost_81082 (imported-sm-islandfirepost)"],
+    [7.4,-0.7,0.232,"prop","Sm Islandfirepost_4744 (imported-sm-islandfirepost)"],
+  ],
+  riverside: [
+    [-22.937,-1.048,0.51,"trunk","Cliffwind_25210 (imported-cliffwind)"],
+    [-14.475,19.197,1.67,"trunk","Cliffwind Upland_29662 (imported-cliffwind-upland)"],
+    [17.719,9.812,1.822,"trunk","Cliffwind Upland_67233 (imported-cliffwind-upland)"],
+    [30.726,19.282,1.429,"trunk","Cliffwind Upland_20719 (imported-cliffwind-upland)"],
+    [-1.679,-9.806,1.614,"trunk","Cliffwind Upland_45398 (imported-cliffwind-upland)"],
+  ],
+  alpine: [
+    [0.533,-2.19,0.551,"trunk","Ridge Spruce(1)_9211 (imported-ridge-spruce-1)"],
+    [-14.185,-4.334,0.583,"trunk","Ridge Spruce(1)_52547 (imported-ridge-spruce-1)"],
+    [15.11,2.501,0.597,"trunk","Ridge Spruce(1)_67373 (imported-ridge-spruce-1)"],
+    [23.247,0.998,0.6,"trunk","Ridge Spruce(1)_83366 (imported-ridge-spruce-1)"],
+    [8.075,-8.442,0.583,"trunk","Ridge Spruce(1)_94760 (imported-ridge-spruce-1)"],
+    [22.604,12.379,0.663,"trunk","Forest Hemlock(1)_9691 (imported-forest-hemlock-1)"],
+    [-15.783,6.623,0.514,"trunk","Forest Hemlock(1)_18744 (imported-forest-hemlock-1)"],
+    [10.384,-1.588,0.532,"trunk","Forest Hemlock(1)_31341 (imported-forest-hemlock-1)"],
+    [2.662,-2.574,0.538,"trunk","Forest Hemlock(1)_48146 (imported-forest-hemlock-1)"],
+    [11.8,-3.837,0.316,"trunk","Forest Hemlock(1)_60857 (imported-forest-hemlock-1)"],
+    [27.809,4.654,0.505,"trunk","Ridge Spruce(1)_76016 (imported-ridge-spruce-1)"],
+    [-12.151,12.903,0.422,"trunk","Ridge Spruce(1)_95643 (imported-ridge-spruce-1)"],
+    [25.51,15.438,0.447,"trunk","Ridge Spruce(1)_13984 (imported-ridge-spruce-1)"],
+    [23,15.5,1.712,"rock","River Rock 02_33758 (river_rock_02)"],
+    [-1.6,-0.8,1.106,"rock","River Rock 08_79789 (river_rock_08)"],
+    [8.531,-1.004,0.993,"rock","Rb Fractured 01_24151 (imported-rb-fractured-01)"],
+    [12.75,4.9,1.28,"rock","Rr Rock 04_15864 (imported-rr-rock-04)"],
+    [-5,16.85,1.309,"rock","Rb Charcoal Pebble 06_96861 (imported-rb-charcoal-pebble-06)"],
+    [-2.994,-1.744,0.331,"trunk","Ridge Spruce 1_39848 (imported-ridge-spruce-1)"],
+    [-8.374,-4.845,0.374,"trunk","Ridge Spruce 1_49186 (imported-ridge-spruce-1)"],
+  ],
+};
+
+/* ================= SOLIDS: rocks, trunks and props the foes walk round =================
+   The owner, 7 Dec 2026 ("Both"): the rocks and tree trunks of an Ember map are solid. EMBER_SOLIDS (src/embersolids.js,
+   written by tools/embersolids.mjs from the maps' Ember files) gives each map's solid objects as footprint circles in the
+   game's cells.
+   - Inside the grid a solid blocks every cell whose centre it covers, and the cell it stands in: the road goes round it
+     (core.js passable reads rockAt), no unit is built there (canBuild) and the placement grid shows it (view.js
+     drawGridFx). Rocks that would seal the road leave the last cell open.
+   - Anywhere, the edges too, a walking foe is never inside one: after every move (game.js update) a foe pushed or walked
+     into a footprint ends on its edge, sliding round it the way it was going, so one heading straight at a rock goes round
+     it and on to where it was walking; a way-point that falls inside one moves out to its edge. Flyers pass over.
+   solidsSet(map, list) puts other solids in a map's place (the checks and probes; null restores the map's own). */
+const SOLID_FOOT = .2;   // a foe's own footprint radius, cells
+const SOLIDS_OVER = {};
+let SOLIDS_V = 0, _rocks = { key: null, mask: null, building: false };
+
+function solidsList(map) {
+  const L = SOLIDS_OVER[map] !== undefined ? SOLIDS_OVER[map] : (typeof EMBER_SOLIDS !== 'undefined' && EMBER_SOLIDS[map]) || null;
+  return L ? L.map(s => Array.isArray(s) ? { x: s[0], y: s[1], r: s[2], kind: s[3], name: s[4] } : s) : [];
+}
+function solidsSet(map, list) { if (list == null) delete SOLIDS_OVER[map]; else SOLIDS_OVER[map] = list; SOLIDS_V++; _solidsNow = null; }
+let _solidsNow = null;
+function solidsNow() {
+  const map = typeof G !== 'undefined' && G ? G.map : null;
+  if (!_solidsNow || _solidsNow.map !== map || _solidsNow.v !== SOLIDS_V) _solidsNow = { map, v: SOLIDS_V, list: solidsList(map) };
+  return _solidsNow.list;
+}
+
+/* The cells inside the grid a map's solids block, the road kept open: the cells are added one at a time, and one that
+   would leave no road from the spawn to the gate stays open. */
+function rockCells(list) {
+  const mask = new Uint8Array(N);
+  const want = [];
+  for (const s of list) {
+    const ci = Math.floor(s.x), cj = Math.floor(s.y);
+    for (let j = Math.floor(s.y - s.r); j <= Math.floor(s.y + s.r); j++) for (let i = Math.floor(s.x - s.r); i <= Math.floor(s.x + s.r); i++) {
+      if (!inGrid(i, j)) continue;
+      if ((i === ci && j === cj) || Math.hypot(i + .5 - s.x, j + .5 - s.y) < s.r) want.push(idx(i, j));
+    }
+  }
+  _rocks.building = true;
+  try {
+    for (const k of want) {
+      if (mask[k]) continue;
+      mask[k] = 1;
+      if (!isFinite(atSpawn(flowField(mask)))) mask[k] = 0;   // (this one would seal the road: it stays open)
+    }
+  } finally { _rocks.building = false; }
+  return mask;
+}
+/** Is cell k blocked by a solid of the map being played? */
+function rockAt(k) {
+  if (_rocks.building) return false;
+  const map = typeof G !== 'undefined' && G ? G.map : null, key = map + '|' + SOLIDS_V;
+  if (_rocks.key !== key) { const L = solidsList(map); _rocks.mask = L.length ? rockCells(L) : null; _rocks.key = key; }
+  return !!(_rocks.mask && _rocks.mask[k]);
+}
+
+/* Keep a walker (c.x, c.y), which was at (px, py) before this move, out of the solids: inside one it goes to the edge, and
+   when its move was (nearly) straight in, a step along the edge the way it leans (kept while it stays in contact, so it does
+   not dither), so it slides round instead of stopping. Returns whether it touched one. */
+function solidsPush(c, px, py, cr, list) {
+  let hit = false;
+  for (let pass = 0; pass < 3; pass++) {
+    let moved = false;
+    for (const s of list) {
+      const R = s.r + cr, dx = c.x - s.x, dy = c.y - s.y, d = Math.hypot(dx, dy);
+      if (d >= R) continue;
+      const nx = d > 1e-9 ? dx / d : (px - s.x) / (Math.hypot(px - s.x, py - s.y) || 1), ny = d > 1e-9 ? dy / d : (py - s.y) / (Math.hypot(px - s.x, py - s.y) || 1);
+      const mx = c.x - px, my = c.y - py, m = Math.hypot(mx, my), tan = mx * -ny + my * nx;
+      if (c._slide == null || !c._slideT) c._slide = tan < 0 ? -1 : 1;
+      c.x = s.x + nx * R; c.y = s.y + ny * R;
+      if (m > 1e-9 && Math.abs(tan) < .5 * m) {   // head-on: along the edge, then back onto it
+        c.x += -ny * c._slide * m; c.y += nx * c._slide * m;
+        const ex = c.x - s.x, ey = c.y - s.y, e = Math.hypot(ex, ey) || 1; c.x = s.x + ex / e * R; c.y = s.y + ey / e * R;
+      }
+      hit = moved = true;
+    }
+    if (!moved) break;
+  }
+  c._slideT = hit ? 1 : 0;
+  return hit;
+}
+/** After the foes move (game.js update): none walks inside a solid; a way-point inside one moves out to its edge. */
+function solidsResolve() {
+  const list = solidsNow();
+  if (!list.length || !G.creeps) return;
+  for (const c of G.creeps) {
+    if (c.dead || c.fly) continue;
+    const E = c.ent || c.entX;
+    if (E && E.length) for (const s of list) {
+      const w = E[0], R = s.r + SOLID_FOOT, dx = w[0] - s.x, dy = w[1] - s.y, d = Math.hypot(dx, dy);
+      if (d < R) { const nx = d > 1e-9 ? dx / d : 0, ny = d > 1e-9 ? dy / d : 1; E[0] = [s.x + nx * (R + .02), s.y + ny * (R + .02)]; }
+    }
+    const px = c._sx != null ? c._sx : c.x, py = c._sy != null ? c._sy : c.y;
+    solidsPush(c, px, py, SOLID_FOOT, list);
+    c._sx = c.x; c._sy = c.y;
+  }
+}
+
 /* ================= BOSS RULES: the planning problem each force-run boss sets =================
    A boss here asks what you have switched on and where you built, not how much damage you have. Each rule is announced ahead (wave card, scout
    list, a toast three waves out), telegraphed in the fight (a ring on the ground, its colour and size) and has more than one answer.
@@ -6367,7 +6649,7 @@ const tomeFielded = type => !!(typeof G !== 'undefined' && G && (G.towers || [])
 function tomeOpts(type) {
   const tl = TALENTS[type]; if (!tl || tomeCaps(type).length) return [];
   const R = talRowsOf(type) - 1, pk = talPicks(type);
-  return tl.list.filter(q => q.r === R && !q.spell && !talRankOf(pk, q.id)).map(q => q.id);
+  return tl.list.filter(q => q.r === R && !q.spell && !talRankOf(pk, q.id) && !(typeof talSpellTaken === 'function' && talSpellTaken(type, pk, q.id))).map(q => q.id);
 }
 // an unread tome for this type in the bag
 const tomeHeld = type => (typeof G !== 'undefined' && G && (G.loot || []).find(it => it && tomeType(it) === type)) || null;
@@ -10513,7 +10795,7 @@ function xNum(st, lbl, base, k, tick) {
 }
 const xD = (st, m) => { if (AB_TIP_T && typeof spellWeight === 'function') m *= spellWeight(AB_TIP_T); m *= abDepthK(); const lbl = `${+m.toFixed(m < 10 ? 1 : 0)}×`; return `${lbl} damage${abD(st) ? ` (${xNum(st, lbl, abD(st) * m, AB_TIP_AB && typeof spHitK === 'function' ? spHitK(AB_TIP_AB, AB_TIP_T) : 0)})` : ''}`; };
 // the depth of the spell whose text is being written (its row in the tree: forces_zy_spells.js spDepthApply); a force run's
-const abDepthK = () => AB_TIP_AB && AB_TIP_AB.depthK > 1 && !(typeof oldRules === 'function' && oldRules()) ? AB_TIP_AB.depthK : 1;
+const abDepthK = () => AB_TIP_AB && AB_TIP_AB.depthK > 0 && AB_TIP_AB.depthK !== 1 && !(typeof oldRules === 'function' && oldRules()) ? AB_TIP_AB.depthK : 1;
 // a zone's or a patch's tick, a dot: as the kit says (the weight is not on it); its Spell Damage share is the tick's part of the zone
 const xDt = (st, m) => { const dk = abDepthK(), lbl = `${+(m * dk).toFixed(2)}×`; return `${lbl} damage${abD(st) ? ` (${xNum(st, lbl, abD(st) * m * dk, AB_TIP_AB && typeof spZoneK === 'function' ? spZoneK(AB_TIP_AB, AB_TIP_T) * m : 0, true)})` : ''}`; };
 function abText(t, st, ab) {
@@ -10963,9 +11245,10 @@ for (const u in UNIT_KITS) for (const ab of UNIT_KITS[u].abilities) { if (ABIL[a
    ===================================================================================================== */
 // (force runs: spells 2 and 3 unlock through the unit's talent tree and each unit buys them with gold: forces_zy_spells.js)
 const abNew = () => typeof spNew === 'function' && spNew();
+const abTreeOwned = ab => abNew() && typeof spTalentOf === 'function' && !!spTalentOf(ab.id);
 const LEARN = {
-  innate: ab => !ab.research,                                                 // learned the moment the unit is raised
-  unlocked: (unit, ab) => !ab.research || (abNew() ? spUnlocked(ab.id) : !!loreGet().done[loreKey(unit, ab.id)]),
+  innate: ab => !ab.research && !abTreeOwned(ab),                               // learned the moment the unit is raised (unless owned by an archetype talent)
+  unlocked: (unit, ab) => (!ab.research && !abTreeOwned(ab)) || (abNew() ? spUnlocked(ab.id) : !!loreGet().done[loreKey(unit, ab.id)]),
   points: t => abNew() ? 3 : AB_LEARN_AT.filter(k => k <= (t.tier | 0)).length,   // learn points this unit has earned
   nextAt: t => AB_LEARN_AT.find(k => k > (t.tier | 0)),                       // the tier of its next point (undefined: none left)
 };
@@ -33280,7 +33563,7 @@ ccxSwap('cc_mageling', { id: 'cc_grandorb', name: 'Gathering Orb', short: 'Orb',
   } });
 
 /* =====================================================================================================
-   RIMEWEAVERS: the frost scribes who write the cold onto the road
+   FROSTWEAVERS: the frost scribes who write the cold onto the road
    ===================================================================================================== */
 ccxSwap('cc_rimeweaver', { id: 'cc_rimelance', name: 'Hoarfrost Trail', short: 'Trail', glyph: 'frostbite', hue: '#c0f0ff', mana: 75, cd: 9, research: { cost: 70, time: 20 }, pref: 'first',
   by: { n: [5, 5, 6, 6, 7, 7] },
@@ -35758,7 +36041,7 @@ function spOnKill(c, src) {
 function spAutoLearn(t, A, kit) {
   const key = (G.talV | 0) + ':' + (t.tier | 0); if (!spNew() || !A || A._spV === key) return; A._spV = key;
   let n = 0;
-  for (let i = 1; i < kit.abilities.length; i++) { const ab = kit.abilities[i]; if (!A.learned.includes(ab.id) && spUnlocked(ab.id) && (t.tier | 0) >= (ab.minTier || 0)) { A.learned.push(ab.id); n++; } }
+  for (let i = 0; i < kit.abilities.length; i++) { const ab = kit.abilities[i]; if (!A.learned.includes(ab.id) && spUnlocked(ab.id) && (t.tier | 0) >= (ab.minTier || 0)) { A.learned.push(ab.id); if (!A.focus) A.focus = ab.id; n++; } }
   if (n && typeof fxSparkle === 'function') fxSparkle(t.x, t.y, towerTop(t), '#bfe8ff');
 }
 const spUnitWord = (t, n) => n === 1 ? t.def.name : t.def.name + (/s$/.test(t.def.name) ? '' : 's');
@@ -35783,7 +36066,7 @@ function spForget(type) {
   let g = 0;
   for (const o of G.towers) {
     const kit = abilKit(o); if (!kit || kit.slot !== type || !o.ab) continue;
-    const A = o.ab, keep = A.learned.filter(id => spIndex(id) <= 0 || spUnlocked(id));
+    const A = o.ab, keep = A.learned.filter(id => (spIndex(id) <= 0 && !spTalentOf(id)) || spUnlocked(id));
     for (const id of A.learned) if (!keep.includes(id)) { const c = spGold(id); g += c; o.invested = Math.max(0, o.invested - c); }
     A.learned = keep; if (!keep.includes(A.focus)) A.focus = keep[0] || null; if (A.next && !keep.includes(A.next)) A.next = null;
   }
@@ -35793,9 +36076,13 @@ function spForget(type) {
 function spSlot(t, A, ab, hk, tip) {
   const tal = spTalentOf(ab.id), cost = spGold(ab.id), ty = spSlotOf(ab.id), tree = TALENTS[ty];
   const where = tal ? `the ${tal.name} talent (row ${ROMAN[tal.r]} of ${tree.name})` : 'its talent tree';
-  if (!spUnlocked(ab.id))
+  if (!spUnlocked(ab.id)) {
+    const sx = tal && typeof talSpellTaken === 'function' ? talSpellTaken(ty, talPicks(ty), tal.id) : null;
+    if (sx) return { key: abIconKey(ab, false), lbl: 'Closed', on: false, locked: true, name: `${ab.name} (closed by ${sx.name}): ${tip} Reset ${tree.name} to switch spells.`, hk,
+      act: () => { onToast(`${ab.name} is closed by ${sx.name}. Reset ${tree.name} to switch.`); if (typeof openTalents === 'function' && !G.paused) openTalents(ty); } };
     return { key: abIconKey(ab, false), lbl: 'Talent', on: false, locked: true, name: `${ab.name} (locked): ${tip} Unlock it with ${where}: every unit of this kind then knows it.`, hk,
       act: () => { onToast(`${ab.name} unlocks with ${where}.`); if (typeof openTalents === 'function' && !G.paused) openTalents(ty); } };
+  }
   if ((t.tier | 0) < (ab.minTier || 0))
     return { key: abIconKey(ab, false), lbl: 'Tier ' + ROMAN[ab.minTier], on: false, name: `${ab.name}: ${tip} It learns it from tier ${ROMAN[ab.minTier]}.`, hk, act: () => onToast(`It learns ${ab.name} from tier ${ROMAN[ab.minTier]}.`) };
   const grp = abGroup(t).filter(o => o.ab && !o.ab.learned.includes(ab.id)).length, ok0 = G.gold >= cost;
@@ -35894,7 +36181,7 @@ function spDepthApply(tree, unit) {
 for (const f in FORCES) { const F = FORCES[f]; if (F.talents) for (const slot in F.talents) { const u = F.units && F.units[slot]; if (u && u.id && !u.champ) spDepthApply(F.talents[slot], u.id); } }
 if (typeof CHAMPS !== 'undefined') for (const h in CHAMPS) spDepthApply(CHAMPS[h].tree, CHAMPS[h].unit.id);
 // the multiple on a hit about to land (forces_zz_mana.js manaSpellK): the casting spell's depth, if it is the source's own
-function spDepthK(src) { const ab = AB_NOW && ABIL[AB_NOW]; return ab && ab.depthK > 1 && src && src.def && ab.unit === src.def.unit ? ab.depthK : 1; }
+function spDepthK(src) { const ab = AB_NOW && ABIL[AB_NOW]; return ab && ab.depthK > 0 && ab.depthK !== 1 && src && src.def && ab.unit === src.def.unit ? ab.depthK : 1; }
 // the Spellbook's words for it: "" for row II and the innate spell
 function spDepthText(ab) {
   if (!ab || !(ab.depth > 0)) return '';
@@ -41906,7 +42193,7 @@ cxWrap('cc_barrage', (cast0, t, st, L, ab) => {
   }; }
 
 /* =====================================================================================================
-   RIMEWEAVERS
+   FROSTWEAVERS
    ===================================================================================================== */
 // Lingering Rime: the walkers the Lattice froze carry Hoarfrost Trail's brand once the ice lets go
 function cxBrand(t, ab, Z) {
@@ -47455,7 +47742,7 @@ function talRemapByName(src, oldNames, list) {
   return out;
 }
 
-/* ================= THE RIMEWEAVERS' FROST KIT, AND FROZEN CRITS =================
+/* ================= THE FROSTWEAVERS' FROST KIT, AND FROZEN CRITS =================
    The owner (8 Nov 2026): classic frost-mage spells cast from the staff at foes, no road glyphs, and "mages extra crit %
    damage against frozen targets feels amazing in wow". Loads after every other forces_* file and replaces the
    Frostweavers' three spells in place (their ids, saves, talents and sets kept):
@@ -47574,13 +47861,14 @@ ccrSpell('cc_hoarbloom', { name: 'Shatterbloom', short: 'Beam', glyph: 'icepeak'
   },
   cast(t, st, c, ab) {
     const k = ccCast(t, ab), garden = ccrCap(st, 'ccrGarden') ? 1 : 0;
+    const wideR = ccrCap(st, 'ccBeamWide') || 0;
     const dur = byT(ab.by.dur, t) + (garden ? .75 : 0);
     const ticks = Math.max(1, Math.round(dur / CCR.BEAM_TICK));
     t.ccBeam = {
-      t, st, k, c, at: G.time, until: G.time + dur, nx: G.time,
+      t, st, k, c, at: G.time, until: G.time + dur, nx: G.time, tickN: 0,
       mult: byT(ab.by.mult, t) * (garden ? 1.25 : 1),
-      slow: byT(ab.by.slow, t), ticks,
-      width: CCR.BEAM_WIDTH + (garden ? .25 : 0),
+      slow: Math.min(.85, byT(ab.by.slow, t)), ticks,
+      width: CCR.BEAM_WIDTH + (garden ? .25 : 0) + .10 * wideR,
       lastW: [c.x, Math.max(.3, hitH(c) * .72), c.y],
     };
     const L = G.ccBeams || (G.ccBeams = []);
@@ -47608,19 +47896,43 @@ function ccrBeamTick() {
     }
     if (B.nx <= G.time) {
       B.nx = G.time + CCR.BEAM_TICK;
+      B.tickN = (B.tickN || 0) + 1;
+      const rampR = ccrCap(st, 'ccBeamRamp') || 0;
+      const pierceR = ccrCap(st, 'ccBeamPierce') || 0;
+      const shredR = ccrCap(st, 'ccBeamShred') || 0;
+      const twinR = ccrCap(st, 'ccBeamTwin') || 0;
+      const rampK = 1 + .04 * rampR * (B.tickN - 1);
       const ex = B.c && !B.c.dead ? B.c.x : (B.lastW ? B.lastW[0] : t.x + Math.sin(t.ang || 0) * 2.5);
       const ez = B.c && !B.c.dead ? B.c.y : (B.lastW ? B.lastW[2] : t.y + Math.cos(t.ang || 0) * 2.5);
-      const dx = ex - t.x, dz = ez - t.y, len = Math.hypot(dx, dz) || 1;
-      const ux = dx / len, uz = dz / len, pierceLen = len + CCR.BEAM_PIERCE;
-      abRun('cc_hoarbloom', () => abAoe(() => {
+      const sweepRay = (tx, tz, tgt, dmgScale) => {
+        const dx = tx - t.x, dz = tz - t.y, len = Math.hypot(dx, dz) || 1;
+        const ux = dx / len, uz = dz / len, pierceLen = len + CCR.BEAM_PIERCE + .8 * pierceR;
         for (const o of G.creeps) {
           if (!o || o.dead || o.ent || !canTarget(t, st, o)) continue;
           const rx = o.x - t.x, rz = o.y - t.y, proj = rx * ux + rz * uz;
           if (proj < -.15 || proj > pierceLen) continue;
           const perp = Math.abs(rx * uz - rz * ux);
-          if (perp <= B.width + ((o.def && o.def.r) || .3) * .55 || o === B.c) {
-            ccAb(t, st, o, B.mult / B.ticks, B.k, { dot: true, noRx: o !== B.c });
-            if (!o.dead) chill(o, { slow: B.slow, slowT: 2.5 }, 'frost', t);
+          if (perp <= B.width + ((o.def && o.def.r) || .3) * .55 || o === tgt) {
+            ccAb(t, st, o, (B.mult / B.ticks) * rampK * dmgScale, B.k, { dot: true, noRx: o !== tgt });
+            if (!o.dead) {
+              chill(o, { slow: B.slow, slowT: 2.5 }, 'frost', t);
+              if (shredR) {
+                o.shred = Math.max(o.shredT > 0 ? (o.shred || 0) : 0, Math.min(12, (o.shredT > 0 ? (o.shred || 0) : 0) + shredR));
+                o.shredT = Math.max(o.shredT || 0, 4);
+                o.markAmp = Math.max(o.markT > G.time ? (o.markAmp || 0) : 0, .1 * shredR);
+                o.markT = Math.max(o.markT || 0, G.time + 4);
+              }
+            }
+          }
+        }
+      };
+      abRun('cc_hoarbloom', () => abAoe(() => {
+        sweepRay(ex, ez, B.c, 1);
+        if (twinR) {
+          const alt = abFoes(t, st, reach).filter(q => q !== B.c && !q.dead).sort(abByTough)[0];
+          if (alt) {
+            sweepRay(alt.x, alt.y, alt, .65);
+            if (typeof rfx === 'function') rfx({ k: 'streak', x0: t.x, h0: towerTop(t) * .8, z0: t.y, c: alt, col: '#b8f4ff', w: .045, trav: .06, life: .22 });
           }
         }
       }));
@@ -66622,12 +66934,9 @@ if (typeof castAbility === 'function') {
      capstone WALL OF SPEARS             kept
    Cut: Hold the Line, Impaler, Point First, Jab and Jab, Spear Rhythm (and Phalanx, for the reach the owner asked for).
    No counted talent is left in the tree. */
-const TGS = { LUNGE_R: 1, LUNGE_ROOT: 1.5, PIN_HIT: 1.5, PIN_FUSE: 2, PIN_MAX: 5, HS_T: 4, HS_AT: [0, .7, 1.3, 1.8, 2.2, 2.55, 2.85, 3.1, 3.35, 3.55, 3.75, 3.95], HS_K: .55, HS_ROOT: 3, BARB: .25, COL: '#e0c890' };
+const TGS = { LUNGE_R: 1, LUNGE_ROOT: 1.5, PIN_HIT: 1.5, PIN_FUSE: 2, PIN_MAX: 5, HS_T: 4, HS_AT: [0, .7, 1.3, 1.8, 2.2, 2.55, 2.85, 3.1, 3.35, 3.55, 3.75, 3.95], HS_K: .38, HS_ROOT: 2, BARB: .25, COL: '#e0c890' };
 const TGP = { U: 'thornguard', PIN: .25, THRU: .6, THRU_R: 1, SLOW: .15, SLOW_MAX: 3, NEXT: .2, NEXT_T: 3, ALL: 1.5, REACH: .15, HEDGE: .4 };
-if (typeof rootFoe === 'function') {
-  const _tgpRoot = rootFoe;
-  rootFoe = function (c, dur, src) { if (src && src.def && src.def.unit === TGP.U) return; return _tgpRoot.apply(this, arguments); };
-}
+// Thornguard rooting re-enabled (removed legacy no-root block)
 (function () {
   if (typeof FORCES === 'undefined' || typeof ezClear !== 'function' || !FORCES.grove || !FORCES.grove.talents) return;
   const T = FORCES.grove.talents.glaive; if (!T) return;
@@ -66710,41 +67019,43 @@ if (typeof effStats === 'function') {
   { const T = typeof FORCES !== 'undefined' && FORCES.grove && FORCES.grove.talents && FORCES.grove.talents.glaive; if (T) for (const t of T.list) if (t.spell === 'brambleguard' || t.spell === 'sunder') t.tag = 'Damage'; }   /* (their talents were tagged Control: neither spell holds anything now) */
   const rooted = c => c.rootT > G.time, live = t => G.towers.includes(t) && G.state === 'play';
   const L = ABIL.lunge, Pn = ABIL.brambleguard, H = ABIL.sunder;
-  if (L) { L.by = Object.assign({}, L.by, { mult: [3, 3.3, 3.6, 4, 4.4, 4.8] }); }
+  if (L) { L.by = Object.assign({}, L.by, { mult: [3, 3.3, 3.6, 4, 4.4, 4.8], root: [1.2, 1.3, 1.4, 1.5, 1.6, 1.7] }); L.cd = 6.5; }
   if (L) Object.assign(L, { name: 'Thorn Lunge', short: 'Lunge', rAdd: TGS.LUNGE_R,
     auto: 'the toughest ground foe in reach (a rooted one first)',
-    text: (t, st, ab) => `A long thrust at the toughest ground foe within ${nf1(abReach(t, st, ab))} cells: ${xD(st, byT(ab.by.mult, t))}, and 50% more damage if that foe is rooted.`,
+    text: (t, st, ab) => `A long thrust at the toughest ground foe within ${nf1(abReach(t, st, ab))} cells: ${xD(st, byT(ab.by.mult, t))} and roots it ${nf1(byT(ab.by.root, t))}s (+50% damage if already rooted).`,
     pick: (t, st, ab) => { const F = abFoes(t, st, abReach(t, st, ab), abWalker); return abToughest(F.filter(rooted)) || abToughest(F); },
     cast(t, st, c, ab) {
       const [ux, uz] = abDir(t, c), pin = rooted(c);
       abHit(t, st, c, byT(ab.by.mult, t) * (pin ? TGS.LUNGE_ROOT : 1), 'phys', [ux * .14, uz * .14]);
+      if (!c.dead) { rootFoe(c, byT(ab.by.root, t), t); abRootFx(c.x, c.y, 8); }
       rfx({ k: 'streak', x0: t.x, h0: towerTop(t) * .7, z0: t.y, c, col: TGS.COL, w: .05, trav: .1, life: .25 });
       fxSpark(c.x, c.y, hitH(c), pin ? '#fff2c8' : '#f0e8c0', pin ? 16 : 10); sfx('tgLunge', (typeof TG_HIT_S !== 'undefined' ? TG_HIT_S : .25) / (G.speed || 1));
     } });
-  if (Pn) { Pn.by = Object.assign({}, Pn.by, { burst: [2.5, 2.5, 2.75, 2.75, 3, 3], r: [1, 1, 1, 1, 1, 1] }); delete Pn.zone;
-    Object.assign(Pn, { name: 'Pinning Spear', short: 'Pin', glyph: 'spikes', hue: TGS.COL, r: undefined, pref: undefined,
-      auto: 'a rooted ground foe in reach (the toughest foe if none is rooted)', none: 'no ground foes in reach',
-      text: (t, st, ab) => `Throws a spear into a rooted ground foe in reach (the toughest foe if none is rooted): ${xD(st, TGS.PIN_HIT)}. When its root ends, or after ${TGS.PIN_FUSE}s on a foe that is not rooted, the spear bursts: ${xD(st, byT(ab.by.burst, t))} to foes within ${nf1(byT(ab.by.r, t))} cell.`,
-      pick: (t, st, ab) => { const F = abFoes(t, st, abReach(t, st, ab), abWalker); return abToughest(F.filter(rooted)) || abToughest(F); },
+  if (Pn) { Pn.by = Object.assign({}, Pn.by, { len: [2.6, 2.9, 3.2, 3.5, 3.8, 4.1], shred: [4, 4, 5, 5, 6, 6] }); Pn.cd = 10; Pn.mana = 80; delete Pn.zone;
+    Object.assign(Pn, { name: 'Impaling Line', short: 'Impale', glyph: 'shieldbreak', hue: '#f2d27a', r: undefined, pref: undefined,
+      auto: 'a ground foe in reach with at least one more ground foe lined up behind it', none: 'no ground foes in reach',
+      text: (t, st, ab) => `Drives the spear through every ground foe in a ${nf1(byT(ab.by.len, t))}-cell line: strips ${byT(ab.by.shred, t)} armour for 5s and strikes each for ${xD(st, 2.2)}.`,
+      pick(t, st, ab, man) {
+        const L = byT(ab.by.len, t); let best = null, bn = 0;
+        for (const c of abFoes(t, st, abReach(t, st, ab), abWalker)) {
+          const [ux, uz] = abDir(t, c), n = abLine(t, st, t.x, t.y, ux, uz, L, .45, abWalker).length;
+          if (n > bn || (n === bn && best && c.remain < best.remain)) { bn = n; best = c; }
+        }
+        return bn >= (man ? 1 : 2) ? best : null;
+      },
       cast(t, st, c, ab) {
-        const was = rooted(c), t0 = G.time, R0 = byT(ab.by.r, t), K = byT(ab.by.burst, t); let lx = c.x, lz = c.y;
-        rfx({ k: 'streak', x0: t.x, h0: towerTop(t) * .8, z0: t.y, c, col: TGS.COL, w: .05, trav: .14, life: .3 });
-        abHit(t, st, c, TGS.PIN_HIT, 'phys'); sfx('glaiveHit', 1);
-        const burst = () => { if (!live(t)) return; const s2 = t.st || st; abRun(ab.id, () => abAoe(() => inSplash(lx, lz, R0, false, q => { if (!q.ent && !q.dead && canTarget(t, s2, q)) abHit(t, s2, q, K, 'phys'); }))); part({ k: 'ring', x: lx, z: lz, h: .05, life: .4, max: .4, size: R0, col: TGS.COL }); fxSpark(lx, lz, .4, '#fff2c8', 14); sfx('glaiveHit', 2); };
-        const watch = () => {
-          if (!live(t)) return;
-          if (!c.dead) { lx = c.x; lz = c.y; }
-          const age = G.time - t0;
-          if (c.dead || age >= TGS.PIN_MAX || (was ? !rooted(c) : age >= TGS.PIN_FUSE)) return burst();
-          part({ k: 'chunk', x: c.x, z: c.y, h: hitH(c) + .28, vx: 0, vz: 0, vh: 0, g: 0, life: .16, max: .16, size: .09, col: TGS.COL });   /* (the spear's butt, standing in the foe) */
-          G.delayed.push({ t: .12, fn: watch });
-        };
-        G.delayed.push({ t: .12, fn: watch });
+        const [ux, uz] = abDir(t, c), L = byT(ab.by.len, t), sh = byT(ab.by.shred, t);
+        abAoe(() => { for (const o of abLine(t, st, t.x, t.y, ux, uz, L, .45, abWalker)) {
+          o.shred = Math.max(o.shredT > 0 ? o.shred : 0, sh); o.shredT = Math.max(o.shredT, 5);
+          abHit(t, st, o, 2.2, 'phys', [ux * .12, uz * .12]); if (!o.dead) fxSpark(o.x, o.y, hitH(o), '#f4ecc8', 6);
+        } });
+        rfx({ k: 'streak', x0: t.x, h0: .6, z0: t.y, x1: t.x + ux * L, h1: .5, z1: t.y + uz * L, col: ab.hue, w: .065, trav: .08, life: .32 });
+        abSfx('thrust', 1);
       } }); }
   if (H) { delete H.zone;
     Object.assign(H, { name: 'Hundred Spears', short: 'Hundred', glyph: 'spikes', hue: '#f2d27a', len: undefined, pref: undefined,
       auto: 'two or more ground foes in reach (or a boss or elite)', none: 'no ground foes in reach',
-      text: (t, st, ab) => `Ultimate. For ${TGS.HS_T}s the Thornguard strikes every ground foe in reach, faster and faster (${TGS.HS_AT.length} strikes): ${xD(st, TGS.HS_K)} each. A rooted foe is struck by ${TGS.HS_ROOT} spears at once.`,
+      text: (t, st, ab) => `For ${TGS.HS_T}s the Thornguard strikes every ground foe in reach, faster and faster (${TGS.HS_AT.length} strikes): ${xD(st, TGS.HS_K)} each. A rooted foe is struck by ${TGS.HS_ROOT} spears at once.`,
       pick: (t, st, ab, man) => { const F = abFoes(t, st, abReach(t, st, ab), abWalker); return F.length >= (man ? 1 : 2) || F.some(abBig) ? abToughest(F) : null; },
       cast(t, st, c, ab) {
         sfx('tgLunge', (typeof TG_HIT_S !== 'undefined' ? TG_HIT_S : .25) / (G.speed || 1));
@@ -70442,6 +70753,8300 @@ function ftbPickerClick(e) {
   return true;
 }
 
+/* ================= GUNLORE: 3 BESPOKE TRADEOFF FORGE TRACKS (PROTOTYPE) =================
+   Design philosophy:
+   - Stage 1 (3-Spell Picker): Choose Long Shot (Marksman), Rattlegun (Gatling Crew), or Breaching Slug (Breacher).
+   - Stage 2 (Horizontal Forge Track — perSpell: true): EACH spell has its OWN completely distinct 12-node tree!
+   - Col 1 (1 pt): 3 open archetype-tailored basic-gunplay/sustain passives (0/2 each).
+   - Cols 2, 3, 4 (3 / 6 / 9 pts): Mutually exclusive PICK-1 tradeoff forks (0/3 each) with selective kiss-curse
+     drawbacks (rendered in coral-red via t.con) — zero no-brainer stat stacks!
+   - Col 5 (12 pts): 2 mutually exclusive Evolved Capstones (0/1 each) per spell!
+   - Budget: 15-pt unit cap (1 Spell + 2-4 Col 1 + 3 Col 2 + 3 Col 3 + 3 Col 4 + 1 Capstone = 13-17 available). */
+(function () {
+  if (typeof FORCES === 'undefined' || !FORCES.ironhold || !FORCES.ironhold.talents) return;
+  const T = FORCES.ironhold.talents.arrow;
+  if (!T || !T.list) return;
+
+  const L = T.list;
+  const M = (t, n) => Math.max(1, Math.min(n | 0 || 1, t.max));
+
+  // Normalize all 3 Thundergun spells to Row-II baseline so every 1-pt starter is balanced
+  if (typeof ABIL !== 'undefined') {
+    for (const sid of ['ih_longshot', 'ih_rollingvolley', 'ih_slug']) {
+      const ab = ABIL[sid]; if (!ab) continue;
+      ab.row = 1; ab.depth = 0; ab.depthK = 1;
+      if (ab.mana0 != null) ab.mana = ab.mana0;
+      if (ab.cd0 != null) ab.cd = ab.cd0;
+    }
+  }
+
+  // Bespoke painted Ironhold Gunlore artwork for every single node across all 3 tracks (zero duplicates per track!)
+  if (typeof TAL_ART_ALIAS !== 'undefined') {
+    const aliases = {
+      // Long Shot (Marksman)
+      'Long Iron': 'Rifled Bores',
+      'Sighting In': 'Sighting In',
+      'Powder Tally': 'Powder Tally',
+      'Heavy Barrel': 'Through and Through',
+      'Snap-Shot': 'Quick Reload',
+      'Sky-Hunter': 'Range-Finder',
+      'Headhunter': 'Silver Bullet',
+      'Kneecapper': 'Kneecapper',
+      'Overcharged Load': 'Hot Loads',
+      'Follow-Up Cadence': 'Ramrod Rhythm',
+      'Called Shot': 'Called Shot',
+      'Deadeye Execution': 'Rail Thunder',
+      // Rattlegun (Gatling Crew)
+      'Quick Ramrod': 'Quick Swab',
+      'Concussion Rounds': 'Concussion Rounds',
+      'Brass Catcher': 'Powder Tally',
+      'Heavy Drum': 'Long Belt',
+      'Short Bursts': 'Quick Reload',
+      'Ricochet Slugs': 'Through and Through',
+      'Suppressive Belt': 'Pinning Rounds',
+      'Saw-Tooth Rounds': 'Hard Kick',
+      'White-Hot Barrel': 'Hot Loads',
+      'Water-Cooled Jacket': 'Ramrod Rhythm',
+      'Gatling Crank': 'Gatling Crank',
+      'Thunder Belt': 'Thunder Belt',
+      // Breaching Slug (Breacher)
+      'Through-Ball': 'Through and Through',
+      'Plate-Tap': 'Hard Kick',
+      'Salvaged Powder': 'Powder Tally',
+      'Shaped-Charge Core': 'Silver Bullet',
+      'Through-Bore Lance': 'Rifled Bores',
+      'Spall Shards': 'Case-Hardened',
+      'Concussive Breacher': 'Concussion Rounds',
+      'Breach Mark': 'Called Volley',
+      'Demolition Load': 'Black Powder',
+      'Rapid Breaching': 'Quick Swab',
+      'Shatter-Bore': 'Rail Thunder',
+      'Crater-Maker': 'Kneecapper',
+    };
+    for (const [k, v] of Object.entries(aliases)) TAL_ART_ALIAS[k] = v;
+  }
+
+  // Rebuild L cleanly while preserving original spell IDs (4 = Rattlegun, 9 = Breaching Slug) and capstones (3 = Called Shot, 8 = Gatling Crank)
+  const keepSp = {
+    4: L[4], // Rattlegun
+    9: L[9], // Breaching Slug
+    3: L[3], // Called Shot
+    8: L[8], // Gatling Crank
+  };
+  const nextL = [];
+  const putAt = (id, o) => {
+    const t = Object.assign({
+      id, name: '', icon: 'beam', r: 0, c: 0, max: 1,
+      pro: () => '', con: () => '', mod: () => ({}),
+      cap: '', capK: 1, capAt: 0, req: null, reqs: null, art: null, fresh: true,
+      ez: 'plain', atkPlain: true,
+    }, o);
+    if (typeof o.pro === 'function') { const fn = o.pro; t.pro = n => fn(M(t, n)); }
+    if (typeof o.con === 'function') { const fn = o.con; t.con = n => fn(M(t, n)); }
+    else if (typeof o.con === 'string') { const s = o.con; t.con = () => s; }
+    nextL[id] = t;
+    return t;
+  };
+  let alloc = 0;
+  const mk = (o, forceId) => {
+    let id = forceId;
+    if (id == null) {
+      while (nextL[alloc] || keepSp[alloc]) alloc++;
+      id = alloc++;
+    }
+    return putAt(id, o);
+  };
+
+  // Standard 6-column horizontal Forge Track coordinates
+  const X = [9.5, 26.5, 42.5, 58, 73.5, 89.5];
+  const Y3 = [24, 53, 82];
+  const Y2 = [34, 72];
+  const YCAP2 = [33, 73];
+
+  /* ============================================================================================
+     TRACK 1: LONG SHOT (Marksman · #e8c468)
+     ============================================================================================ */
+  const spLong = mk({ name: 'Long Shot', icon: 'crosshair', spell: 'ih_longshot', tag: 'Spell', max: 1, r: 0, c: 0, fx: X[0], fy: 53 });
+
+  // Col 1 (1 pt · Open Rifle Foundation, 0/2 each)
+  mk({
+    name: 'Long Iron', icon: 'crosshair', tag: 'Range', max: 2, spellLock: 'ih_longshot', r: 1, c: 0, fx: X[1], fy: Y3[0],
+    mod: n => ({ range: .4 * n }),
+    pro: n => `Increases the Thundergun's basic attack range by ${(.4 * n).toFixed(1)} cells.`,
+  });
+  mk({
+    name: 'Sighting In', icon: 'target', tag: 'Damage', max: 2, spellLock: 'ih_longshot', r: 1, c: 1, fx: X[1], fy: Y3[1],
+    mod: n => ({ rampD: .08 * n, rampDMax: 4 }),
+    pro: n => `Consecutive attacks on the same target hit ${8 * n}% harder, up to 4 times; switching targets resets it.`,
+  });
+  mk({
+    name: 'Powder Tally', icon: 'potion', tag: 'Mana', max: 2, spellLock: 'ih_longshot', r: 1, c: 2, fx: X[1], fy: Y3[2],
+    sp: n => ({ ab: 'ih_longshot', kill: { mana: 15 * n } }),
+    pro: n => `Each foe slain by Long Shot restores ${15 * n} mana.`,
+  });
+
+  // Col 2 (3 pts · PICK 1 · Barrel Configuration, 0/3 each)
+  mk({
+    name: 'Heavy Barrel', icon: 'beam', tag: 'Spell', max: 3, spellLock: 'ih_longshot', fork: 'ls_form', cap: 'tgHeavyPierce',
+    r: 2, c: 0, fx: X[2], fy: Y2[0],
+    sp: n => ({ ab: 'ih_longshot', reach: .6 * n }),
+    pro: n => `Long Shot gains +${(.6 * n).toFixed(1)} cell range and pierces through ${n} foe${n > 1 ? 's' : ''} behind its target for 70% damage.`,
+  });
+  mk({
+    name: 'Snap-Shot', icon: 'quick', tag: 'Spell', max: 3, spellLock: 'ih_longshot', fork: 'ls_form',
+    r: 2, c: 1, fx: X[2], fy: Y2[1],
+    sp: n => ({ ab: 'ih_longshot', cd: -.15 * n, cost: -.1 * n }),
+    pro: n => `Reduces Long Shot's cooldown by ${15 * n}% and mana cost by ${10 * n}%.`,
+  });
+
+  // Col 3 (6 pts · PICK 1 · Quarry Specialization, 0/3 each)
+  mk({
+    name: 'Sky-Hunter', icon: 'target', tag: 'Spell', max: 3, spellLock: 'ih_longshot', fork: 'ls_quarry',
+    r: 3, c: 0, fx: X[3], fy: Y3[0],
+    sp: n => [
+      { ab: 'ih_longshot', vs: ['flyer', .3 * n], rider: { low: 1.5 + 1.2 * n } }
+    ],
+    pro: n => `Long Shot deals ${30 * n}% more damage to flyers and pins them to the ground for ${(1.5 + 1.2 * n).toFixed(1)}s so every unit can hit them.`,
+  });
+  mk({
+    name: 'Headhunter', icon: 'flash', tag: 'Spell', max: 3, spellLock: 'ih_longshot', fork: 'ls_quarry',
+    r: 3, c: 1, fx: X[3], fy: Y3[1],
+    sp: n => ({ ab: 'ih_longshot', vs: ['big', .25 * n], rider: { stun: .3 * n } }),
+    pro: n => `Long Shot deals ${25 * n}% more damage to bosses, leaders, and elites, and stuns them +${(.3 * n).toFixed(1)}s longer.`,
+  });
+  mk({
+    name: 'Kneecapper', icon: 'slow', tag: 'Support', max: 3, spellLock: 'ih_longshot', fork: 'ls_quarry',
+    r: 3, c: 2, fx: X[3], fy: Y3[2],
+    sp: n => ({ ab: 'ih_longshot', rider: { mark: [.1 * n, 5], slow: [.2 + .13 * n, 3] } }),
+    pro: n => `Long Shot Exposes its target (+${10 * n}% damage from every unit for 5s) and slows it ${Math.round((.2 + .13 * n) * 100)}% for 3s.`,
+  });
+
+  // Col 4 (9 pts · PICK 1 · Marksman Rhythm, 0/3 each)
+  mk({
+    name: 'Overcharged Load', icon: 'flame', tag: 'Spell', max: 3, spellLock: 'ih_longshot', fork: 'ls_loop', cap: 'tgLsOvercharge',
+    r: 4, c: 0, fx: X[4], fy: Y2[0],
+    sp: n => ({ ab: 'ih_longshot', rider: { shred: [3 * n, 14] } }),
+    pro: n => `Long Shot hits ${25 * n}% harder against foes above half health and strips ${3 * n} armour for 5s.`,
+  });
+  mk({
+    name: 'Follow-Up Cadence', icon: 'quick', tag: 'Damage', max: 3, spellLock: 'ih_longshot', fork: 'ls_loop', cap: 'tgLsCadence',
+    r: 4, c: 1, fx: X[4], fy: Y2[1],
+    sp: n => ({ ab: 'ih_longshot', haste: [.25 * n, 3] }),
+    pro: n => `Casting Long Shot speeds up basic attacks by ${25 * n}% for 3s, and every 4th basic shot trims ${(.5 * n).toFixed(1)}s off Long Shot's cooldown.`,
+  });
+
+  // Col 5 (12 pts · PICK 1 · Evolved Capstones, 0/1 each)
+  const capCalled = keepSp[3] ? Object.assign(keepSp[3], {
+    id: 3, name: 'Called Shot', tag: 'Spell', max: 1, spellLock: 'ih_longshot', fork: 'ls_cap',
+    r: 5, c: 0, fx: X[5], fy: YCAP2[0], req: null, reqs: null,
+    sp: () => ({ ab: 'ih_longshot', kill: { mana: 30, cd: 3.5 } }),
+    pro: () => `Long Shot punches straight through every foe on its line (75% damage behind). Killing its mark immediately refunds 3.5s cooldown and 30 mana.`,
+    con: () => '',
+  }) : mk({ name: 'Called Shot', tag: 'Spell', max: 1, spellLock: 'ih_longshot', fork: 'ls_cap', r: 5, c: 0, fx: X[5], fy: YCAP2[0] }, 3);
+  nextL[3] = capCalled;
+
+  const capExec = mk({
+    name: 'Deadeye Execution', icon: 'flash', tag: 'Spell', max: 1, spellLock: 'ih_longshot', fork: 'ls_cap', cap: 'tgDeadeyeExec',
+    r: 5, c: 1, fx: X[5], fy: YCAP2[1],
+    sp: () => ({ ab: 'ih_longshot', vs: ['low', 1], rider: { wound: 6 } }),
+    pro: () => `Long Shot deals double damage to foes below half health, executes non-bosses left under 22% health outright, and leaves bosses Wounded for 6s.`,
+  });
+
+  /* ============================================================================================
+     TRACK 2: RATTLEGUN (Gatling Crew · #f0944a)
+     ============================================================================================ */
+  const spRattle = Object.assign(keepSp[4] || {}, {
+    id: 4, spell: 'ih_rollingvolley', tag: 'Spell', max: 1, r: 0, c: 1, fx: X[0], fy: 53, req: null, reqs: null,
+  });
+  delete spRattle.spellLock; delete spRattle.noSpellLock;
+  nextL[4] = spRattle;
+
+  // Col 1 (1 pt · Open Crew Foundation, 0/2 each)
+  mk({
+    name: 'Quick Ramrod', icon: 'quick', tag: 'Damage', max: 2, spellLock: 'ih_rollingvolley', cap: 'ezTempo', r: 1, c: 0, fx: X[1], fy: Y3[0],
+    mod: n => ({ rampRate: .04 * n, rampMax: 5 }),
+    pro: n => `Each basic attack fires ${4 * n}% faster, up to 5 times; a 2s pause resets it.`,
+  });
+  mk({
+    name: 'Concussion Rounds', icon: 'stun', tag: 'Control', max: 2, spellLock: 'ih_rollingvolley', r: 1, c: 1, fx: X[1], fy: Y3[1],
+    mod: n => ({ stunCh: .06 * n, stunDur: .25 }),
+    pro: n => `Basic shots have a ${6 * n}% chance to mini-stun the target for 0.25s.`,
+  });
+  mk({
+    name: 'Brass Catcher', icon: 'potion', tag: 'Mana', max: 2, spellLock: 'ih_rollingvolley', r: 1, c: 2, fx: X[1], fy: Y3[2],
+    sp: n => ({ ab: 'ih_rollingvolley', kill: { mana: 8 * n } }),
+    pro: n => `Each foe slain by Rattlegun restores ${8 * n} mana.`,
+  });
+
+  // Col 2 (3 pts · PICK 1 · Belt Feed, 0/3 each)
+  mk({
+    name: 'Heavy Drum', icon: 'arrows2', tag: 'Spell', max: 3, spellLock: 'ih_rollingvolley', fork: 'rg_feed', cap: 'tgDrumRamp',
+    r: 2, c: 0, fx: X[2], fy: Y2[0],
+    sp: n => ({ ab: 'ih_rollingvolley', by: { n: 3 * n } }),
+    pro: n => `Rattlegun fires ${3 * n} extra bullets, and each bullet hits +${3 + 2 * n}% harder for every bullet already fired in the burst.`,
+  });
+  mk({
+    name: 'Short Bursts', icon: 'quick', tag: 'Spell', max: 3, spellLock: 'ih_rollingvolley', fork: 'rg_feed',
+    r: 2, c: 1, fx: X[2], fy: Y2[1],
+    sp: n => ({ ab: 'ih_rollingvolley', cd: -.16 * n, cost: -.15 * n, by: { n: -n - 1 } }),
+    pro: n => `Cuts Rattlegun's cooldown by ${16 * n}% and mana cost by ${15 * n}% for rapid cycling.`,
+  });
+
+  // Col 3 (6 pts · PICK 1 · Ammo Type, 0/3 each)
+  mk({
+    name: 'Ricochet Slugs', icon: 'arrows2', tag: 'Damage', max: 3, spellLock: 'ih_rollingvolley', fork: 'rg_ammo', cap: 'tgRgRico',
+    r: 3, c: 0, fx: X[3], fy: Y3[0],
+    sp: n => ({ ab: 'ih_rollingvolley' }),
+    pro: n => `Every Rattlegun bullet ricochets into another foe within 1.5 cells for ${25 + 20 * (n - 1)}% damage.`,
+  });
+  mk({
+    name: 'Suppressive Belt', icon: 'slow', tag: 'Control', max: 3, spellLock: 'ih_rollingvolley', fork: 'rg_ammo',
+    r: 3, c: 1, fx: X[3], fy: Y3[1],
+    sp: n => ({ ab: 'ih_rollingvolley', rider: { slow: [.15 + .12 * n, 2], mark: [.06 * n, 4] } }),
+    pro: n => `Rattlegun bullets slow foes ${Math.round((.15 + .12 * n) * 100)}% for 2s and Expose them (+${6 * n}% damage from all units).`,
+  });
+  mk({
+    name: 'Saw-Tooth Rounds', icon: 'shieldbreak', tag: 'Damage', max: 3, spellLock: 'ih_rollingvolley', fork: 'rg_ammo',
+    r: 3, c: 2, fx: X[3], fy: Y3[2],
+    sp: n => ({ ab: 'ih_rollingvolley', rider: { shred: [n, 12], bleed: .15 * n, wound: 4 } }),
+    pro: n => `Rattlegun shreds ${n} extra armour per hit and leaves foes Bleeding (${15 * n}% attack damage over 3s) and Wounded.`,
+  });
+
+  // Col 4 (9 pts · PICK 1 · Barrel Cooling, 0/3 each)
+  mk({
+    name: 'White-Hot Barrel', icon: 'flame', tag: 'Damage', max: 3, spellLock: 'ih_rollingvolley', fork: 'rg_cool', cap: 'tgRgVent',
+    r: 4, c: 0, fx: X[4], fy: Y2[0],
+    sp: n => ({ ab: 'ih_rollingvolley', rider: { burn: .18 * n }, vs: ['burning', .2 * n] }),
+    pro: n => `Rattlegun ignites foes (${18 * n}% attack damage/s over 3s) and deals ${20 * n}% more damage to burning foes.`,
+  });
+  mk({
+    name: 'Water-Cooled Jacket', icon: 'quick', tag: 'Damage', max: 3, spellLock: 'ih_rollingvolley', fork: 'rg_cool', cap: 'tgRgWater',
+    r: 4, c: 1, fx: X[4], fy: Y2[1],
+    sp: n => ({ ab: 'ih_rollingvolley', haste: [.25 * n, 3.5] }),
+    pro: n => `Basic attacks fire ${25 * n}% faster during and after Rattlegun, and every ${6 - n}th basic shot fires a bonus stray bullet.`,
+  });
+
+  // Col 5 (12 pts · PICK 1 · Evolved Capstones, 0/1 each)
+  const capCrank = keepSp[8] ? Object.assign(keepSp[8], {
+    id: 8, name: 'Gatling Crank', tag: 'Spell', max: 1, spellLock: 'ih_rollingvolley', fork: 'rg_cap',
+    r: 5, c: 0, fx: X[5], fy: YCAP2[0], req: null, reqs: null,
+    pro: () => `Rattlegun becomes a relentless 4-second sweeping stream of bullets across the pack, shredding armour as it fires.`,
+    con: () => '',
+  }) : mk({ name: 'Gatling Crank', tag: 'Spell', max: 1, spellLock: 'ih_rollingvolley', fork: 'rg_cap', r: 5, c: 0, fx: X[5], fy: YCAP2[0] }, 8);
+  nextL[8] = capCrank;
+
+  const capBelt = mk({
+    name: 'Thunder Belt', icon: 'flash', tag: 'Spell', max: 1, spellLock: 'ih_rollingvolley', fork: 'rg_cap', cap: 'tgThunderBelt',
+    r: 5, c: 1, fx: X[5], fy: YCAP2[1],
+    sp: () => ({ ab: 'ih_rollingvolley', kill: { cd: 1.8 } }),
+    pro: () => `Every 3rd Rattlegun bullet explodes in a 0.9-cell shock-ring for 75% damage and stuns ground foes 0.35s; each kill trims 1.8s off its cooldown.`,
+  });
+
+  /* ============================================================================================
+     TRACK 3: BREACHING SLUG (Breacher · #6ea8e0)
+     ============================================================================================ */
+  const spSlug = Object.assign(keepSp[9] || {}, {
+    id: 9, spell: 'ih_slug', tag: 'Spell', max: 1, r: 0, c: 2, fx: X[0], fy: 53, req: null, reqs: null,
+  });
+  delete spSlug.spellLock; delete spSlug.noSpellLock;
+  nextL[9] = spSlug;
+
+  // Col 1 (1 pt · Open Siege Foundation, 0/2 each)
+  mk({
+    name: 'Through-Ball', icon: 'arrows2', tag: 'Damage', max: 2, spellLock: 'ih_slug', cap: 'tgThroughBall', r: 1, c: 0, fx: X[1], fy: Y3[0],
+    pro: n => `Basic attacks pierce through 1 foe behind the target for ${n === 1 ? 40 : 75}% damage.`,
+  });
+  mk({
+    name: 'Plate-Tap', icon: 'shieldbreak', tag: 'Damage', max: 2, spellLock: 'ih_slug', cap: 'tgPlateTap', r: 1, c: 1, fx: X[1], fy: Y3[1],
+    pro: n => `Each basic attack strips ${n} armour for 4s (up to 6).`,
+  });
+  mk({
+    name: 'Salvaged Powder', icon: 'potion', tag: 'Mana', max: 2, spellLock: 'ih_slug', cap: 'tgSalvagePow', r: 1, c: 2, fx: X[1], fy: Y3[2],
+    pro: n => `Breaching Slug restores ${4 * n} mana for every armoured foe it cracks (up to ${24 * n}).`,
+  });
+
+  // Col 2 (3 pts · PICK 1 · Slug Core, 0/3 each)
+  mk({
+    name: 'Shaped-Charge Core', icon: 'shieldbreak', tag: 'Spell', max: 3, spellLock: 'ih_slug', fork: 'bs_core', cap: 'tgShapeCore',
+    r: 2, c: 0, fx: X[2], fy: Y2[0],
+    sp: n => ({ ab: 'ih_slug', vs: ['big', .3 * n], rider: { shred: [4 * n, 18] } }),
+    pro: n => `Concentrates Breaching Slug onto the front target: strips ${4 * n} extra armour and deals ${30 * n}% more damage to bosses and elites.`,
+  });
+  mk({
+    name: 'Through-Bore Lance', icon: 'beam', tag: 'Control', max: 3, spellLock: 'ih_slug', fork: 'bs_core',
+    r: 2, c: 1, fx: X[2], fy: Y2[1],
+    sp: n => ({ ab: 'ih_slug', geom: { line: .6 * n, lineW: .15 * n }, rider: { slow: [.2 + .12 * n, 3] } }),
+    pro: n => `Breaching Slug flies +${(.6 * n).toFixed(1)} cells farther down a wider line and slows every ground foe pierced ${Math.round((.2 + .12 * n) * 100)}% for 3s.`,
+  });
+
+  // Col 3 (6 pts · PICK 1 · Impact Payload, 0/3 each)
+  mk({
+    name: 'Spall Shards', icon: 'beam', tag: 'Spell', max: 3, spellLock: 'ih_slug', fork: 'bs_pay', cap: 'tgSpallShards',
+    r: 3, c: 0, fx: X[3], fy: Y3[0],
+    pro: n => `When Breaching Slug hits a foe with no armour left, hot spall sprays within 1.1 cells for ${30 * n}% damage and strips ${2 * n} armour.`,
+  });
+  mk({
+    name: 'Concussive Breacher', icon: 'stun', tag: 'Control', max: 3, spellLock: 'ih_slug', fork: 'bs_pay', cap: 'tgConcBreach',
+    r: 3, c: 1, fx: X[3], fy: Y3[1],
+    sp: n => ({ ab: 'ih_slug', rider: { stun: .3 * n } }),
+    pro: n => `Breaching Slug shoves every ground foe hit ${(.25 * n).toFixed(2)} cells back down the road and stuns them ${(.3 * n).toFixed(1)}s.`,
+  });
+  mk({
+    name: 'Breach Mark', icon: 'target', tag: 'Support', max: 3, spellLock: 'ih_slug', fork: 'bs_pay',
+    r: 3, c: 2, fx: X[3], fy: Y3[2],
+    sp: n => ({ ab: 'ih_slug', rider: { mark: [.1 * n, 6], shred: [2 * n, 16] } }),
+    pro: n => `Breaching Slug strips ${2 * n} extra armour and Exposes every foe hit for 6s (+${10 * n}% damage from all units).`,
+  });
+
+  // Col 4 (9 pts · PICK 1 · Siege Cadence, 0/3 each)
+  mk({
+    name: 'Demolition Load', icon: 'flame', tag: 'Spell', max: 3, spellLock: 'ih_slug', fork: 'bs_loop',
+    r: 4, c: 0, fx: X[4], fy: Y2[0],
+    sp: n => ({ ab: 'ih_slug', pen: .3 * n, vs: ['sundered', .25 * n] }),
+    pro: n => `Breaching Slug ignores ${30 * n}% of remaining armour and hits ${25 * n}% harder against foes missing armour.`,
+  });
+  mk({
+    name: 'Rapid Breaching', icon: 'quick', tag: 'Spell', max: 3, spellLock: 'ih_slug', fork: 'bs_loop', cap: 'tgRapidBreach',
+    r: 4, c: 1, fx: X[4], fy: Y2[1],
+    sp: n => ({ ab: 'ih_slug', cd: -.14 * n }),
+    pro: n => `Cuts Breaching Slug's cooldown by ${14 * n}%, and basic attacks on bare-armour foes trim ${(.3 * n).toFixed(1)}s off its cooldown.`,
+  });
+
+  // Col 5 (12 pts · PICK 1 · Evolved Capstones, 0/1 each)
+  const capShatter = mk({
+    name: 'Shatter-Bore', icon: 'beam', tag: 'Spell', max: 1, spellLock: 'ih_slug', fork: 'bs_cap', cap: 'tgShatterBore',
+    r: 5, c: 0, fx: X[5], fy: YCAP2[0],
+    sp: () => ({ ab: 'ih_slug' }),
+    pro: () => `Breaching Slug shatters all remaining armour on every foe it hits for 6s, and blasts bare-armour foes for a 100% siege shockwave (150% on bosses/elites).`,
+  });
+  const capCrater = mk({
+    name: 'Crater-Maker', icon: 'stun', tag: 'Spell', max: 1, spellLock: 'ih_slug', fork: 'bs_cap', cap: 'tgCraterMaker',
+    r: 5, c: 1, fx: X[5], fy: YCAP2[1],
+    sp: () => ({ ab: 'ih_slug' }),
+    pro: () => `Every foe Breaching Slug kills or leaves with 0 armour erupts 0.4s later in a 1.1-cell molten collapse for 90% damage, stripping 4 armour and stunning 0.6s.`,
+  });
+
+  // Replace T.list in-place cleanly (compact 0..N-1)
+  L.length = 0;
+  for (let i = 0; i < nextL.length; i++) {
+    if (nextL[i]) L[i] = nextL[i];
+  }
+  // Ensure contiguous array with matching ids
+  const compact = L.filter(Boolean);
+  compact.forEach((t, idx) => { t.id = idx; });
+  L.length = 0;
+  for (const t of compact) L.push(t);
+
+  delete T.archetypes; delete T.archSplit; delete T.coreName;
+  T.rows = 6;
+  T.cols = 5;
+  T.tiers = [0, 1, 3, 6, 9, 12];
+  T.forgeTrack = {
+    perSpell: true,
+    specs: [
+      {
+        spell: 'ih_longshot', cap: capCalled.id, caps: [capCalled.id, capExec.id], name: 'Marksman',
+        blurb: 'Snipe · Stun · Anti-Air',
+        pitch: 'Armour-piercing rifle shot that stuns priority targets and grounds flyers. Build into a piercing artillery sniper or a rapid quick-draw executioner.',
+        hue: '#e8c468',
+      },
+      {
+        spell: 'ih_rollingvolley', cap: capCrank.id, caps: [capCrank.id, capBelt.id], name: 'Gatling Crew',
+        blurb: 'Swarms · Shred · Tempo',
+        pitch: 'Rapid 10-bullet burst that shreds armour while basic attacks keep firing. Build into a ramping drum, ricochet shredder, or overheating firestorm.',
+        hue: '#f0944a',
+      },
+      {
+        spell: 'ih_slug', cap: capShatter.id, caps: [capShatter.id, capCrater.id], name: 'Breacher',
+        blurb: 'Armour · Line · Siege',
+        pitch: 'Heavy piercing slug that strips armour down a line and ramps per plate removed. Build into a boss-cracking shaped charge or spall-erupting lance.',
+        hue: '#6ea8e0',
+      },
+    ],
+  };
+
+  if (typeof spDressTree === 'function') spDressTree(T, 'arrow', 'thundergun');
+
+  /* ============================================================================================
+     LIVE COMBAT HOOKS FOR ALL 3 BESPOKE THUNDERGUN FORGE TRACKS
+     ============================================================================================ */
+  // 1) Basic attack hooks: Through-Ball, Plate-Tap, Follow-Up Cadence, Water-Cooled Jacket, Rapid Breaching
+  if (typeof fire === 'function') {
+    const _tgFire0 = fire;
+    fire = function (t, st, tg, echo) {
+      const r = _tgFire0.apply(this, arguments);
+      try {
+        if (!t || !t.def || t.def.unit !== 'thundergun' || echo || !tg) return r;
+        const s = st || t.st, C = s && s.caps; if (!C) return r;
+        // Through-Ball: pierce 1 foe behind
+        if (C.tgThroughBall && typeof tgNear === 'function' && typeof ezcHit === 'function') {
+          const q = tgNear(t, s, tg, 1.4, tg);
+          if (q) ezcHit(t, s, q, (s.dmg || 0) * (C.tgThroughBall === 1 ? .4 : .75));
+        }
+        // Plate-Tap: strip 1/2 armour for 4s (up to 6)
+        if (C.tgPlateTap) {
+          tg.shred = Math.min(6, (tg.shredT > 0 ? tg.shred : 0) + C.tgPlateTap);
+          tg.shredT = Math.max(tg.shredT || 0, 4);
+        }
+        // Follow-Up Cadence: every 4th basic shot trims Long Shot cooldown
+        if (C.tgLsCadence && t.ab && t.ab.cd && t.ab.cd.ih_longshot > G.time) {
+          t._tgCad = ((t._tgCad | 0) + 1) % 4;
+          if (t._tgCad === 0) t.ab.cd.ih_longshot = Math.max(G.time, t.ab.cd.ih_longshot - .5 * C.tgLsCadence);
+        }
+        // Water-Cooled Jacket: every (6-n)th basic shot fires a bonus stray bullet
+        if (C.tgRgWater && typeof ezcHit === 'function') {
+          const every = Math.max(3, 6 - C.tgRgWater);
+          t._tgWat = ((t._tgWat | 0) + 1) % every;
+          if (t._tgWat === 0) {
+            const q = (typeof tgNear === 'function' && tgNear(t, s, tg, 1.6, tg)) || tg;
+            if (q && !q.dead) {
+              if (typeof rfx === 'function') rfx({ k: 'streak', x0: t.x, h0: .5, z0: t.y, c: q, col: '#ffb870', w: .012, trav: .05, life: .1 });
+              ezcHit(t, s, q, (s.dmg || 0) * .85);
+            }
+          }
+        }
+        // Rapid Breaching: basic attacks on bare-armour foes trim Breaching Slug cooldown
+        if (C.tgRapidBreach && t.ab && t.ab.cd && t.ab.cd.ih_slug > G.time) {
+          const armLeft = Math.max(0, (tg.def.armor || 0) - (tg.shredT > 0 ? (tg.shred || 0) : 0));
+          if (armLeft <= 0) t.ab.cd.ih_slug = Math.max(G.time, t.ab.cd.ih_slug - .3 * C.tgRapidBreach);
+        }
+      } catch (e) { if (typeof console !== 'undefined') console.warn('gunlore bespoke fire:', e); }
+      return r;
+    };
+  }
+
+  // 2) Spell hit hooks: Heavy Barrel pierce, Overcharged Load bonus + breech pause, Deadeye Execution,
+  //    Heavy Drum ramp, Ricochet Slugs, White-Hot Barrel vent pause, Thunder Belt shock-ring,
+  //    Salvaged Powder mana, Spall Shards, Concussive Breacher pushback, Shatter-Bore, Crater-Maker
+  if (typeof abHit === 'function') {
+    const _tgAbHit0 = abHit;
+    abHit = function (c, amt, type, src, ab) {
+      let adjAmt = amt;
+      let armBefore = 0;
+      const isTg = !!(c && src && src.def && src.def.unit === 'thundergun' && ab);
+      const C = isTg && src.st && src.st.caps;
+      if (C) {
+        armBefore = Math.max(0, (c.def.armor || 0) - (c.shredT > 0 ? (c.shred || 0) : 0));
+        // Overcharged Load: +25/50/75% above half HP + breech pause once per cast
+        if (C.tgLsOvercharge && ab.id === 'ih_longshot') {
+          if (c.hp > c.maxHp * .5) adjAmt *= (1 + .25 * C.tgLsOvercharge);
+        }
+        // Heavy Drum: ramping damage per bullet fired in burst
+        if (C.tgDrumRamp && ab.id === 'ih_rollingvolley') {
+          if (G.time - (src._tgDrumT || 0) > 2.2) src._tgDrumN = 0;
+          src._tgDrumT = G.time;
+          const k = Math.min(18, src._tgDrumN | 0);
+          src._tgDrumN = k + 1;
+          adjAmt *= (1 + (.03 + .02 * C.tgDrumRamp) * k);
+        }
+      }
+      const res = _tgAbHit0.call(this, c, adjAmt, type, src, ab);
+      if (!C || c._tgHookLock) return res;
+      c._tgHookLock = 1;
+      try {
+        // Long Shot: Heavy Barrel pierce behind target
+        if (C.tgHeavyPierce && ab.id === 'ih_longshot' && typeof hurt === 'function') {
+          const dx = c.x - src.x, dy = c.y - src.y, L = Math.hypot(dx, dy) || 1;
+          const ux = dx / L, uy = dy / L;
+          const behind = G.creeps.filter(o => {
+            if (o === c || o.dead) return false;
+            const ox = o.x - c.x, oy = o.y - c.y, proj = ox * ux + oy * uy;
+            return proj > 0 && proj <= 2.4 && Math.abs(ox * uy - oy * ux) <= .55;
+          }).sort((a, b) => Math.hypot(a.x - c.x, a.y - c.y) - Math.hypot(b.x - c.x, b.y - c.y)).slice(0, C.tgHeavyPierce);
+          for (const o of behind) hurt(o, adjAmt * .7, type || 'phys', src, false);
+        }
+        // Long Shot Capstone: Deadeye Execution (<22% execute on non-bosses)
+        if (C.tgDeadeyeExec && ab.id === 'ih_longshot' && !c.dead && !c.def.boss && !c.def.lead && c.hp > 0 && c.hp < c.maxHp * .22) {
+          if (typeof hurt === 'function') hurt(c, c.hp + 999, 'true', src, false);
+        }
+        // Rattlegun: Ricochet Slugs
+        if (C.tgRgRico && ab.id === 'ih_rollingvolley' && typeof tgNear === 'function' && typeof hurt === 'function') {
+          const q = tgNear(src, src.st, c, 1.5, c);
+          if (q) {
+            const pct = .25 + .2 * (C.tgRgRico - 1);
+            if (typeof rfx === 'function') rfx({ k: 'streak', x0: c.x, h0: .4, z0: c.y, c: q, col: '#ffd280', w: .012, trav: .05, life: .1 });
+            hurt(q, adjAmt * pct, type || 'phys', src, false);
+          }
+        }
+        // Rattlegun Capstone: Thunder Belt (every 3rd bullet shock-ring)
+        if (C.tgThunderBelt && ab.id === 'ih_rollingvolley' && typeof hurt === 'function') {
+          src._tgBeltN = ((src._tgBeltN | 0) + 1) % 3;
+          if (src._tgBeltN === 0) {
+            if (typeof rfx === 'function') rfx({ k: 'ring', x: c.x, z: c.y, r: .9, col: '#ffaa48', life: .22 });
+            for (const o of G.creeps) {
+              if (o === c || o.dead || o.fly) continue;
+              if (Math.hypot(o.x - c.x, o.y - c.y) <= .9) {
+                if (typeof stun === 'function') stun(o, .35, .4);
+                hurt(o, adjAmt * .75, 'phys', src, false);
+              }
+            }
+          }
+        }
+        // Breaching Slug: Salvaged Powder mana on cracking armoured foes
+        if (C.tgSalvagePow && ab.id === 'ih_slug' && armBefore > 0 && src.ab) {
+          const mx = typeof abMax === 'function' ? abMax(src) : 100;
+          src.ab.mana = Math.min(mx, (src.ab.mana || 0) + 4 * C.tgSalvagePow);
+        }
+        // Breaching Slug: Concussive Breacher knockback
+        if (C.tgConcBreach && ab.id === 'ih_slug' && !c.fly && !c.def.boss && typeof pushBack === 'function') {
+          pushBack(c, .25 * C.tgConcBreach);
+        }
+        const armNow = Math.max(0, (c.def.armor || 0) - (c.shredT > 0 ? (c.shred || 0) : 0));
+        // Breaching Slug: Spall Shards (bare armour AoE burst)
+        if (C.tgSpallShards && ab.id === 'ih_slug' && armNow <= 0 && (!c._tgSpallAt || G.time - c._tgSpallAt > 1.2) && typeof hurt === 'function') {
+          c._tgSpallAt = G.time;
+          if (typeof rfx === 'function') rfx({ k: 'ring', x: c.x, z: c.y, r: 1.1, col: '#86c2f0', life: .24 });
+          for (const o of G.creeps) {
+            if (o === c || o.dead) continue;
+            if (Math.hypot(o.x - c.x, o.y - c.y) <= 1.1) {
+              o.shred = Math.min(16, (o.shredT > 0 ? o.shred : 0) + 2 * C.tgSpallShards);
+              o.shredT = Math.max(o.shredT || 0, 5);
+              hurt(o, adjAmt * (.3 * C.tgSpallShards), 'phys', src, false);
+            }
+          }
+        }
+        // Breaching Slug Capstone 1: Shatter-Bore
+        if (C.tgShatterBore && ab.id === 'ih_slug') {
+          const baseA = c.def.armor || 0;
+          if (baseA > 0) { c.shred = Math.max(c.shred || 0, baseA); c.shredT = Math.max(c.shredT || 0, 6); }
+          if (!c.dead && typeof hurt === 'function') {
+            const big = !!(c.def.boss || c.def.lead || c.elite);
+            if (typeof rfx === 'function') rfx({ k: 'ring', x: c.x, z: c.y, r: .85, col: '#7ec8ff', life: .28 });
+            hurt(c, adjAmt * (big ? 1.5 : 1.0), 'phys', src, false);
+          }
+        }
+        // Breaching Slug Capstone 2: Crater-Maker (delayed 0.4s collapse on kill or 0 armour)
+        if (C.tgCraterMaker && ab.id === 'ih_slug' && (c.dead || armNow <= 0) && (!c._tgCraterAt || G.time - c._tgCraterAt > 1.5)) {
+          c._tgCraterAt = G.time;
+          const cx = c.x, cy = c.y, burst = adjAmt * .9;
+          G.delayed.push({ t: .4, fn: () => {
+            if (G.state !== 'play' || !G.towers.includes(src)) return;
+            if (typeof rfx === 'function') rfx({ k: 'ring', x: cx, z: cy, r: 1.1, col: '#ff9a48', life: .32 });
+            for (const o of G.creeps) {
+              if (o.dead) continue;
+              if (Math.hypot(o.x - cx, o.y - cy) <= 1.1) {
+                o.shred = Math.min(16, (o.shredT > 0 ? o.shred : 0) + 4);
+                o.shredT = Math.max(o.shredT || 0, 5);
+                if (typeof stun === 'function') stun(o, .6, .4);
+                if (typeof hurt === 'function') hurt(o, burst, 'phys', src, false);
+              }
+            }
+          } });
+        }
+      } catch (e) { if (typeof console !== 'undefined') console.warn('gunlore bespoke abHit:', e); }
+      finally { delete c._tgHookLock; }
+      return res;
+    };
+  }
+})();
+
+/* ================= IRONHOLD (DWARF) UNITS: 21 BESPOKE TRADEOFF FORGE TRACKS =================
+   Builds completely separate, archetype-tailored 13-node Forge Tracks for every spell of the
+   7 remaining Ironhold units (Ironbreakers, Chaintrappers, Anvilwrights, Flak Cannoneers,
+   Steamhammers, Earthshaker Mortars, Siege Breakers).
+   - Zero shared talents across a unit's 3 spells.
+   - Col 1 (1 pt): 3 open archetype foundations (0/2).
+   - Cols 2, 3, 4 (3 / 6 / 9 pts): PICK-1 mutually exclusive tradeoff forks (0/3) with selective kiss-curse.
+   - Col 5 (12 pts): PICK-1 dual Evolved Capstones (0/1).
+   - Shared builder window.IH_BESPOKE is reused by the 6 Dwarf Heroes module. */
+(function () {
+  if (typeof FORCES === 'undefined' || !FORCES.ironhold || !FORCES.ironhold.talents) return;
+
+  const M = (t, n) => Math.max(1, Math.min(n | 0 || 1, t.max));
+  const X = [9.5, 26.5, 42.5, 58, 73.5, 89.5];
+  const Y3 = [24, 53, 82];
+  const Y2 = [34, 72];
+  const YCAP2 = [33, 73];
+
+  function normSpells(ids) {
+    if (typeof ABIL === 'undefined') return;
+    for (const sid of ids) {
+      const ab = ABIL[sid]; if (!ab) continue;
+      const wasUlt = !!ab.ult;
+      delete ab.ult;
+      ab.row = 1; ab.depth = 0; ab.depthK = 1;
+      if (ab.mana0 != null) ab.mana = ab.mana0;
+      if (ab.cd0 != null) ab.cd = ab.cd0;
+      // Re-tune former high-CD / high-mana "Ultimate" 3rd spells into snappy 1-pt Signature Spell peers
+      if (wasUlt || (ab.cd && ab.cd > 15)) {
+        const origCd = ab.cd || 15;
+        if (origCd > 15) {
+          ab.cd = Math.round(Math.min(15, Math.max(12, origCd * .72)) * 2) / 2;
+          ab.depthK = Math.max(.74, Math.min(1, Math.round((ab.cd / origCd) * 100) / 100));
+        }
+        if (ab.mana && ab.mana > 110) ab.mana = Math.round(Math.min(110, ab.mana * .78) / 5) * 5;
+      }
+      // Strip "Ultimate. " prefix from tooltip text & blurb so all 3 choices read as peer Signature Spells
+      if (typeof ab.blurb === 'string') ab.blurb = ab.blurb.replace(/^(?:Its\s+)?Ultimate\.\s*/i, '');
+      if (typeof ab.text === 'function' && !ab._ultClean) {
+        const txt0 = ab.text;
+        ab._ultClean = 1;
+        ab.text = function () {
+          const s = txt0.apply(this, arguments);
+          return typeof s === 'string' ? s.replace(/^(?:Its\s+)?Ultimate\.\s*/i, '') : s;
+        };
+      }
+    }
+  }
+
+  /* Builds a 3-spell perSpell Forge Track into tree T while preserving existing cap/spell objects where requested.
+     paintPool: array of >=12 distinct TALENT_PAINT keys for this slot so every 13-node track has 0 duplicate icons. */
+  function buildBespokeTree(T, slot, unitId, paintPool, tracks) {
+    if (!T || !T.list) return;
+    const oldList = T.list.slice();
+    const findOld = pred => oldList.find(pred) || null;
+    normSpells(tracks.map(tr => tr.spell));
+
+    const out = [];
+    const specs = [];
+
+    tracks.forEach((tr, ti) => {
+      const spId = tr.spell;
+      const oldSp = findOld(q => q.spell === spId);
+      const ab = typeof ABIL !== 'undefined' ? ABIL[spId] : null;
+      const spName = (ab && ab.name) || (oldSp && oldSp.name) || spId;
+      const usedPaints = new Set([spName]);
+      let poolIdx = 0;
+      const pickPaint = pref => {
+        if (pref && !usedPaints.has(pref)) { usedPaints.add(pref); return pref; }
+        while (poolIdx < paintPool.length && usedPaints.has(paintPool[poolIdx])) poolIdx++;
+        const k = paintPool[poolIdx % paintPool.length];
+        poolIdx++;
+        usedPaints.add(k);
+        return k;
+      };
+
+      const addT = (o, r, c, fx, fy, fork) => {
+        const base = o.keepCap ? findOld(q => q.cap === o.keepCap) : null;
+        const t = Object.assign({
+          id: out.length, name: '', icon: 'beam', r, c, fx, fy, max: 1,
+          pro: () => '', con: () => '', mod: () => ({}),
+          cap: base ? base.cap : '', capK: 1, capAt: 0, req: null, reqs: null,
+          art: null, fresh: true, ez: 'plain', atkPlain: true,
+          spellLock: spId,
+        }, o);
+        if (fork) t.fork = fork;
+        if (!t.paintKey && !t.spell) t.paintKey = pickPaint(o.art);
+        if (typeof o.pro === 'function') { const fn = o.pro; t.pro = n => fn(M(t, n)); }
+        if (typeof o.con === 'function') { const fn = o.con; t.con = n => fn(M(t, n)); }
+        else if (typeof o.con === 'string') { const s = o.con; t.con = () => s; }
+        else t.con = () => '';
+        delete t.keepCap; delete t.art;
+        out.push(t);
+        return t;
+      };
+
+      // Col 0: Signature Spell
+      const spNode = Object.assign({ pro: () => '', con: () => '', mod: () => ({}) }, oldSp ? Object.assign({}, oldSp) : {}, {
+        id: out.length, name: spName,
+        icon: (ab && ab.glyph) || (oldSp && oldSp.icon) || 'beam',
+        spell: spId, tag: 'Spell', max: 1, r: 0, c: ti, fx: X[0], fy: 53,
+        req: null, reqs: null, con: () => '',
+      });
+      delete spNode.spellLock; delete spNode.noSpellLock; delete spNode.fork; delete spNode.need;
+      out.push(spNode);
+
+      // Col 1 (Open 0/2 x 3)
+      tr.t1.forEach((n, ci) => addT(Object.assign({ max: 2 }, n), 1, ci, X[1], Y3[ci], null));
+      // Col 2 (Fork 0/3 x 2)
+      tr.t2.forEach((n, ci) => addT(Object.assign({ max: 3 }, n), 2, ci, X[2], Y2[ci], `${spId}_f2`));
+      // Col 3 (Fork 0/3 x 3)
+      tr.t3.forEach((n, ci) => addT(Object.assign({ max: 3 }, n), 3, ci, X[3], Y3[ci], `${spId}_f3`));
+      // Col 4 (Fork 0/3 x 2)
+      tr.t4.forEach((n, ci) => addT(Object.assign({ max: 3 }, n), 4, ci, X[4], Y2[ci], `${spId}_f4`));
+      // Col 5 (Capstone Fork 0/1 x 2)
+      const caps = tr.t5.map((n, ci) => addT(Object.assign({ max: 1, tag: 'Spell' }, n), 5, ci, X[5], YCAP2[ci], `${spId}_cap`));
+
+      specs.push({
+        spell: spId, cap: caps[0].id, caps: caps.map(c => c.id),
+        name: tr.arch, blurb: tr.blurb, pitch: tr.pitch, hue: tr.hue,
+      });
+    });
+
+    T.list.length = 0;
+    out.forEach((t, idx) => { t.id = idx; T.list.push(t); });
+    delete T.archetypes; delete T.archSplit; delete T.coreName;
+    T.rows = 6; T.cols = 5;
+    T.tiers = [0, 1, 3, 6, 9, 12];
+    T.forgeTrack = { perSpell: true, specs };
+    if (typeof spDressTree === 'function' && unitId) spDressTree(T, slot, unitId);
+  }
+
+  // Expose shared builder & live custom cap hooks for the Heroes module
+  const REG_FIRE = {};
+  const REG_ABHIT = {};
+  const REG_DEATH = {};
+  window.IH_BESPOKE = { buildBespokeTree, REG_FIRE, REG_ABHIT, REG_DEATH };
+
+  // Generic live combat hooks registered by cap keys (clean, fast, zero duplication across 42 trees!)
+  if (typeof fire === 'function') {
+    const _f0 = fire;
+    fire = function (t, st, tg, echo) {
+      const r = _f0.apply(this, arguments);
+      try {
+        if (!t || !t.def || echo || !tg) return r;
+        const s = st || t.st, C = s && s.caps; if (!C) return r;
+        for (const k in C) if (C[k] && REG_FIRE[k]) REG_FIRE[k](t, s, tg, C[k]);
+      } catch (e) { if (typeof console !== 'undefined') console.warn('ih bespoke fire:', e); }
+      return r;
+    };
+  }
+  if (typeof abHit === 'function') {
+    const _a0 = abHit;
+    abHit = function (c, amt, type, src, ab) {
+      let adj = amt;
+      const C = c && src && src.st && src.st.caps && ab ? src.st.caps : null;
+      const arm0 = c ? Math.max(0, (c.def.armor || 0) - (c.shredT > 0 ? (c.shred || 0) : 0)) : 0;
+      if (C) {
+        if (C.ihbHigh50 && c.hp > c.maxHp * .5) adj *= (1 + .25 * C.ihbHigh50);
+      }
+      const res = _a0.call(this, c, adj, type, src, ab);
+      if (!C || c._ihBspLock) return res;
+      c._ihBspLock = 1;
+      try {
+        for (const k in C) if (C[k] && REG_ABHIT[k]) REG_ABHIT[k](c, adj, type, src, ab, C[k], arm0);
+      } catch (e) { if (typeof console !== 'undefined') console.warn('ih bespoke abHit:', e); }
+      finally { delete c._ihBspLock; }
+      return res;
+    };
+  }
+  if (typeof hurt === 'function') {
+    const _h0 = hurt;
+    hurt = function (c, amt, type, src, dot) {
+      const alive = c && !c.dead;
+      const branded = alive && c.ihBrandT > G.time;
+      const res = _h0.apply(this, arguments);
+      try {
+        if (alive && c.dead && !c._ihBspDead && typeof G !== 'undefined' && G.towers) {
+          c._ihBspDead = 1;
+          for (const k in REG_DEATH) REG_DEATH[k](c, branded, _h0);
+        }
+      } catch (e) { if (typeof console !== 'undefined') console.warn('ih bespoke death:', e); }
+      return res;
+    };
+  }
+
+  // Shared reusable combat behaviors (referenced by cap name on talents)
+  const trimCd = (t, abId, sec) => { if (t.ab && t.ab.cd && t.ab.cd[abId] > G.time) t.ab.cd[abId] = Math.max(G.time, t.ab.cd[abId] - sec); };
+  const addMana = (t, m) => { if (!t.ab) return; const mx = typeof abMax === 'function' ? abMax(t) : 100; t.ab.mana = Math.min(mx, (t.ab.mana || 0) + m); };
+  const splashAoE = (c, src, rad, dmg, col, opt) => {
+    if (typeof hurt !== 'function') return;
+    if (typeof rfx === 'function') rfx({ k: 'ring', x: c.x, z: c.y, r: rad, col: col || '#ffb870', life: .24 });
+    for (const o of G.creeps) {
+      if (o === c || o.dead || (opt && opt.ground && o.fly)) continue;
+      if (Math.hypot(o.x - c.x, o.y - c.y) <= rad) {
+        if (opt && opt.shred) { o.shred = Math.min(16, (o.shredT > 0 ? o.shred : 0) + opt.shred); o.shredT = Math.max(o.shredT || 0, 5); }
+        if (opt && opt.stun && typeof stun === 'function') stun(o, opt.stun, .4);
+        if (opt && opt.push && !o.def.boss && typeof pushBack === 'function') pushBack(o, opt.push);
+        hurt(o, dmg, (opt && opt.type) || 'phys', src, false);
+      }
+    }
+  };
+  const registerCdTrimOn4th = (capKey, abId, perRank) => {
+    REG_FIRE[capKey] = (t, s, tg, n) => {
+      t._ih4 = ((t._ih4 | 0) + 1) % 4;
+      if (t._ih4 === 0) trimCd(t, abId, perRank * n);
+    };
+  };
+  const registerCdTrimCond = (capKey, abId, perRank, cond) => {
+    REG_FIRE[capKey] = (t, s, tg, n) => { if (cond(tg)) trimCd(t, abId, perRank * n); };
+  };
+  const registerPush = (capKey, abId, perRank) => {
+    REG_ABHIT[capKey] = (c, amt, ty, src, ab, n) => { if (ab.id === abId && !c.fly && !c.def.boss && typeof pushBack === 'function') pushBack(c, perRank * n); };
+  };
+  const registerSplash = (capKey, abId, rad, pctPerRank, col, opt) => {
+    REG_ABHIT[capKey] = (c, amt, ty, src, ab, n) => {
+      if (ab.id !== abId || (c._ihSpT && G.time - c._ihSpT < .8)) return;
+      if (opt && opt.bareOnly) {
+        const arm = Math.max(0, (c.def.armor || 0) - (c.shredT > 0 ? (c.shred || 0) : 0));
+        if (arm > 0) return;
+      }
+      c._ihSpT = G.time;
+      splashAoE(c, src, rad, amt * pctPerRank * n, col, opt);
+    };
+  };
+  const registerBounce = (capKey, abId, pctPerRank, col) => {
+    REG_ABHIT[capKey] = (c, amt, ty, src, ab, n) => {
+      if (ab.id !== abId || typeof tgNear !== 'function' || typeof hurt !== 'function') return;
+      const q = tgNear(src, src.st, c, 1.6, c);
+      if (!q) return;
+      if (typeof rfx === 'function') rfx({ k: 'streak', x0: c.x, h0: .4, z0: c.y, c: q, col: col || '#ffd280', w: .014, trav: .05, life: .1 });
+      hurt(q, amt * pctPerRank * n, ty || 'phys', src, false);
+    };
+  };
+  const registerShredAtk = (capKey, maxS) => {
+    REG_FIRE[capKey] = (t, s, tg, n) => { tg.shred = Math.min(maxS || 8, (tg.shredT > 0 ? tg.shred : 0) + n); tg.shredT = Math.max(tg.shredT || 0, 5); };
+  };
+  const registerCrackMana = (capKey, abId, perRank) => {
+    REG_ABHIT[capKey] = (c, amt, ty, src, ab, n, arm0) => { if (ab.id === abId && arm0 > 0) addMana(src, perRank * n); };
+  };
+  const registerDelayBurst = (capKey, abId, rad, pct, col, opt) => {
+    REG_ABHIT[capKey] = (c, amt, ty, src, ab, n) => {
+      if (ab.id !== abId || (c._ihDlT && G.time - c._ihDlT < 1.5)) return;
+      c._ihDlT = G.time;
+      const x = c.x, y = c.y, d = amt * pct * n;
+      G.delayed.push({ t: .45, fn: () => { if (G.state === 'play' && G.towers.includes(src)) splashAoE({ x, y }, src, rad, d, col, opt); } });
+    };
+  };
+  Object.assign(window.IH_BESPOKE, {
+    registerCdTrimOn4th, registerCdTrimCond, registerPush, registerSplash,
+    registerBounce, registerShredAtk, registerCrackMana, registerDelayBurst, splashAoE, addMana, trimCd,
+  });
+
+  // Shared death hook for Anvilwright Brand Detonation
+  REG_DEATH.ihcBrandDet = (c, branded, h0) => {
+    if (!branded) return;
+    const aw = G.towers.find(t => !t.wrecked && t.def && t.def.unit === 'runesmith' && t.st && t.st.caps && t.st.caps.ihcBrandDet);
+    if (!aw) return;
+    const dmg = (aw.st.dmg || 20) * 1.2;
+    if (typeof rfx === 'function') rfx({ k: 'ring', x: c.x, z: c.y, r: 1.1, col: '#ff9a3a', life: .3 });
+    for (const o of G.creeps) {
+      if (o === c || o.dead) continue;
+      if (Math.hypot(o.x - c.x, o.y - c.y) <= 1.1) {
+        if (typeof ihBrand === 'function') ihBrand(o, .2, 5, aw);
+        h0(o, dmg, 'magic', aw, false);
+      }
+    }
+  };
+
+  /* ============================================================================================
+     1. IRONBREAKERS (glaive · Ironbreaking)
+     ============================================================================================ */
+  registerSplash('ihcBatteringWave', 'ih_shieldshove', 1.2, .6, '#e8c090', { ground: true, stun: .8, push: .45 });
+  registerPush('ihbShoveWide', 'ih_shieldshove', .22);
+  registerSplash('ihbShovePack', 'ih_shieldshove', 1.0, .22, '#e8c090', { ground: true, push: .25 });
+  registerCdTrimOn4th('ihbShoveCad', 'ih_shieldshove', .5);
+  registerBounce('ihbRimBounce', 'ih_bulwark', .25, '#f0a060');
+  registerCdTrimOn4th('ihbRimCad', 'ih_bulwark', .6);
+  registerDelayBurst('ihcBoomerang', 'ih_bulwark', 1.1, .85, '#f09050', { ground: true, shred: 3, stun: .5 });
+  registerSplash('ihbBlowShards', 'ih_breakerblow', 1.3, .28, '#d86848', { ground: true, shred: 2 });
+  registerPush('ihbBlowPush', 'ih_breakerblow', .2);
+  registerCdTrimCond('ihbBlowCad', 'ih_breakerblow', .4, tg => Math.max(0, (tg.def.armor || 0) - (tg.shredT > 0 ? (tg.shred || 0) : 0)) <= 0);
+  registerShredAtk('ihbAxeShred', 8);
+  registerCrackMana('ihbBlowMana', 'ih_breakerblow', 6);
+
+  buildBespokeTree(FORCES.ironhold.talents.glaive, 'glaive', 'ironbreaker', [
+    'Heavy Shoulders','Bearded Axe','Iron Hide','Brace and Shove','Through the Plate','Challenge',
+    'Bowling Shove','Cleaving Chop','Stubborn','Shield Rush','Armourbreaker','Hold the Pass',
+    'Ringing Rim','Off Balance','Spinning Shield','Hot Shards','Breaker','Shield Signal',
+    'Breach the Line','Caught Between Shields','Plate Salvage','Knock Them Flat',
+  ], [
+    {
+      spell: 'ih_shieldshove', arch: 'Vanguard', blurb: 'Shove · Stun · Line-Hold', hue: '#e8c090',
+      pitch: 'Slams the lead ground foe back down the road and stuns it. Build into a wide crowd-battering wall or a rapid-check frontline disruptor.',
+      t1: [
+        { name: 'Bearded Axe', tag: 'Damage', art: 'Bearded Axe', cap: 'ihbAxeShred', pro: n => `Each basic attack strips ${n} armour for 5s (up to 8).` },
+        { name: 'Off Balance', tag: 'Control', art: 'Off Balance', keepCap: 'ihShoveOn', pro: n => `Every 5th basic attack shoves the target back 0.${n === 1 ? 2 : 3} cells and ignores ${8 * n}% armour.` },
+        { name: 'Forge Rhythm', tag: 'Mana', art: 'Plate Salvage', keepCap: 'ezHarvest', pro: n => `Each kill restores ${6 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Battering Shield', tag: 'Control', art: 'Knock Them Flat', cap: 'ihbShoveWide',
+          sp: n => ({ ab: 'ih_shieldshove', rider: { stun: .25 * n } }),
+          pro: n => `Shield Shove throws foes an extra ${(.22 * n).toFixed(2)} cells back and stuns +${(.25 * n).toFixed(2)}s longer.`,
+ },
+        { name: 'Quick Check', tag: 'Spell', art: 'Brace and Shove',
+          sp: n => ({ ab: 'ih_shieldshove', cd: -.16 * n, cost: -.15 * n }),
+          pro: n => `Cuts Shield Shove's cooldown by ${16 * n}% and mana cost by ${15 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Bowling Shove', tag: 'Control', art: 'Bowling Shove', cap: 'ihbShovePack',
+          sp: n => ({ ab: 'ih_shieldshove' }),
+          pro: n => `Shield Shove bowls through ground foes within 1 cell behind, shoving them back for ${22 * n}% damage.`,
+ },
+        { name: 'Hold the Pass', tag: 'Support', art: 'Hold the Pass',
+          sp: n => ({ ab: 'ih_shieldshove', rider: { slow: [.2 + .12 * n, 3], mark: [.1 * n, 5] } }),
+          pro: n => `Shield Shove slows foes ${Math.round((.2 + .12 * n) * 100)}% for 3s and Exposes them (+${10 * n}% damage from all units).`,
+ },
+        { name: 'Plate-Dent', tag: 'Damage', art: 'Through the Plate',
+          sp: n => ({ ab: 'ih_shieldshove', rider: { shred: [2 * n, 14], bleed: .2 * n } }),
+          pro: n => `Shield Shove strips ${2 * n} armour and leaves foes Bleeding (${20 * n}% attack damage over 3s).`,
+ },
+      ],
+      t4: [
+        { name: 'Braced Impact', tag: 'Spell', art: 'Heavy Shoulders', cap: 'ihbHigh50',
+          sp: n => ({ ab: 'ih_shieldshove', pen: .3 * n }),
+          pro: n => `Shield Shove ignores ${30 * n}% armour and hits ${25 * n}% harder against foes above half health.`,
+ },
+        { name: 'Shield Tempo', tag: 'Damage', art: 'Shield Rush', cap: 'ihbShoveCad',
+          sp: n => ({ ab: 'ih_shieldshove', haste: [.25 * n, 3] }),
+          pro: n => `Casting Shield Shove speeds up basic attacks by ${25 * n}% for 3s, and every 4th basic hit trims ${(.5 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Battering Wave', art: 'Breach the Line', cap: 'ihcBatteringWave', sp: () => ({ ab: 'ih_shieldshove', pen: .5 }),
+          pro: () => `Shield Shove sweeps every ground foe within 1.2 cells in front, shoving them back and stunning them 0.8s.` },
+        { name: 'Bulwark Wall', art: 'Iron Hide', keepCap: 'ihPass', sp: () => ({ ab: 'ih_shieldshove', rider: { mark: [.25, 6] }, kill: { cd: 3 } }),
+          pro: () => `Ground foes within 1.3 cells are slowed 40% and count as stunned for payoffs; Shield Shove kills trim 3s off its cooldown.` },
+      ],
+    },
+    {
+      spell: 'ih_bulwark', arch: 'Shield-Thrower', blurb: 'Line · Heat · Shred', hue: '#e0784a',
+      pitch: 'Hurls the shield out and back, stripping armour on the way out and stunning on return. Build into a wide blazing boomerang or rapid serrated arcs.',
+      t1: [
+        { name: 'Double Chop', tag: 'Damage', art: 'Cleaving Chop', keepCap: 'ezTempo', pro: n => `Each basic attack swings ${2 * n}% faster, up to 5 stacks (2s pause resets).` },
+        { name: 'Hooked Beard', tag: 'Damage', art: 'Bearded Axe', keepCap: 'ap_ironhold.glaive.Hooked Beard', pro: n => `Each basic attack also hits the foe behind for ${15 * n}% damage.` },
+        { name: 'Heat Salvage', tag: 'Mana', art: 'Plate Salvage', sp: n => ({ ab: 'ih_bulwark', kill: { mana: 12 * n } }), pro: n => `Each foe slain by Spinning Shield restores ${12 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Long Hurl', tag: 'Spell', art: 'Spinning Shield',
+          sp: n => ({ ab: 'ih_bulwark', reach: .5 * n, geom: { line: .5 * n, lineW: .12 * n } }),
+          pro: n => `Spinning Shield flies +${(.5 * n).toFixed(1)} cells farther down a wider path.`,
+ },
+        { name: 'Tight Arc', tag: 'Spell', art: 'Shield Signal',
+          sp: n => ({ ab: 'ih_bulwark', cd: -.16 * n, cost: -.15 * n }),
+          pro: n => `Cuts Spinning Shield's cooldown by ${16 * n}% and mana cost by ${15 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Ringing Rim', tag: 'Control', art: 'Ringing Rim',
+          sp: n => ({ ab: 'ih_bulwark', rider: { stun: .25 * n, mark: [.08 * n, 5] } }),
+          pro: n => `Spinning Shield stuns foes +${(.25 * n).toFixed(2)}s longer and Exposes them (+${8 * n}% damage from all units).`,
+ },
+        { name: 'Serrated Edge', tag: 'Damage', art: 'Hot Shards',
+          sp: n => ({ ab: 'ih_bulwark', rider: { shred: [2 * n, 14], bleed: .2 * n, wound: 4 } }),
+          pro: n => `Spinning Shield strips ${2 * n} extra armour and leaves foes Bleeding (${20 * n}% over 3s) and Wounded.`,
+ },
+        { name: 'Return Ricochet', tag: 'Damage', art: 'Caught Between Shields', cap: 'ihbRimBounce',
+          sp: n => ({ ab: 'ih_bulwark' }),
+          pro: n => `Every Spinning Shield hit ricochets into another foe within 1.6 cells for ${25 * n}% damage.`,
+ },
+      ],
+      t4: [
+        { name: 'Molten Rim', tag: 'Damage', art: 'Challenge',
+          sp: n => ({ ab: 'ih_bulwark', rider: { burn: .2 * n }, vs: ['burning', .25 * n] }),
+          pro: n => `Spinning Shield ignites foes (${20 * n}%/s over 3s) and deals ${25 * n}% more damage to burning foes.`,
+ },
+        { name: 'Catch-and-Chop', tag: 'Damage', art: 'Stubborn', cap: 'ihbRimCad',
+          sp: n => ({ ab: 'ih_bulwark', haste: [.25 * n, 3.5] }),
+          pro: n => `Throwing Spinning Shield speeds up basic attacks by ${25 * n}% for 3.5s, and every 4th basic hit trims ${(.6 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Whirling Rim', art: 'Shield Rush', sp: () => ({ ab: 'ih_bulwark', vs: ['walker', .5], rider: { shred: [4, 16], stun: .7, mark: [.2, 5] } }),
+          pro: () => `Spinning Shield hits ground foes 50% harder, strips 4 extra armour, and leaves every foe hit stunned 0.7s and Exposed (+20% for 5s).` },
+        { name: 'Iron Boomerang', art: 'Breaker', cap: 'ihcBoomerang', sp: () => ({ ab: 'ih_bulwark', kill: { cd: 2.5 } }),
+          pro: () => `Every foe hit by Spinning Shield echoes 0.45s later with an iron shockwave (85% damage, strips 3 armour, stuns 0.5s); kills trim 2.5s off cooldown.` },
+      ],
+    },
+    {
+      spell: 'ih_breakerblow', arch: 'Armour-Buster', blurb: 'Bosses · Shatter · Shards', hue: '#c8523e',
+      pitch: 'Strips all armour from a foe and crushes it with shrapnel spraying behind. Build into a boss-splitting execution or wide cleaving shatter-waves.',
+      t1: [
+        { name: 'Measured Blows', tag: 'Damage', art: 'Heavy Shoulders', mod: n => ({ rampD: .06 * n, rampDMax: 5 }), pro: n => `Each basic attack on the same foe hits ${6 * n}% harder, up to 5 stacks.` },
+        { name: 'Felling Chop', tag: 'Damage', art: 'Cleaving Chop', keepCap: 'ezMom', pro: n => `Each kill speeds up basic attacks by ${4 * n}% for the rest of the wave (up to 40%).` },
+        { name: 'Cracked Salvage', tag: 'Mana', art: 'Plate Salvage', cap: 'ihbBlowMana', pro: n => `Breaker's Blow restores ${6 * n} mana for every armoured foe it cracks.` },
+      ],
+      t2: [
+        { name: 'Shattering Overhead', tag: 'Spell', art: 'Breaker',
+          sp: n => ({ ab: 'ih_breakerblow', vs: ['big', .3 * n], pen: .3 * n }),
+          pro: n => `Breaker's Blow ignores ${30 * n}% armour and hits bosses and elites ${30 * n}% harder.`,
+ },
+        { name: 'Quick Sunder', tag: 'Spell', art: 'Through the Plate',
+          sp: n => ({ ab: 'ih_breakerblow', cd: -.16 * n, cost: -.15 * n }),
+          pro: n => `Cuts Breaker's Blow's cooldown by ${16 * n}% and mana cost by ${15 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Flying Shards', tag: 'Damage', art: 'Hot Shards', cap: 'ihbBlowShards',
+          sp: n => ({ ab: 'ih_breakerblow' }),
+          pro: n => `Breaker's Blow sprays extra shrapnel within 1.3 cells for ${28 * n}% damage and strips 2 armour.`,
+ },
+        { name: 'Concussive Cleave', tag: 'Control', art: 'Knock Them Flat', cap: 'ihbBlowPush',
+          sp: n => ({ ab: 'ih_breakerblow', rider: { stun: .3 * n } }),
+          pro: n => `Breaker's Blow shoves ground foes back ${(.2 * n).toFixed(1)} cells and stuns them ${(.3 * n).toFixed(1)}s.`,
+ },
+        { name: 'Exposed Cracks', tag: 'Support', art: 'Challenge',
+          sp: n => ({ ab: 'ih_breakerblow', rider: { mark: [.1 * n, 6], wound: 5 } }),
+          pro: n => `Breaker's Blow Exposes foes for 6s (+${10 * n}% damage from all units) and leaves them Wounded for 5s.`,
+ },
+      ],
+      t4: [
+        { name: 'Anvil Follow-Up', tag: 'Damage', art: 'Off Balance',
+          sp: n => ({ ab: 'ih_breakerblow', vs: ['sundered', .3 * n] }),
+          pro: n => `Breaker's Blow deals ${30 * n}% more damage against foes missing armour.`,
+ },
+        { name: 'Relentless Swing', tag: 'Damage', art: 'Stubborn', cap: 'ihbBlowCad',
+          sp: n => ({ ab: 'ih_breakerblow', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Breaker's Blow grants +${25 * n}% attack speed for 3.5s, and basic hits on bare-armour foes trim ${(.4 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Armourbreaker', art: 'Armourbreaker', keepCap: 'ihShatter', sp: () => ({ ab: 'ih_breakerblow', pen: 1, vs: ['big', .8] }),
+          pro: () => `Breaker's Blow ignores all armour and hits bosses/elites 80% harder; every 4th basic attack hits armoured foes 3× as hard and strips all armour for 8s.` },
+        { name: 'Shatter-Cleave', art: 'Breach the Line', keepCap: 'gbCleaveA', sp: () => ({ ab: 'ih_breakerblow', kill: { cd: 4, mana: 30 } }),
+          pro: () => `Every basic attack cleaves nearby ground foes for 60% damage, and Breaker's Blow kills immediately refund 4s cooldown and 30 mana.` },
+      ],
+    },
+  ]);
+
+  /* ============================================================================================
+     2. CHAINTRAPPERS (frost · Trapcraft)
+     ============================================================================================ */
+  registerCdTrimOn4th('ihbNetCad', 'ih_chainnet', .5);
+  registerCdTrimCond('ihbTripCad', 'ih_caltropfield', .45, tg => tg.stunT > 0);
+  registerCdTrimCond('ihbHarpCad', 'ih_grapple', .45, tg => tg.slowT > 0 || tg.stunT > 0);
+  registerSplash('ihbTripShrap', 'ih_caltropfield', 1.0, .28, '#d4a259', { ground: true, bareOnly: true, shred: 2 });
+  registerPush('ihbTripPush', 'ih_caltropfield', .22);
+  registerSplash('ihbHarpBowl', 'ih_grapple', 1.1, .28, '#7aa6c8', { ground: true, stun: .3 });
+  registerBounce('ihcTwinHarp', 'ih_grapple', .75, '#7aa6c8');
+  registerDelayBurst('ihcMinefield', 'ih_caltropfield', 1.1, .9, '#e0a850', { ground: true, shred: 3, stun: .6 });
+
+  buildBespokeTree(FORCES.ironhold.talents.frost, 'frost', 'chaintrapper', [
+    'Weighted Chains','Leaded Bolas','Strong Arm','Wide Nets','Tangle','Trap Line',
+    'Fast Knots','Bound and Broken','Spiked Caltrops','Dragnet','Bear Trap','Minefield',
+    'Third Wrap','Tripwire','Twin Nets','Double Line','Harpoon Winch','Hooked Chain',
+    'Wing Cords','Trapper','Barbed Chain','Caltrop Bed',
+  ], [
+    {
+      spell: 'ih_chainnet', arch: 'Netter', blurb: 'AoE Stun · Anti-Air · Hold', hue: '#b8c0c8',
+      pitch: 'Casts a heavy chain net that stuns clustered foes and drags flyers down. Build into a wide sky-clearing dragnet or rapid short-range snares.',
+      t1: [
+        { name: 'Third Wrap', tag: 'Control', art: 'Third Wrap', keepCap: 'ihNet3', pro: n => `Every 3rd basic attack throws a chain net that stuns ${(.35 * n).toFixed(2)}s (grounds flyers).` },
+        { name: 'Wing Cords', tag: 'Support', art: 'Wing Cords', keepCap: 'ihfWing', pro: n => `Flyers hit by basic attacks are grounded for ${(.4 * n).toFixed(1)}s so every unit can hit them.` },
+        { name: "Trapper's Haul", tag: 'Mana', art: 'Trapper', keepCap: 'ezHarvest', pro: n => `Each kill restores ${6 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Wide Dragnet', tag: 'Control', art: 'Wide Nets',
+          sp: n => ({ ab: 'ih_chainnet', reach: .35 * n, by: { pin: .3 * n } }),
+          pro: n => `Chain Net reaches +${(.35 * n).toFixed(2)} cells wider and stuns +${(.3 * n).toFixed(1)}s longer.`,
+ },
+        { name: 'Quick Snare', tag: 'Spell', art: 'Fast Knots',
+          sp: n => ({ ab: 'ih_chainnet', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Chain Net's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Sky-Dragger', tag: 'Spell', art: 'Twin Nets',
+          sp: n => [{ ab: 'ih_chainnet', vs: ['flyer', .35 * n], rider: { low: 2 * n } }],
+          pro: n => `Chain Net deals ${35 * n}% more damage to flyers and grounds them for ${2 * n}s.`,
+ },
+        { name: 'Weighted Links', tag: 'Control', art: 'Weighted Chains',
+          sp: n => ({ ab: 'ih_chainnet', rider: { shred: [2 * n, 14], stun: .25 * n } }),
+          pro: n => `Chain Net strips ${2 * n} armour and extends its stun by +${(.25 * n).toFixed(2)}s.`,
+ },
+        { name: 'Tangle Web', tag: 'Support', art: 'Tangle',
+          sp: n => ({ ab: 'ih_chainnet', rider: { slow: [.25 + .1 * n, 3.5], mark: [.1 * n, 5] } }),
+          pro: n => `Netted foes are slowed ${Math.round((.25 + .1 * n) * 100)}% for 3.5s and Exposed (+${10 * n}% damage from all units).`,
+ },
+      ],
+      t4: [
+        { name: 'Barbed Mesh', tag: 'Damage', art: 'Barbed Chain',
+          sp: n => ({ ab: 'ih_chainnet', rider: { bleed: .22 * n, wound: 5 }, vs: ['stunned', .25 * n] }),
+          pro: n => `Chain Net deals ${25 * n}% more damage to stunned foes and leaves them Bleeding (${22 * n}% over 3s) and Wounded.`,
+ },
+        { name: 'Net-and-Whip', tag: 'Damage', art: 'Leaded Bolas', cap: 'ihbNetCad',
+          sp: n => ({ ab: 'ih_chainnet', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Chain Net grants +${25 * n}% attack speed for 3.5s, and every 4th basic hit trims ${(.5 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Dragnet', art: 'Dragnet', sp: () => ({ ab: 'ih_chainnet', reach: .6, by: { pin: .9 }, rider: { shred: [4, 16] } }),
+          pro: () => `Chain Net reaches 0.6 cells wider, stuns 0.9s longer, and strips 4 armour from every foe it catches.` },
+        { name: 'Bola Storm', art: 'Bound and Broken', keepCap: 'ap_ironhold.frost.Bola Storm', sp: () => ({ ab: 'ih_chainnet', kill: { cd: 2.5, mana: 25 } }),
+          pro: () => `Every 5th basic attack hurls 4 extra bolas at nearby foes for full damage, and Chain Net kills refund 2.5s cooldown and 25 mana.` },
+      ],
+    },
+    {
+      spell: 'ih_caltropfield', arch: 'Trapper', blurb: 'Road · Snare · Shred', hue: '#d4a259',
+      pitch: 'Strings an iron wire across the road that trips, stuns, and strips armour. Build into a spiked minefield or rapid road-control tripwires.',
+      t1: [
+        { name: 'Snaring Bolas', tag: 'Control', art: 'Leaded Bolas', keepCap: 'ihSlowK', pro: n => `Each basic attack slows its target ${18 * n}% for 2s.` },
+        { name: 'Tangle', tag: 'Damage', art: 'Tangle', keepCap: 'ihBola2', pro: n => `Basic attacks bounce to a second foe within 1.5 cells for ${50 * n}% damage.` },
+        { name: 'Wire Salvage', tag: 'Mana', art: 'Trapper', sp: n => ({ ab: 'ih_caltropfield', kill: { mana: 14 * n } }), pro: n => `Each foe slain by Tripwire restores ${14 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Double Line', tag: 'Spell', art: 'Double Line',
+          sp: n => ({ ab: 'ih_caltropfield', by: { n: n }, rider: { shred: [n, 14] } }),
+          pro: n => `Tripwire catches ${n} extra foe${n > 1 ? 's' : ''} and strips ${n} extra armour per trip.`,
+ },
+        { name: 'Quick Rig', tag: 'Spell', art: 'Fast Knots',
+          sp: n => ({ ab: 'ih_caltropfield', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Tripwire's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Spiked Caltrops', tag: 'Damage', art: 'Spiked Caltrops',
+          sp: n => ({ ab: 'ih_caltropfield', rider: { bleed: .25 * n, slow: [.25 + .1 * n, 3], wound: 4 } }),
+          pro: n => `Tripped foes bleed for ${25 * n}% attack damage over 3s, are Wounded, and slowed ${Math.round((.25 + .1 * n) * 100)}%.`,
+ },
+        { name: 'Snap-Chain', tag: 'Control', art: 'Trap Line', cap: 'ihbTripPush',
+          sp: n => ({ ab: 'ih_caltropfield', rider: { stun: .3 * n } }),
+          pro: n => `Tripwire snaps ground foes back ${(.22 * n).toFixed(2)} cells and stuns +${(.3 * n).toFixed(1)}s longer.`,
+ },
+        { name: 'Snare Signal', tag: 'Support', art: 'Caltrop Bed',
+          sp: n => ({ ab: 'ih_caltropfield', rider: { mark: [.1 * n, 6] } }),
+          pro: n => `Tripped foes are Exposed for 6s (+${10 * n}% damage from all units).`,
+ },
+      ],
+      t4: [
+        { name: 'Armed Road', tag: 'Damage', art: 'Barbed Chain', cap: 'ihbTripShrap',
+          sp: n => ({ ab: 'ih_caltropfield', vs: ['sundered', .25 * n] }),
+          pro: n => `When Tripwire hits a bare-armour foe, caltrops burst within 1 cell for ${28 * n}% damage and strip 2 armour.`,
+ },
+        { name: "Trapper's Hustle", tag: 'Damage', art: 'Strong Arm', cap: 'ihbTripCad',
+          sp: n => ({ ab: 'ih_caltropfield', haste: [.25 * n, 3.5] }),
+          pro: n => `Laying Tripwire grants +${25 * n}% attack speed for 3.5s, and basic attacks on stunned foes trim ${(.45 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Bear Trap', art: 'Bear Trap', keepCap: 'ihBearTrap', sp: () => ({ ab: 'ih_caltropfield', by: { n: 2 } }),
+          pro: () => `Tripwire catches 2 extra foes; every 6s also sets an automatic Bear Trap that stuns a ground foe 1.5s for 10× attack damage.` },
+        { name: 'Minefield', art: 'Minefield', cap: 'ihcMinefield', sp: () => ({ ab: 'ih_caltropfield', kill: { cd: 2.5 } }),
+          pro: () => `Every tripped foe triggers a delayed 0.45s snare blast within 1.1 cells for 90% damage, stripping 3 armour and stunning 0.6s; kills trim 2.5s off cooldown.` },
+      ],
+    },
+    {
+      spell: 'ih_grapple', arch: 'Harpooner', blurb: 'Pull · Bowling · Execute', hue: '#7aa6c8',
+      pitch: 'Reels a priority target backward through the pack, stunning foes in its path. Build into a long-range boss executioner or multi-target bowling winch.',
+      t1: [
+        { name: 'Long Arm', tag: 'Range', art: 'Strong Arm', mod: n => ({ range: .3 * n }), pro: n => `Increases basic attack range by ${(.3 * n).toFixed(1)} cells.` },
+        { name: 'Fresh Quarry', tag: 'Damage', art: 'Fast Knots', keepCap: 'ezTempo', pro: n => `Each basic attack fires ${4 * n}% faster, up to 5 stacks (2s pause resets).` },
+        { name: 'Winch Reclaim', tag: 'Mana', art: 'Trapper', sp: n => ({ ab: 'ih_grapple', kill: { mana: 18 * n } }), pro: n => `Harpoon Winch kills restore ${18 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Heavy Winch', tag: 'Spell', art: 'Harpoon Winch',
+          sp: n => ({ ab: 'ih_grapple', reach: .5 * n, vs: ['big', .25 * n] }),
+          pro: n => `Harpoon Winch reaches +${(.5 * n).toFixed(1)} cells farther and hits bosses and elites ${25 * n}% harder.`,
+ },
+        { name: 'Short Gaff', tag: 'Spell', art: 'Hooked Chain',
+          sp: n => ({ ab: 'ih_grapple', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Harpoon Winch's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Bowling Reel', tag: 'Control', art: 'Weighted Chains', cap: 'ihbHarpBowl',
+          sp: n => ({ ab: 'ih_grapple' }),
+          pro: n => `Reeled targets slam nearby ground foes within 1.1 cells for ${28 * n}% damage and stun them 0.3s.`,
+ },
+        { name: 'Sky-Harpoon', tag: 'Spell', art: 'Wing Cords',
+          sp: n => [{ ab: 'ih_grapple', vs: ['flyer', .35 * n], rider: { low: 2 * n } }],
+          pro: n => `Harpoon Winch deals ${35 * n}% more damage to flyers and grounds them for ${2 * n}s.`,
+ },
+        { name: 'Gut-Hook', tag: 'Damage', art: 'Barbed Chain',
+          sp: n => ({ ab: 'ih_grapple', rider: { bleed: .25 * n, wound: 5, mark: [.08 * n, 5] } }),
+          pro: n => `Harpoon Winch leaves the target Bleeding (${25 * n}% over 3s), Wounded, and Exposed (+${8 * n}% for 5s).`,
+ },
+      ],
+      t4: [
+        { name: 'Mercy Reel', tag: 'Damage', art: 'Bound and Broken',
+          sp: n => ({ ab: 'ih_grapple', vs: ['low', .35 * n], pen: .3 * n }),
+          pro: n => `Harpoon Winch ignores ${30 * n}% armour and deals ${35 * n}% more damage to foes below half health.`,
+ },
+        { name: 'Reel-and-Strike', tag: 'Damage', art: 'Leaded Bolas', cap: 'ihbHarpCad',
+          sp: n => ({ ab: 'ih_grapple', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Harpoon Winch grants +${25 * n}% attack speed for 3.5s, and basic hits on slowed or stunned foes trim ${(.45 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Spring the Trap', art: 'Bear Trap', keepCap: 'ezk7', sp: () => ({ ab: 'ih_grapple', vs: ['low', .6], kill: { cd: 4 } }),
+          pro: () => `Harpoon Winch hits foes below half health 60% harder (4s cooldown back on kill), and attacks kill non-bosses under 20% health outright.` },
+        { name: 'Twin Harpoons', art: 'Twin Nets', cap: 'ihcTwinHarp', sp: () => ({ ab: 'ih_grapple', rider: { shred: [4, 16] } }),
+          pro: () => `Harpoon Winch strips 4 extra armour and snaps a second hooked chain into another nearby foe for 75% damage.` },
+      ],
+    },
+  ]);
+
+  /* ============================================================================================
+     3. ANVILWRIGHTS (arcane · Smithcraft)
+     ============================================================================================ */
+  registerCdTrimOn4th('ihbBrandCad', 'ih_runebrand', .5);
+  registerCdTrimOn4th('ihbTempCad', 'ih_runeofpower', .6);
+  registerCdTrimCond('ihbBurstCad', 'ih_forgeburst', .45, tg => Math.max(0, (tg.def.armor || 0) - (tg.shredT > 0 ? (tg.shred || 0) : 0)) <= 0);
+  registerSplash('ihbBurstShards', 'ih_forgeburst', 1.1, .28, '#ff9a3a', { bareOnly: true, shred: 2 });
+  registerPush('ihbBurstPush', 'ih_forgeburst', .22);
+  registerDelayBurst('ihcAnvilCata', 'ih_forgeburst', 1.25, .95, '#e86238', { shred: 4, stun: .6 });
+
+  buildBespokeTree(FORCES.ironhold.talents.arcane, 'arcane', 'runesmith', [
+    'Deep Brand','Swift Inscription','Ringing Anvil','Searing Brand','Rune of Fury','Forge Heat',
+    'Brand Chain','Runic Overflow','Masterwork Strike','Runebrand Detonation','Rune Lord','Anvil of Ages',
+    'Swift Tempering','Tempering','Unmaking Blow','Forgelord','Answering Ring','Banked Embers',
+    'Brand Detonation','Kinsmark','Paid in Kind','Quench',
+  ], [
+    {
+      spell: 'ih_runebrand', arch: 'Brand-Smith', blurb: 'Focus · Expose · Detonate', hue: '#ff9a3a',
+      pitch: 'Strikes the toughest foe and burns a glowing brand into it so all allies deal more damage. Build into chain brand detonations or rapid searing stamps.',
+      t1: [
+        { name: 'Deep Brand', tag: 'Support', art: 'Deep Brand', keepCap: 'ihDeepBrand', pro: n => `Basic attacks leave foes Exposed for 4s (+${6 * n}% damage from all units).` },
+        { name: 'Anvil of Ages', tag: 'Damage', art: 'Anvil of Ages', mod: n => ({ rampD: .06 * n, rampDMax: 5 }), pro: n => `Consecutive attacks on the same foe hit ${6 * n}% harder, up to 5 stacks.` },
+        { name: 'Paid in Kind', tag: 'Mana', art: 'Paid in Kind', sp: n => ({ ab: 'ih_runebrand', kill: { mana: 15 * n } }), pro: n => `Each foe slain by Anvilbrand restores ${15 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Deep Inscription', tag: 'Spell', art: 'Kinsmark',
+          sp: n => ({ ab: 'ih_runebrand', reach: .5 * n, rider: { mark: [.1 * n, 6] } }),
+          pro: n => `Anvilbrand reaches +${(.5 * n).toFixed(1)} cells farther and deepens its Expose (+${10 * n}% team damage for 6s).`,
+ },
+        { name: 'Swift Inscription', tag: 'Spell', art: 'Swift Inscription',
+          sp: n => ({ ab: 'ih_runebrand', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Anvilbrand's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Molten Brand', tag: 'Damage', art: 'Searing Brand',
+          sp: n => ({ ab: 'ih_runebrand', rider: { burn: .22 * n }, vs: ['burning', .25 * n] }),
+          pro: n => `Anvilbrand ignites foes (${22 * n}%/s over 3s) and deals ${25 * n}% more damage to burning foes.`,
+ },
+        { name: 'Plate-Melt', tag: 'Damage', art: 'Forge Heat',
+          sp: n => ({ ab: 'ih_runebrand', rider: { shred: [3 * n, 15] }, pen: .25 * n }),
+          pro: n => `Anvilbrand strips ${3 * n} armour for 5s and ignores ${25 * n}% of remaining armour.`,
+ },
+        { name: 'Shock-Rune', tag: 'Control', art: 'Ringing Anvil',
+          sp: n => ({ ab: 'ih_runebrand', rider: { stun: .3 * n, slow: [.25 + .1 * n, 3] } }),
+          pro: n => `Anvilbrand stuns its mark ${(.3 * n).toFixed(1)}s and slows it ${Math.round((.25 + .1 * n) * 100)}% for 3s.`,
+ },
+      ],
+      t4: [
+        { name: 'Overheated Anvil', tag: 'Damage', art: 'Banked Embers', cap: 'ihbHigh50',
+          sp: n => ({ ab: 'ih_runebrand', vs: ['big', .25 * n] }),
+          pro: n => `Anvilbrand hits ${25 * n}% harder against foes above half health and ${25 * n}% harder against bosses/elites.`,
+ },
+        { name: 'Answering Ring', tag: 'Damage', art: 'Answering Ring', cap: 'ihbBrandCad',
+          sp: n => ({ ab: 'ih_runebrand', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Anvilbrand grants +${25 * n}% attack speed for 3.5s, and every 4th basic hit trims ${(.5 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Brand Detonation', art: 'Brand Detonation', cap: 'ihcBrandDet', sp: () => ({ ab: 'ih_runebrand', vs: ['branded', .5] }),
+          pro: () => `Branded foes explode on death for 120% attack damage within 1.1 cells, spreading the brand to every survivor.` },
+        { name: 'Masterwork Brand', art: 'Masterwork Strike', sp: () => ({ ab: 'ih_runebrand', vs: ['big', .75], kill: { cd: 4, mana: 35 } }),
+          pro: () => `Anvilbrand hits bosses and elites 75% harder, and Anvilbrand kills immediately refund 4s cooldown and 35 mana.` },
+      ],
+    },
+    {
+      spell: 'ih_runeofpower', arch: 'Runesmith', blurb: 'Ally Mana · Empower · Support', hue: '#f0c45a',
+      pitch: 'Grants up to 4 nearby allies 30 mana and empowers each one\'s next spell by 50%. Build into full-warband tempering or rapid mana cycling.',
+      t1: [
+        { name: 'Forge Spirit', tag: 'Support', art: 'Forge Heat', keepCap: 'ap_ironhold.arcane.Forge Spirit', pro: n => `Every 3rd basic attack hits again for ${20 * n}% and tempers a nearby ally (+50% next spell).` },
+        { name: 'Flying Sparks', tag: 'Damage', art: 'Brand Chain', keepCap: 'ap_ironhold.arcane.Flying Sparks', pro: n => `Each basic attack sparks 3 nearby foes for ${8 * n}% attack damage.` },
+        { name: 'Quench', tag: 'Mana', art: 'Quench', sp: n => ({ ab: 'ih_runeofpower', cost: -.12 * n }), pro: n => `Reduces Tempering's mana cost by ${12 * n}%.` },
+      ],
+      t2: [
+        { name: 'Grand Tempering', tag: 'Support', art: 'Tempering',
+          sp: n => ({ ab: 'ih_runeofpower', by: { n: n }, reach: .4 * n }),
+          pro: n => `Tempering empowers ${n} extra all${n > 1 ? 'ies' : 'y'} and reaches +${(.4 * n).toFixed(1)} cells farther.`,
+ },
+        { name: 'Swift Tempering', tag: 'Support', art: 'Swift Tempering',
+          sp: n => ({ ab: 'ih_runeofpower', cd: -.16 * n, cost: -.15 * n }),
+          pro: n => `Cuts Tempering's cooldown by ${16 * n}% and mana cost by ${15 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Rune of Fury', tag: 'Support', art: 'Rune of Fury',
+          sp: n => ({ ab: 'ih_runeofpower', haste: [.25 * n, 4] }),
+          pro: n => `Casting Tempering fires up the Anvilwright (+${25 * n}% attack speed for 4s).`,
+ },
+        { name: 'Runic Relay', tag: 'Mana', art: 'Paid in Kind',
+          sp: n => ({ ab: 'ih_runeofpower', ally: 8 * n }),
+          pro: n => `Casting Tempering pulses an extra +${8 * n} mana to every ally within 1.6 cells.`,
+ },
+        { name: 'Searing Sparks', tag: 'Damage', art: 'Searing Brand', keepCap: 'ihSear',
+          pro: n => `Basic attacks set foes burning for ${10 * n}% attack damage/s over 3s.`,
+ },
+      ],
+      t4: [
+        { name: 'Banked Embers', tag: 'Damage', art: 'Banked Embers', keepCap: 'ezFull',
+          pro: n => `At full mana, basic attacks strike ${12 * n}% harder (rewards holding mana before big waves).` },
+        { name: "Smith's Rhythm", tag: 'Support', art: 'Ringing Anvil', cap: 'ihbTempCad',
+          sp: n => ({ ab: 'ih_runeofpower', cd: -.08 * n }),
+          pro: n => `Every 4th basic attack trims ${(.6 * n).toFixed(1)}s off Tempering's cooldown.` },
+      ],
+      t5: [
+        { name: 'Forgelord', art: 'Forgelord', keepCap: 'ihRuneAll', sp: () => ({ ab: 'ih_runeofpower', by: { n: 2 } }),
+          pro: () => `Tempering empowers 2 extra allies, and with Forge Spirit every 3rd basic attack tempers EVERY unit in reach.` },
+        { name: 'Rune Lord', art: 'Rune Lord', sp: () => ({ ab: 'ih_runeofpower', every: 3, ally: 20 }),
+          pro: () => `Every 3rd cast of Tempering refunds its full mana cost and pulses +20 bonus mana to all nearby allies.` },
+      ],
+    },
+    {
+      spell: 'ih_forgeburst', arch: 'Forge-Breaker', blurb: 'AoE · Armour Shatter · Burst', hue: '#e86238',
+      pitch: 'Blasts an area so ally hits strip armour; bare-armour foes erupt in molten bursts. Build into colossal boss-shattering fields or rapid chain-unmaking.',
+      t1: [
+        { name: 'Ringing Strokes', tag: 'Damage', art: 'Ringing Anvil', keepCap: 'ihRing', pro: n => `Basic attacks splash within 0.55 cells for ${40 * n}% damage.` },
+        { name: 'Big Work', tag: 'Damage', art: 'Masterwork Strike', keepCap: 'ezEcho', pro: n => `After casting Unmaking Blow, attack ${30 * n}% faster for 3s.` },
+        { name: 'Molten Reclaim', tag: 'Mana', art: 'Quench', sp: n => ({ ab: 'ih_forgeburst', kill: { mana: 12 * n } }), pro: n => `Each foe slain by Unmaking Blow restores ${12 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Colossal Hammer', tag: 'Spell', art: 'Unmaking Blow',
+          sp: n => ({ ab: 'ih_forgeburst', vs: ['big', .25 * n], rider: { shred: [2 * n, 16] } }),
+          pro: n => `Unmaking Blow strips ${2 * n} extra armour on impact and hits bosses and elites ${25 * n}% harder.`,
+ },
+        { name: 'Rapid Unmaking', tag: 'Spell', art: 'Swift Inscription',
+          sp: n => ({ ab: 'ih_forgeburst', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Unmaking Blow's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Molten Shards', tag: 'Damage', art: 'Runebrand Detonation', cap: 'ihbBurstShards',
+          pro: n => `Bare-armour foes hit by Unmaking Blow spray molten shards within 1.1 cells for ${28 * n}% damage and strip 2 armour.`,
+ },
+        { name: 'Tremor Blow', tag: 'Control', art: 'Kinsmark', cap: 'ihbBurstPush',
+          sp: n => ({ ab: 'ih_forgeburst', rider: { stun: .3 * n } }),
+          pro: n => `Unmaking Blow shoves ground foes back ${(.22 * n).toFixed(2)} cells and stuns them ${(.3 * n).toFixed(1)}s.`,
+ },
+        { name: 'Unmade Plate', tag: 'Support', art: 'Deep Brand',
+          sp: n => ({ ab: 'ih_forgeburst', rider: { mark: [.1 * n, 6], wound: 5 } }),
+          pro: n => `Unmaking Blow Exposes all foes hit for 6s (+${10 * n}% damage from all units) and leaves them Wounded.`,
+ },
+      ],
+      t4: [
+        { name: 'Forge Overload', tag: 'Damage', art: 'Forge Heat',
+          sp: n => ({ ab: 'ih_forgeburst', pen: .3 * n, rider: { burn: .2 * n } }),
+          pro: n => `Unmaking Blow ignores ${30 * n}% armour and ignites every foe hit (${20 * n}%/s over 3s).`,
+ },
+        { name: 'Hammer Cadence', tag: 'Damage', art: 'Answering Ring', cap: 'ihbBurstCad',
+          sp: n => ({ ab: 'ih_forgeburst', haste: [.25 * n, 3.5] }),
+          pro: n => `Basic attacks on bare-armour foes trim ${(.45 * n).toFixed(2)}s off Unmaking Blow's cooldown.` },
+      ],
+      t5: [
+        { name: 'Runic Overflow', art: 'Runic Overflow', sp: () => ({ ab: 'ih_forgeburst', vs: ['big', .45], rider: { shred: [3, 18] }, kill: { cd: 3.5 } }),
+          pro: () => `Unmaking Blow strips 3 extra armour on impact, deals 45% more damage to bosses/elites, and trims 3.5s off cooldown per kill.` },
+        { name: 'Anvil Cataclysm', art: 'Brand Chain', cap: 'ihcAnvilCata', sp: () => ({ ab: 'ih_forgeburst' }),
+          pro: () => `Every foe hit by Unmaking Blow triggers a delayed 0.45s forge collapse within 1.25 cells for 95% damage, stripping 4 armour and stunning 0.6s.` },
+      ],
+    },
+  ]);
+
+  /* ============================================================================================
+     4. FLAK CANNONEERS (storm · Skyclearing)
+     ============================================================================================ */
+  registerCdTrimOn4th('ihbFlakCad', 'ih_flakscreen', .55);
+  registerCdTrimCond('ihbGrapCad', 'ih_grapnel', .5, tg => !!tg.fly);
+  registerCdTrimOn4th('ihbStarCad', 'ih_airburst', .6);
+  registerSplash('ihbGrapSlam', 'ih_grapnel', 1.1, .3, '#58a6d8', { ground: true, stun: .3 });
+  registerSplash('ihbStarBare', 'ih_airburst', 1.2, .3, '#f0b858', { bareOnly: true, shred: 2 });
+  registerDelayBurst('ihcSupernova', 'ih_airburst', 1.4, .95, '#ffd068', { shred: 4, stun: .65 });
+  registerSplash('ihcFlakTempest', 'ih_flakscreen', 1.2, .55, '#76c2b0', { stun: .35, shred: 2 });
+
+  buildBespokeTree(FORCES.ironhold.talents.storm, 'storm', 'flakgunner', [
+    'Tall Elevation','Fast Fuses','Ground Burst','Wing Shredder','Chain-Fed','Shrapnel Cones',
+    'Sky Shatter','Tracer Rounds','Hot Shrapnel','Flak Curtain','Endless Belt','Shellstorm',
+    'Scorched Barrel','Spent Flare','Grapnel Shot','Starshell','Reel In','Barbed Shrapnel','Sky Watch',
+  ], [
+    {
+      spell: 'ih_flakscreen', arch: 'Air-Denial', blurb: 'Zone · Anti-Air · Sustained', hue: '#76c2b0',
+      pitch: 'Fills a patch of sky with shredding flak bursts. Build into an inescapable overhead ceiling or rapid tracer-guided flak curtains.',
+      t1: [
+        { name: 'Torn Wings', tag: 'Damage', art: 'Wing Shredder', keepCap: 'ihfShrap', pro: n => `Basic hits on flyers burst nearby flyers within 1 cell for ${40 * n}% damage.` },
+        { name: 'High Sights', tag: 'Range', art: 'Tall Elevation', keepCap: 'ap_ironhold.storm.High Sights', pro: n => `Basic range against flyers is ${(.3 * n).toFixed(1)} cells longer.` },
+        { name: 'Flak Salvage', tag: 'Mana', art: 'Spent Flare', sp: n => ({ ab: 'ih_flakscreen', kill: { mana: 10 * n } }), pro: n => `Each foe slain by Flak Screen restores ${10 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Wide Curtain', tag: 'Spell', art: 'Flak Curtain',
+          sp: n => ({ ab: 'ih_flakscreen', by: { dur: n }, reach: .35 * n }),
+          pro: n => `Flak Screen lasts +${n}s longer and covers +${(.35 * n).toFixed(2)} cells wider.`,
+ },
+        { name: 'Fast Fuses', tag: 'Spell', art: 'Fast Fuses',
+          sp: n => ({ ab: 'ih_flakscreen', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Flak Screen's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Wing-Shredder', tag: 'Spell', art: 'Shrapnel Cones',
+          sp: n => [{ ab: 'ih_flakscreen', vs: ['flyer', .35 * n], rider: { low: 1.5 * n } }],
+          pro: n => `Flak Screen deals ${35 * n}% more damage to flyers and grounds them for ${(1.5 * n).toFixed(1)}s.`,
+ },
+        { name: 'Hot Shrapnel', tag: 'Damage', art: 'Hot Shrapnel',
+          sp: n => ({ ab: 'ih_flakscreen', rider: { burn: .18 * n, wound: 4 } }),
+          pro: n => `Flak Screen ignites foes (${18 * n}%/s over 3s) and leaves them Wounded.`,
+ },
+        { name: 'Spotter Smoke', tag: 'Support', art: 'Sky Watch',
+          sp: n => ({ ab: 'ih_flakscreen', rider: { mark: [.1 * n, 5], slow: [.2 + .1 * n, 2.5] } }),
+          pro: n => `Foes under Flak Screen are slowed ${Math.round((.2 + .1 * n) * 100)}% and Exposed (+${10 * n}% damage from all units).`,
+ },
+      ],
+      t4: [
+        { name: 'Scorched Barrel', tag: 'Damage', art: 'Scorched Barrel',
+          sp: n => ({ ab: 'ih_flakscreen', pen: .3 * n, rider: { shred: [2 * n, 14] } }),
+          pro: n => `Flak Screen ignores ${30 * n}% armour and strips ${2 * n} armour for 5s.`,
+ },
+        { name: 'Chain-Fed Flak', tag: 'Damage', art: 'Chain-Fed', cap: 'ihbFlakCad',
+          sp: n => ({ ab: 'ih_flakscreen', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Flak Screen speeds up basic fire by ${25 * n}% for 3.5s, and every 4th basic shot trims ${(.55 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Iron Ceiling', art: 'Endless Belt', keepCap: 'ihfCeil', sp: () => ({ ab: 'ih_flakscreen' }),
+          pro: () => `Flak Screen hangs a ceiling of flak over full reach while it lasts: every 0.5s, every flyer under it takes 80% attack damage.` },
+        { name: 'Flak Tempest', art: 'Shellstorm', cap: 'ihcFlakTempest', sp: () => ({ ab: 'ih_flakscreen', kill: { cd: 2 } }),
+          pro: () => `Flak Screen bursts shock-rings within 1.2 cells for 55% damage, stripping 2 armour and stunning 0.35s; kills trim 2s off cooldown.` },
+      ],
+    },
+    {
+      spell: 'ih_grapnel', arch: 'Sky-Hunter', blurb: 'Pull-Down · Slam · Bosses', hue: '#58a6d8',
+      pitch: 'Fires a heavy harpoon that drags flyers onto the road and slams ground foes below. Build into triple sky-hooks or heavy boss-anchoring slams.',
+      t1: [
+        { name: 'Sky Shatter', tag: 'Damage', art: 'Sky Shatter', keepCap: 'ihCrash', pro: n => `Flyers killed crash down onto ground foes within 0.8 cells for ${n}× attack damage.` },
+        { name: 'Barbed Shrapnel', tag: 'Damage', art: 'Barbed Shrapnel', mod: n => ({ woundOn: 2 * n }), pro: n => `Basic attacks leave foes Wounded for ${2 * n}s.` },
+        { name: 'Hook Reclaim', tag: 'Mana', art: 'Spent Flare', sp: n => ({ ab: 'ih_grapnel', kill: { mana: 15 * n } }), pro: n => `Grapnel Shot kills restore ${15 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Long Line', tag: 'Spell', art: 'Tall Elevation',
+          sp: n => ({ ab: 'ih_grapnel', reach: .55 * n, vs: ['big', .25 * n] }),
+          pro: n => `Grapnel Shot reaches +${(.55 * n).toFixed(2)} cells farther and hits bosses and elites ${25 * n}% harder.`,
+ },
+        { name: 'Quick Winch', tag: 'Spell', art: 'Fast Fuses',
+          sp: n => ({ ab: 'ih_grapnel', cd: -.16 * n, cost: -.15 * n }),
+          pro: n => `Cuts Grapnel Shot's cooldown by ${16 * n}% and mana cost by ${15 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Crash-Landing', tag: 'Damage', art: 'Ground Burst', cap: 'ihbGrapSlam',
+          sp: n => ({ ab: 'ih_grapnel' }),
+          pro: n => `Grapnel Shot slams ground foes within 1.1 cells for ${30 * n}% damage and stuns them 0.3s.`,
+ },
+        { name: 'Barbed Hook', tag: 'Damage', art: 'Hot Shrapnel',
+          sp: n => ({ ab: 'ih_grapnel', rider: { shred: [3 * n, 15], bleed: .22 * n, wound: 5 } }),
+          pro: n => `Grapnel Shot strips ${3 * n} armour and leaves targets Bleeding (${22 * n}% over 3s) and Wounded.`,
+ },
+        { name: 'Sky-Pin', tag: 'Support', art: 'Sky Watch',
+          sp: n => ({ ab: 'ih_grapnel', rider: { low: 2 * n, mark: [.1 * n, 6] } }),
+          pro: n => `Grapnel Shot keeps flyers grounded +${2 * n}s longer and Exposes hooked foes (+${10 * n}% team damage for 6s).`,
+ },
+      ],
+      t4: [
+        { name: 'Heavy Calibre', tag: 'Damage', art: 'Scorched Barrel', keepCap: 'ihfHeavy',
+          sp: n => ({ ab: 'ih_grapnel', vs: ['grounded', .3 * n] }),
+          pro: n => `Fires 12% slower per rank, but basic shells hit ${25 * n}% harder and Grapnel deals ${30 * n}% more to grounded flyers.`,
+ },
+        { name: 'Winch-and-Fire', tag: 'Damage', art: 'Chain-Fed', cap: 'ihbGrapCad',
+          sp: n => ({ ab: 'ih_grapnel', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Grapnel Shot grants +${25 * n}% attack speed for 3.5s, and basic hits on flyers trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Hook the Sky', art: 'Reel In', keepCap: 'ihoHooks', sp: () => ({ ab: 'ih_grapnel' }),
+          pro: () => `Grapnel Shot fires 3 hooks at once, dragging down the 3 toughest foes in reach (flyers first).` },
+        { name: 'Sky-Anchor', art: 'Tracer Rounds', sp: () => ({ ab: 'ih_grapnel', vs: ['flyer', 1], pen: .8, kill: { cd: 4, mana: 30 } }),
+          pro: () => `Grapnel Shot ignores 80% armour and deals double damage to flyers; kills immediately refund 4s cooldown and 30 mana.` },
+      ],
+    },
+    {
+      spell: 'ih_airburst', arch: 'Siege-Flak', blurb: 'Flare · Shred · Ground', hue: '#f0b858',
+      pitch: 'Bursts an illuminating flare that grounds flyers and strips armour. Build into a cratering siege shell or blinding phosphor bombardment.',
+      t1: [
+        { name: 'Steel-Cored', tag: 'Damage', art: 'Shrapnel Cones', mod: n => ({ armorPen: .25 * n }), pro: n => `Basic shells ignore ${25 * n}% of armour.` },
+        { name: 'Big Game', tag: 'Damage', art: 'Sky Shatter', keepCap: 'ihfBig', pro: n => `Basic attacks deal ${20 * n}% more damage to bosses, leaders, and elites.` },
+        { name: 'Flare Reclaim', tag: 'Mana', art: 'Spent Flare', sp: n => ({ ab: 'ih_airburst', kill: { mana: 14 * n } }), pro: n => `Starshell kills restore ${14 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Siege-Flare', tag: 'Spell', art: 'Starshell',
+          sp: n => ({ ab: 'ih_airburst', vs: ['big', .28 * n], rider: { shred: [2 * n, 16] } }),
+          pro: n => `Starshell strips ${2 * n} extra armour and deals ${28 * n}% more damage to bosses and elites.`,
+ },
+        { name: 'Signal Flare', tag: 'Spell', art: 'Fast Fuses',
+          sp: n => ({ ab: 'ih_airburst', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Starshell's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Blinding Flare', tag: 'Control', art: 'Tracer Rounds',
+          sp: n => ({ ab: 'ih_airburst', rider: { stun: .3 * n, slow: [.2 + .1 * n, 3] } }),
+          pro: n => `Starshell blinds foes, stunning them ${(.3 * n).toFixed(1)}s and slowing them ${Math.round((.2 + .1 * n) * 100)}% for 3s.`,
+ },
+        { name: 'Phosphor Rain', tag: 'Damage', art: 'Hot Shrapnel',
+          sp: n => ({ ab: 'ih_airburst', rider: { burn: .22 * n, wound: 5 }, vs: ['burning', .25 * n] }),
+          pro: n => `Starshell ignites every foe beneath (${22 * n}%/s over 3s), Wounds them, and hits burning foes ${25 * n}% harder.`,
+ },
+        { name: 'Target Illumination', tag: 'Support', art: 'Sky Watch',
+          sp: n => ({ ab: 'ih_airburst', rider: { mark: [.1 * n, 6], low: 2 * n } }),
+          pro: n => `Starshell Exposes every foe beneath for 6s (+${10 * n}% team damage) and extends flyer grounding by +${2 * n}s.`,
+ },
+      ],
+      t4: [
+        { name: 'High-Explosive', tag: 'Damage', art: 'Scorched Barrel', cap: 'ihbStarBare',
+          sp: n => ({ ab: 'ih_airburst', pen: .3 * n }),
+          pro: n => `Starshell ignores ${30 * n}% armour, and bare-armour foes erupt within 1.2 cells for ${30 * n}% damage.`,
+ },
+        { name: 'Tracer Cadence', tag: 'Damage', art: 'Chain-Fed', cap: 'ihbStarCad',
+          sp: n => ({ ab: 'ih_airburst', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Starshell speeds up basic fire by ${25 * n}% for 3.5s, and every 4th basic shot trims ${(.6 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Wrecking Round', art: 'Ground Burst', keepCap: 'ihfWreck', sp: () => ({ ab: 'ih_airburst' }),
+          pro: () => `Starshell becomes a massive siege shell: 2.6× damage to ground foes within 1.6 cells, leaving a burning crater for 4s.` },
+        { name: 'Supernova Flare', art: 'Shellstorm', cap: 'ihcSupernova', sp: () => ({ ab: 'ih_airburst', kill: { cd: 3 } }),
+          pro: () => `Starshell echoes 0.45s later in a 1.4-cell blinding blast for 95% damage, stripping 4 armour and stunning 0.65s; kills trim 3s off cooldown.` },
+      ],
+    },
+  ]);
+
+  /* ============================================================================================
+     5. STEAMHAMMERS (earth · Steamcraft)
+     ============================================================================================ */
+  registerCdTrimCond('ihbSlamCad', 'ih_pressureslam', .45, tg => tg.shredT > 0 && tg.shred > 0);
+  registerCdTrimOn4th('ihbVentCad', 'ih_steamvent', .55);
+  registerCdTrimCond('ihbPistCad', 'ih_pistondrive', .5, tg => tg.stunT > 0);
+  registerPush('ihbSlamPush', 'ih_pressureslam', .25);
+  registerSplash('ihbSlamBare', 'ih_pressureslam', 1.1, .3, '#e89c52', { ground: true, bareOnly: true, shred: 2 });
+  registerSplash('ihbVentBare', 'ih_steamvent', 1.0, .26, '#d8723a', { ground: true, bareOnly: true, shred: 2 });
+  registerSplash('ihbPistBowl', 'ih_pistondrive', 1.2, .3, '#f0b648', { ground: true, stun: .3 });
+  registerDelayBurst('ihcBoilerBurst', 'ih_pressureslam', 1.35, .95, '#ff9848', { ground: true, shred: 4, stun: .6 });
+  registerDelayBurst('ihcSeismic', 'ih_steamvent', 1.3, .85, '#e87a3a', { ground: true, stun: .65, push: .35 });
+
+  buildBespokeTree(FORCES.ironhold.talents.earth, 'earth', 'steamhammer', [
+    'Wide Anvil','Tight Valves','Cracking Blows','Tremor Step','Scalding Steam','Rivet Popper',
+    'Echoing Slam','Safety Valve','Piston Rhythm','Groundsplitter','Overpressure','Molten Rivets',
+    'Packed Crowd','Steam in the Cracks','Pile Driver','Steam Uppercut','Line Them Up','Hammer Home',
+    'Pressure Gauge','Steam Jacket','Piledriven',
+  ], [
+    {
+      spell: 'ih_pressureslam', arch: 'Juggernaut', blurb: 'Heat Dump · AoE · Shred', hue: '#e89c52',
+      pitch: 'Slams every ground foe in reach, stripping armour and dumping Heat for double impact. Build into earth-splitting shocks or rapid scalding vents.',
+      t1: [
+        { name: 'Building Pressure', tag: 'Damage', art: 'Pressure Gauge', keepCap: 'ezTempo', pro: n => `Each basic slam swings ${4 * n}% faster, up to 5 stacks (2s pause resets).` },
+        { name: 'Packed Crowd', tag: 'Damage', art: 'Packed Crowd', keepCap: 'ihfCrowd', pro: n => `Basic slams hit ${6 * n}% harder for each extra ground foe struck (up to 4 more).` },
+        { name: 'Steam Reclaim', tag: 'Mana', art: 'Tight Valves', sp: n => ({ ab: 'ih_pressureslam', kill: { mana: 12 * n } }), pro: n => `Pressure Slam kills restore ${12 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Max-Pressure Dump', tag: 'Spell', art: 'Overpressure',
+          sp: n => ({ ab: 'ih_pressureslam', vs: ['big', .28 * n], rider: { shred: [2 * n, 16] } }),
+          pro: n => `Pressure Slam strips ${2 * n} extra armour and hits bosses and elites ${28 * n}% harder.`,
+ },
+        { name: 'Controlled Vent', tag: 'Spell', art: 'Safety Valve',
+          sp: n => ({ ab: 'ih_pressureslam', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Pressure Slam's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Scalding Blast', tag: 'Damage', art: 'Scalding Steam',
+          sp: n => ({ ab: 'ih_pressureslam', rider: { burn: .22 * n, wound: 4 } }),
+          pro: n => `Pressure Slam ignites foes (${22 * n}%/s over 3s) and leaves them Wounded.`,
+ },
+        { name: 'Quake Shock', tag: 'Control', art: 'Echoing Slam', cap: 'ihbSlamPush',
+          sp: n => ({ ab: 'ih_pressureslam', rider: { stun: .3 * n } }),
+          pro: n => `Pressure Slam shoves ground foes back ${(.25 * n).toFixed(2)} cells and stuns them ${(.3 * n).toFixed(1)}s.`,
+ },
+        { name: 'Cracked Earth', tag: 'Support', art: 'Tremor Step',
+          sp: n => ({ ab: 'ih_pressureslam', rider: { slow: [.25 + .1 * n, 3], mark: [.1 * n, 5] } }),
+          pro: n => `Pressure Slam slows ground foes ${Math.round((.25 + .1 * n) * 100)}% for 3s and Exposes them (+${10 * n}% team damage).`,
+ },
+      ],
+      t4: [
+        { name: 'Overpressured Core', tag: 'Damage', art: 'Steam Jacket', cap: 'ihbSlamBare',
+          sp: n => ({ ab: 'ih_pressureslam', pen: .3 * n }),
+          pro: n => `Pressure Slam ignores ${30 * n}% armour, and bare-armour foes burst within 1.1 cells for ${30 * n}% damage.`,
+ },
+        { name: 'Piston Tempo', tag: 'Damage', art: 'Piston Rhythm', cap: 'ihbSlamCad',
+          sp: n => ({ ab: 'ih_pressureslam', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Pressure Slam grants +${25 * n}% attack speed for 3.5s, and basic hits on sundered foes trim ${(.45 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Groundsplitter', art: 'Groundsplitter', keepCap: 'ihoSplit', sp: () => ({ ab: 'ih_pressureslam', vs: ['sundered', .5] }),
+          pro: () => `Pressure Slam hits sundered foes 50% harder, and every 4th basic attack sends a 2-cell ground crack for 200% attack damage.` },
+        { name: 'Boiler Burst', art: 'Wide Anvil', cap: 'ihcBoilerBurst', sp: () => ({ ab: 'ih_pressureslam', kill: { cd: 3 } }),
+          pro: () => `Pressure Slam triggers a delayed 0.45s boiler shockwave within 1.35 cells for 95% damage, stripping 4 armour and stunning 0.6s; kills trim 3s off cooldown.` },
+      ],
+    },
+    {
+      spell: 'ih_steamvent', arch: 'Rivet-Breaker', blurb: 'Multi-Slam · Heat · Chain', hue: '#d8723a',
+      pitch: 'Delivers 4 rapid slams to all nearby ground foes, building Heat and stripping armour. Build into chain-exploding Molten Rivets or seismic stunlocks.',
+      t1: [
+        { name: 'Steam Jets', tag: 'Damage', art: 'Scalding Steam', keepCap: 'ap_ironhold.earth.Steam Jets', pro: n => `Basic attacks spray steam within 1.2 cells for ${12 * n}% damage.` },
+        { name: 'Steam in Cracks', tag: 'Damage', art: 'Steam in the Cracks', keepCap: 'ihfCracks', pro: n => `Basic attacks strip ${n} armour for 4s, and Steam Bursts ignite foes.` },
+        { name: 'Condenser', tag: 'Mana', art: 'Tight Valves', sp: n => ({ ab: 'ih_steamvent', kill: { mana: 10 * n } }), pro: n => `Pile Driver kills restore ${10 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Extended Cycle', tag: 'Spell', art: 'Pile Driver',
+          sp: n => ({ ab: 'ih_steamvent', rider: { shred: [n, 16] }, vs: ['sundered', .2 * n] }),
+          pro: n => `Pile Driver strips ${n} extra armour per slam and hits sundered foes ${20 * n}% harder.`,
+ },
+        { name: 'Short Pounding', tag: 'Spell', art: 'Safety Valve',
+          sp: n => ({ ab: 'ih_steamvent', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Pile Driver's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Rivet-Popper', tag: 'Damage', art: 'Rivet Popper', cap: 'ihbVentBare',
+          pro: n => `Bare-armour foes struck by Pile Driver burst hot rivets within 1 cell for ${26 * n}% damage and strip 2 armour.`,
+ },
+        { name: 'Tremor Rhythm', tag: 'Control', art: 'Tremor Step',
+          sp: n => ({ ab: 'ih_steamvent', rider: { stun: .25 * n, slow: [.2 + .1 * n, 2.5] } }),
+          pro: n => `Pile Driver stuns ground foes ${(.25 * n).toFixed(2)}s and slows them ${Math.round((.2 + .1 * n) * 100)}% for 2.5s.`,
+ },
+        { name: 'Seismic Fracture', tag: 'Support', art: 'Cracking Blows',
+          sp: n => ({ ab: 'ih_steamvent', rider: { mark: [.1 * n, 5], bleed: .18 * n } }),
+          pro: n => `Pile Driver Exposes foes (+${10 * n}% team damage for 5s) and leaves them Bleeding (${18 * n}% over 3s).`,
+ },
+      ],
+      t4: [
+        { name: 'Red-Hot Piston', tag: 'Damage', art: 'Overpressure',
+          sp: n => ({ ab: 'ih_steamvent', rider: { burn: .2 * n }, vs: ['burning', .25 * n] }),
+          pro: n => `Pile Driver ignites foes (${20 * n}%/s over 3s) and deals ${25 * n}% more damage to burning foes.`,
+ },
+        { name: 'Hydraulic Drive', tag: 'Damage', art: 'Piston Rhythm', cap: 'ihbVentCad',
+          sp: n => ({ ab: 'ih_steamvent', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Pile Driver grants +${25 * n}% attack speed for 3.5s, and every 4th basic slam trims ${(.55 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Molten Rivets', art: 'Molten Rivets', keepCap: 'ihcRivets', sp: () => ({ ab: 'ih_steamvent' }),
+          pro: () => `Foes stripped of armour in the last 4s burst on death within 0.9 cells for a full attack — and chain-burst other stripped foes.` },
+        { name: 'Seismic Hammer', art: 'Piledriven', cap: 'ihcSeismic', sp: () => ({ ab: 'ih_steamvent', kill: { cd: 2.5 } }),
+          pro: () => `Pile Driver triggers a delayed 0.45s seismic shockwave within 1.3 cells for 85% damage, shoving foes back and stunning 0.65s; kills trim 2.5s off cooldown.` },
+      ],
+    },
+    {
+      spell: 'ih_pistondrive', arch: 'Piston-Crusher', blurb: 'Knockback · Bosses · Impact', hue: '#f0b648',
+      pitch: 'Launches a target backward into the pack with a massive landing shockwave. Build into a boss-shattering piston or crowd-bowling uppercut.',
+      t1: [
+        { name: 'Hammer Home', tag: 'Damage', art: 'Hammer Home', keepCap: 'ihoHome', pro: n => `Single-target slams hit ${40 * n}% harder; hits on stunned foes hit ${20 * n}% harder and add Heat.` },
+        { name: 'First to Anvil', tag: 'Damage', art: 'Line Them Up', keepCap: 'ap_ironhold.earth.First to the Anvil', pro: n => `Deals ${25 * n}% more basic damage to foes no other unit has hit yet.` },
+        { name: 'Piston Vent', tag: 'Mana', art: 'Tight Valves', sp: n => ({ ab: 'ih_pistondrive', kill: { mana: 18 * n } }), pro: n => `Steam Uppercut kills restore ${18 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Titan Piston', tag: 'Spell', art: 'Steam Uppercut',
+          sp: n => ({ ab: 'ih_pistondrive', vs: ['big', .3 * n], pen: .3 * n }),
+          pro: n => `Steam Uppercut ignores ${30 * n}% armour and deals ${30 * n}% more damage to bosses and elites.`,
+ },
+        { name: 'Quick Jab', tag: 'Spell', art: 'Safety Valve',
+          sp: n => ({ ab: 'ih_pistondrive', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Steam Uppercut's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Bowling Impact', tag: 'Damage', art: 'Echoing Slam', cap: 'ihbPistBowl',
+          sp: n => ({ ab: 'ih_pistondrive' }),
+          pro: n => `Landing shockwave blasts ground foes within 1.2 cells for ${30 * n}% damage and stuns them 0.3s.`,
+ },
+        { name: 'Jaw-Breaker', tag: 'Control', art: 'Cracking Blows',
+          sp: n => ({ ab: 'ih_pistondrive', rider: { stun: .35 * n, shred: [3 * n, 15] } }),
+          pro: n => `Steam Uppercut stuns foes ${(.35 * n).toFixed(2)}s and strips ${3 * n} armour for 5s.`,
+ },
+        { name: 'Exposed Flank', tag: 'Support', art: 'Steam Jacket',
+          sp: n => ({ ab: 'ih_pistondrive', rider: { mark: [.1 * n, 6], wound: 5 } }),
+          pro: n => `Steam Uppercut Exposes foes hit for 6s (+${10 * n}% team damage) and leaves them Wounded.`,
+ },
+      ],
+      t4: [
+        { name: 'Full Steam', tag: 'Damage', art: 'Overpressure', cap: 'ihbHigh50',
+          sp: n => ({ ab: 'ih_pistondrive' }),
+          pro: n => `Steam Uppercut hits ${25 * n}% harder against foes above half health.`,
+ },
+        { name: 'Follow-Through', tag: 'Damage', art: 'Piston Rhythm', cap: 'ihbPistCad',
+          sp: n => ({ ab: 'ih_pistondrive', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Steam Uppercut grants +${25 * n}% attack speed for 3.5s, and basic hits on stunned foes trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Pressure Builds', art: 'Pressure Gauge', keepCap: 'ezk8', sp: () => ({ ab: 'ih_pistondrive', pen: .6, kill: { cd: 4 } }),
+          pro: () => `Steam Uppercut ignores 60% armour (4s cooldown back on kill); basic attacks also hit 10% harder per nearby ground foe (up to 50%).` },
+        { name: 'Sky-Launch', art: 'Wide Anvil', sp: () => ({ ab: 'ih_pistondrive', vs: ['big', .85], rider: { stun: 1.0, shred: [6, 18] } }),
+          pro: () => `Steam Uppercut deals 85% more damage to bosses and elites, strips 6 armour, and stuns targets for a full extra 1.0s.` },
+      ],
+    },
+  ]);
+
+  /* ============================================================================================
+     6. EARTHSHAKER MORTARS (cannon · Bombardry)
+     ============================================================================================ */
+  registerCdTrimCond('ihbIncCad', 'ih_incendiary', .5, tg => tg.burnT > 0);
+  registerCdTrimOn4th('ihbSkipCad', 'ih_shrapnelround', .55);
+  registerCdTrimCond('ihbDropCad', 'ih_bombard', .5, tg => tg.slowT > 0 || tg.stunT > 0);
+  registerPush('ihbSkipPush', 'ih_shrapnelround', .2);
+  registerPush('ihbDropPush', 'ih_bombard', .25);
+  registerSplash('ihbDropBare', 'ih_bombard', 1.3, .3, '#d69842', { ground: true, bareOnly: true, shred: 3 });
+  registerDelayBurst('ihcFirestorm', 'ih_incendiary', 1.4, .9, '#ff7a28', { ground: true, shred: 2 });
+  registerBounce('ihcRicoStorm', 'ih_shrapnelround', .65, '#e2b658');
+  registerDelayBurst('ihcQuakeCrater', 'ih_bombard', 1.5, .95, '#d69842', { ground: true, stun: .8, push: .4 });
+
+  buildBespokeTree(FORCES.ironhold.talents.cannon, 'cannon', 'mortarcrew', [
+    'Heavy Charges','Elevation Tables','Pitch-Soaked Wadding','Rattling Blast','Ranging Shots','Shrapnel Casing',
+    'Big Bertha','Double Crew','Firestorm','Quake Shell','Creeping Barrage','Napalm',
+    'Glowing Casings','Whistling Shells','Skipping Shell','Red-Hot Tube','Clinging Fire','The Long Drop',
+    'Walking Fire','Ringing Ears','Powder Runners',
+  ], [
+    {
+      spell: 'ih_incendiary', arch: 'Pyro-Mortar', blurb: 'Firebomb · Burn · Zone', hue: '#ff8a3a',
+      pitch: 'Fires a massive double-radius firebomb onto clustered ground foes. Build into a blazing Napalm sea or rapid phosphorus barrages.',
+      t1: [
+        { name: 'Pitch-Soaked', tag: 'Damage', art: 'Pitch-Soaked Wadding', keepCap: 'ihPitch', pro: n => `Basic shells ignite the blast for ${8 * n}% attack damage/s over 3s.` },
+        { name: 'Glowing Casings', tag: 'Damage', art: 'Glowing Casings', keepCap: 'ihfCasing', pro: n => `Basic hits on burning ground foes strip ${n === 1 ? 1 : 3} armour for 4s.` },
+        { name: 'Ash Reclaim', tag: 'Mana', art: 'Powder Runners', sp: n => ({ ab: 'ih_incendiary', kill: { mana: 12 * n } }), pro: n => `Incendiary Round kills restore ${12 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Heavy Firebomb', tag: 'Spell', art: 'Heavy Charges',
+          sp: n => ({ ab: 'ih_incendiary', reach: .45 * n, rider: { burn: .22 * n } }),
+          pro: n => `Incendiary Round reaches +${(.45 * n).toFixed(2)} cells farther and ignites foes for ${22 * n}%/s over 3s.`,
+ },
+        { name: 'Quick Lob', tag: 'Spell', art: 'Double Crew',
+          sp: n => ({ ab: 'ih_incendiary', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Incendiary Round's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Clinging Fire', tag: 'Control', art: 'Clinging Fire',
+          sp: n => ({ ab: 'ih_incendiary', rider: { slow: [.2 + .12 * n, 3.5], burn: .15 * n } }),
+          pro: n => `Incendiary Round coats foes in sticky fire, slowing them ${Math.round((.2 + .12 * n) * 100)}% for 3.5s.`,
+ },
+        { name: 'White Phosphorus', tag: 'Damage', art: 'Red-Hot Tube',
+          sp: n => ({ ab: 'ih_incendiary', rider: { shred: [2 * n, 14], wound: 5 } }),
+          pro: n => `Incendiary Round strips ${2 * n} armour and leaves foes Wounded for 5s.`,
+ },
+        { name: 'Blazing Beacon', tag: 'Support', art: 'Ranging Shots',
+          sp: n => ({ ab: 'ih_incendiary', rider: { mark: [.1 * n, 5] }, vs: ['burning', .2 * n] }),
+          pro: n => `Incendiary Round Exposes foes (+${10 * n}% team damage for 5s) and hits burning foes ${20 * n}% harder.`,
+ },
+      ],
+      t4: [
+        { name: 'Flare-Up', tag: 'Damage', art: 'Walking Fire', keepCap: 'mtFlare', cap: 'mtFlare',
+          sp: n => ({ ab: 'ih_incendiary', vs: ['burning', .22 * n] }),
+          pro: n => `Incendiary Round makes burning foes flare up in a 0.8-cell fire blast and hits burning foes ${22 * n}% harder.`,
+ },
+        { name: 'Fire Crew', tag: 'Damage', art: 'Elevation Tables', cap: 'ihbIncCad',
+          sp: n => ({ ab: 'ih_incendiary', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Incendiary Round grants +${25 * n}% fire rate for 3.5s, and basic hits on burning foes trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Napalm', art: 'Napalm', keepCap: 'mtNapalm', sp: () => ({ ab: 'ih_incendiary' }),
+          pro: () => `Incendiary Round floods the road within 1.5 cells with burning pitch for 6s, dealing 100% physical attack damage/s.` },
+        { name: 'Firestorm', art: 'Firestorm', cap: 'ihcFirestorm', sp: () => ({ ab: 'ih_incendiary', kill: { cd: 2.5 } }),
+          pro: () => `Incendiary Round triggers a delayed 0.45s secondary firestorm within 1.4 cells for 90% damage and 2 shred; kills trim 2.5s off cooldown.` },
+      ],
+    },
+    {
+      spell: 'ih_shrapnelround', arch: 'Road-Sweeper', blurb: 'Multi-Bounce · Shred · Tempo', hue: '#e2b658',
+      pitch: 'Skips a shell back up the road for 3 armour-shredding bursts. Build into a 6-bounce Creeping Barrage or rapid rattling road-clearers.',
+      t1: [
+        { name: 'Cluster Round', tag: 'Damage', art: 'Shrapnel Casing', mod: n => ({ splash: 1 + .1 * n }), pro: n => `Increases basic mortar splash radius by ${10 * n}%.` },
+        { name: 'Switchback', tag: 'Damage', art: 'Ranging Shots', keepCap: 'ap_ironhold.cannon.Switchback', pro: n => `Next basic shell on a foe re-entering range deals ${50 * n}% more damage.` },
+        { name: 'Brass Runners', tag: 'Mana', art: 'Powder Runners', sp: n => ({ ab: 'ih_shrapnelround', kill: { mana: 12 * n } }), pro: n => `Skipping Shell kills restore ${12 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Long Skip', tag: 'Spell', art: 'Skipping Shell',
+          sp: n => ({ ab: 'ih_shrapnelround', by: { n: n }, rider: { shred: [n, 16] } }),
+          pro: n => `Skipping Shell bounces ${n} extra time${n > 1 ? 's' : ''} and strips ${n} extra armour per bounce.`,
+ },
+        { name: 'Short Hop', tag: 'Spell', art: 'Double Crew',
+          sp: n => ({ ab: 'ih_shrapnelround', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Skipping Shell's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Shrapnel Casing', tag: 'Damage', art: 'Glowing Casings',
+          sp: n => ({ ab: 'ih_shrapnelround', rider: { bleed: .22 * n, wound: 4 } }),
+          pro: n => `Every bounce leaves foes Bleeding (${22 * n}% over 3s) and Wounded.`,
+ },
+        { name: 'Rattling Blast', tag: 'Control', art: 'Rattling Blast', cap: 'ihbSkipPush',
+          sp: n => ({ ab: 'ih_shrapnelround', rider: { stun: .25 * n } }),
+          pro: n => `Every bounce shoves ground foes back ${(.2 * n).toFixed(1)} cells and stuns them ${(.25 * n).toFixed(2)}s.`,
+ },
+        { name: 'Ranging Skips', tag: 'Support', art: 'Elevation Tables',
+          sp: n => ({ ab: 'ih_shrapnelround', rider: { mark: [.1 * n, 5], slow: [.2 + .1 * n, 2.5] } }),
+          pro: n => `Skipping Shell slows foes ${Math.round((.2 + .1 * n) * 100)}% and Exposes them (+${10 * n}% team damage for 5s).`,
+ },
+      ],
+      t4: [
+        { name: 'Hot Iron Skips', tag: 'Damage', art: 'Red-Hot Tube',
+          sp: n => ({ ab: 'ih_shrapnelround', rider: { burn: .18 * n }, vs: ['sundered', .25 * n] }),
+          pro: n => `Skipping Shell ignites foes and deals ${25 * n}% more damage to foes missing armour.`,
+ },
+        { name: 'Loader Cadence', tag: 'Damage', art: 'Walking Fire', cap: 'ihbSkipCad',
+          sp: n => ({ ab: 'ih_shrapnelround', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Skipping Shell grants +${25 * n}% fire rate for 3.5s, and every 4th basic shell trims ${(.55 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Creeping Barrage', art: 'Creeping Barrage', keepCap: 'mtSkip', sp: () => ({ ab: 'ih_shrapnelround', by: { n: 3 }, rider: { shred: [2, 16] }, kill: { cd: 2 } }),
+          pro: () => `Skipping Shell bounces 3 extra times up the road, stripping 2 extra armour per bounce and trimming 2s off cooldown per kill.` },
+        { name: 'Ricochet Storm', art: 'Ringing Ears', cap: 'ihcRicoStorm', sp: () => ({ ab: 'ih_shrapnelround', pen: .6 }),
+          pro: () => `Skipping Shell ignores 60% armour, and every bounce flings hot shrapnel into another nearby foe for 65% damage.` },
+      ],
+    },
+    {
+      spell: 'ih_bombard', arch: 'Siege-Artillery', blurb: 'Crater · Knockback · Heavy', hue: '#d69842',
+      pitch: 'Lobs a colossal siege shell that blasts, stuns, pushes back, and leaves a slowing crater. Build into Big Bertha\'s triple salvo or earth-shattering craters.',
+      t1: [
+        { name: 'Long Tube', tag: 'Range', art: 'Elevation Tables', mod: n => ({ range: .25 * n }), pro: n => `Increases basic mortar range by ${(.25 * n).toFixed(2)} cells.` },
+        { name: 'Dead Centre', tag: 'Damage', art: 'Ranging Shots', keepCap: 'mtDead', pro: n => `Foes within 0.4 cells of blast centre take ${15 * n}% more basic damage.` },
+        { name: 'Whistling Shells', tag: 'Control', art: 'Whistling Shells', keepCap: 'ihfWhistle', pro: n => `Basic blasts stun ground foes for ${(.2 * n).toFixed(1)}s (once every 1.5s).` },
+      ],
+      t2: [
+        { name: 'Siege Shell', tag: 'Spell', art: 'The Long Drop',
+          sp: n => ({ ab: 'ih_bombard', vs: ['big', .3 * n], pen: .3 * n }),
+          pro: n => `The Long Drop ignores ${30 * n}% armour and deals ${30 * n}% more damage to bosses and elites.`,
+ },
+        { name: 'Light Drop', tag: 'Spell', art: 'Double Crew',
+          sp: n => ({ ab: 'ih_bombard', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts The Long Drop's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Quake Shell', tag: 'Control', art: 'Quake Shell', cap: 'ihbDropPush',
+          sp: n => ({ ab: 'ih_bombard', rider: { stun: .35 * n } }),
+          pro: n => `The Long Drop shoves ground foes back ${(.25 * n).toFixed(2)} cells and stuns +${(.35 * n).toFixed(2)}s longer.`,
+ },
+        { name: 'Shatter-Shell', tag: 'Damage', art: 'Heavy Charges', cap: 'ihbDropBare',
+          sp: n => ({ ab: 'ih_bombard', rider: { shred: [3 * n, 16] } }),
+          pro: n => `The Long Drop strips ${3 * n} armour, and bare-armour foes burst within 1.3 cells for ${30 * n}% damage.`,
+ },
+        { name: 'Walking Fire', tag: 'Support', art: 'Walking Fire',
+          sp: n => ({ ab: 'ih_bombard', rider: { burn: .2 * n, mark: [.1 * n, 6] } }),
+          pro: n => `The Long Drop ignites the crater (${20 * n}%/s) and Exposes foes hit for 6s (+${10 * n}% team damage).`,
+ },
+      ],
+      t4: [
+        { name: 'Overcharged Tube', tag: 'Damage', art: 'Red-Hot Tube', cap: 'ihbHigh50',
+          sp: n => ({ ab: 'ih_bombard' }),
+          pro: n => `The Long Drop hits ${25 * n}% harder against foes above half health.`,
+ },
+        { name: 'Spotter Rhythm', tag: 'Damage', art: 'Powder Runners', cap: 'ihbDropCad',
+          sp: n => ({ ab: 'ih_bombard', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting The Long Drop grants +${25 * n}% fire rate for 3.5s, and basic hits on slowed or stunned foes trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Big Bertha', art: 'Big Bertha', keepCap: 'mtBertha', sp: () => ({ ab: 'ih_bombard' }),
+          pro: () => `The Long Drop becomes Big Bertha: three colossal shells walk up the road, half a second apart, each hitting 15% harder than the last.` },
+        { name: 'Earthshaker Crater', art: 'Ringing Ears', cap: 'ihcQuakeCrater', sp: () => ({ ab: 'ih_bombard', kill: { cd: 3.5 } }),
+          pro: () => `The Long Drop collapses 0.45s later in a 1.5-cell aftershock for 95% damage, shoving foes back and stunning 0.8s; kills trim 3.5s off cooldown.` },
+      ],
+    },
+  ]);
+
+  /* ============================================================================================
+     7. SIEGE BREAKERS (venom · Sapping)
+     ============================================================================================ */
+  registerCdTrimOn4th('ihbBreachCad', 'ih_breach', .55);
+  registerCdTrimCond('ihbTrailCad', 'ih_trench', .45, tg => tg.slowT > 0);
+  registerCdTrimCond('ihbDemoCad', 'ih_demolish', .45, tg => tg.shredT > 0 && tg.shred > 0);
+  registerSplash('ihbBreachShrap', 'ih_breach', 1.2, .3, '#ff9a3a', { ground: true, shred: 2 });
+  registerPush('ihbBreachPush', 'ih_breach', .25);
+  registerSplash('ihbTrailBare', 'ih_trench', 1.0, .28, '#e08844', { ground: true, bareOnly: true, shred: 2 });
+  registerPush('ihbDemoPush', 'ih_demolish', .25);
+  registerSplash('ihbDemoBare', 'ih_demolish', 1.1, .3, '#e85c38', { ground: true, bareOnly: true, shred: 2 });
+  registerDelayBurst('ihcAftershock', 'ih_demolish', 1.3, .95, '#ff7840', { ground: true, shred: 4, stun: .65 });
+  registerDelayBurst('ihcScorchTrench', 'ih_trench', 1.1, .85, '#ff8a3a', { ground: true, shred: 3 });
+
+  buildBespokeTree(FORCES.ironhold.talents.venom, 'venom', 'siegebreaker', [
+    'Planted by Hand','Shaped Charges','Fuse Cutter','Blasting Wage','Black Powder Pack','Cracked Plate',
+    'Powder Trail','Rubble','Short Fuse','Tamped Charges','Long Trail','Demolition',
+    'Siege Master','Chain Demolition','Breach and Clear','Collapse',
+  ], [
+    {
+      spell: 'ih_breach', arch: 'Demolitionist', blurb: 'Single Target · Bosses · Heavy', hue: '#ff9a3a',
+      pitch: 'Sticks a heavy timed explosive onto the toughest armoured foe in reach. Build into boss-shattering Timed Charges or shrapnel-spraying satchels.',
+      t1: [
+        { name: 'Shaped Charges', tag: 'Damage', art: 'Shaped Charges', keepCap: 'ihs_shaped', pro: n => `Every 3rd basic attack detonates stuck charges, blowing apart ${15 * n}% of the foe's armour bar and stunning it.` },
+        { name: 'Planted by Hand', tag: 'Damage', art: 'Planted by Hand', keepCap: 'ihfPlant', pro: n => `Basic attacks on foes within 1.5 cells stick ${n === 1 ? 2 : 2} charges faster.` },
+        { name: 'Blasting Wage', tag: 'Mana', art: 'Blasting Wage', keepCap: 'ezHarvest', pro: n => `Each kill restores ${6 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Tamped Charge', tag: 'Spell', art: 'Tamped Charges',
+          sp: n => ({ ab: 'ih_breach', vs: ['big', .32 * n], pen: .3 * n }),
+          pro: n => `Breaching Charge ignores ${30 * n}% armour and deals ${32 * n}% more damage to bosses and elites.`,
+ },
+        { name: 'Short Fuse', tag: 'Spell', art: 'Short Fuse',
+          sp: n => ({ ab: 'ih_breach', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Breaching Charge's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Shrapnel Pack', tag: 'Damage', art: 'Black Powder Pack', cap: 'ihbBreachShrap',
+          sp: n => ({ ab: 'ih_breach' }),
+          pro: n => `Breaching Charge sprays shrapnel within 1.2 cells for ${30 * n}% damage and strips 2 armour.`,
+ },
+        { name: 'Concussion Satchel', tag: 'Control', art: 'Collapse', cap: 'ihbBreachPush',
+          sp: n => ({ ab: 'ih_breach', rider: { stun: .35 * n } }),
+          pro: n => `Breaching Charge shoves ground foes back ${(.25 * n).toFixed(2)} cells and stuns them ${(.35 * n).toFixed(2)}s.`,
+ },
+        { name: 'Cracked Plate', tag: 'Support', art: 'Cracked Plate',
+          sp: n => ({ ab: 'ih_breach', rider: { mark: [.1 * n, 6], bleed: .2 * n, wound: 5 } }),
+          pro: n => `Breaching Charge Exposes foes (+${10 * n}% team damage for 6s) and leaves them Bleeding and Wounded.`,
+ },
+      ],
+      t4: [
+        { name: 'Delayed Detonator', tag: 'Damage', art: 'Fuse Cutter',
+          sp: n => ({ ab: 'ih_breach', vs: ['sundered', .3 * n] }),
+          pro: n => `Breaching Charge deals ${30 * n}% more damage to foes missing armour.`,
+ },
+        { name: 'Sapper Rhythm', tag: 'Damage', art: 'Powder Trail', cap: 'ihbBreachCad',
+          sp: n => ({ ab: 'ih_breach', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Breaching Charge grants +${25 * n}% attack speed for 3.5s, and every 4th basic throw trims ${(.55 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Timed Charge', art: 'Siege Master', keepCap: 'ezk9', sp: () => ({ ab: 'ih_breach', vs: ['big', .85], pen: .6 }),
+          pro: () => `Breaching Charge ignores 60% armour and hits bosses/elites 85% harder; every 6s also plants a free Timed Charge (300% AoE blast).` },
+        { name: 'Master Sapper', art: 'Breach and Clear', sp: () => ({ ab: 'ih_breach', kill: { cd: 4.5, mana: 35 }, rider: { shred: [6, 18] } }),
+          pro: () => `Breaching Charge strips 6 extra armour, and every Breaching Charge kill immediately refunds 4.5s cooldown and 35 mana.` },
+      ],
+    },
+    {
+      spell: 'ih_trench', arch: 'Road-Sapper', blurb: 'Chain Blast · Stun · Road', hue: '#e08844',
+      pitch: 'Lays a fuse of 3 charges down the road that detonate in sequence. Build into a 5-charge Chain Demolition or burning rubble trenches.',
+      t1: [
+        { name: 'Black Powder Pack', tag: 'Damage', art: 'Black Powder Pack', keepCap: 'ihoPack', pro: n => `Basic charge blasts splash within 0.8 cells for ${25 * n}% damage.` },
+        { name: 'Long Lob', tag: 'Range', art: 'Long Trail', mod: n => ({ range: .25 * n }), pro: n => `Increases basic attack range by ${(.25 * n).toFixed(2)} cells.` },
+        { name: 'Trail Salvage', tag: 'Mana', art: 'Blasting Wage', sp: n => ({ ab: 'ih_trench', kill: { mana: 12 * n } }), pro: n => `Powder Trail kills restore ${12 * n} mana.` },
+      ],
+      t2: [
+        { name: 'Long Trail', tag: 'Spell', art: 'Powder Trail',
+          sp: n => ({ ab: 'ih_trench', by: { n: n }, reach: .35 * n }),
+          pro: n => `Powder Trail lays ${n} extra charge${n > 1 ? 's' : ''} and reaches +${(.35 * n).toFixed(2)} cells farther.`,
+ },
+        { name: 'Quick Fuse', tag: 'Spell', art: 'Short Fuse',
+          sp: n => ({ ab: 'ih_trench', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Powder Trail's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Rubble Line', tag: 'Control', art: 'Rubble',
+          sp: n => ({ ab: 'ih_trench', rider: { slow: [.25 + .1 * n, 3.5], mark: [.08 * n, 5] } }),
+          pro: n => `Powder Trail slows foes ${Math.round((.25 + .1 * n) * 100)}% for 3.5s and Exposes them (+${8 * n}% team damage).`,
+ },
+        { name: 'Incendiary Fuse', tag: 'Damage', art: 'Tamped Charges',
+          sp: n => ({ ab: 'ih_trench', rider: { burn: .22 * n }, vs: ['burning', .25 * n] }),
+          pro: n => `Powder Trail ignites foes (${22 * n}%/s over 3s) and deals ${25 * n}% more damage to burning foes.`,
+ },
+        { name: 'Armour-Ripper', tag: 'Damage', art: 'Cracked Plate',
+          sp: n => ({ ab: 'ih_trench', rider: { shred: [2 * n, 16], bleed: .2 * n } }),
+          pro: n => `Powder Trail strips ${2 * n} extra armour and leaves foes Bleeding (${20 * n}% over 3s).`,
+ },
+      ],
+      t4: [
+        { name: 'Sympathetic Blast', tag: 'Damage', art: 'Fuse Cutter', cap: 'ihbTrailBare',
+          pro: n => `Bare-armour foes hit by Powder Trail detonate within 1 cell for ${28 * n}% damage and strip 2 armour.`,
+ },
+        { name: 'Trail-Runner', tag: 'Damage', art: 'Planted by Hand', cap: 'ihbTrailCad',
+          sp: n => ({ ab: 'ih_trench', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Powder Trail grants +${25 * n}% attack speed for 3.5s, and basic hits on slowed foes trim ${(.45 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Chain Demolition', art: 'Chain Demolition', keepCap: 'ap_ironhold.venom.Satchel Rain', sp: () => ({ ab: 'ih_trench', by: { n: 2 } }),
+          pro: () => `Powder Trail lays 2 extra charges down the road, and every 5th basic attack hurls 4 extra satchels at nearby foes.` },
+        { name: 'Scorched Trench', art: 'Collapse', cap: 'ihcScorchTrench', sp: () => ({ ab: 'ih_trench', rider: { burn: .45 }, kill: { cd: 2.5 } }),
+          pro: () => `Every Powder Trail blast echoes 0.45s later for 85% damage and 3 shred, igniting the road; kills trim 2.5s off cooldown.` },
+      ],
+    },
+    {
+      spell: 'ih_demolish', arch: 'Master Sapper', blurb: 'Field Detonate · Combo · AoE', hue: '#e85c38',
+      pitch: 'Plants a charge on every ground foe in reach and detonates all active charges at once. Build into automatic Breaching follow-ups or collapsing aftershocks.',
+      t1: [
+        { name: 'Fuse Cutter', tag: 'Damage', art: 'Fuse Cutter', keepCap: 'ihfCutter', pro: n => `When a foe carrying charges dies, they jump to another foe within ${n === 1 ? 1.5 : 2} cells.` },
+        { name: 'Last Charge', tag: 'Damage', art: 'Shaped Charges', keepCap: 'ihbLast', pro: n => `Expiring charges detonate automatically at ${50 * n}% strength.` },
+        { name: 'Sapper at Work', tag: 'Damage', art: 'Planted by Hand', keepCap: 'ezTempo', pro: n => `Each basic attack throws ${4 * n}% faster, up to 5 stacks (2s pause resets).` },
+      ],
+      t2: [
+        { name: 'Total Collapse', tag: 'Spell', art: 'Demolition',
+          sp: n => ({ ab: 'ih_demolish', vs: ['big', .28 * n], rider: { shred: [2 * n, 16] } }),
+          pro: n => `Demolition strips ${2 * n} extra armour and deals ${28 * n}% more damage to bosses and elites.`,
+ },
+        { name: 'Quick Detonate', tag: 'Spell', art: 'Short Fuse',
+          sp: n => ({ ab: 'ih_demolish', cd: -.16 * n, cost: -.16 * n }),
+          pro: n => `Cuts Demolition's cooldown and mana cost by ${16 * n}%.`,
+ },
+      ],
+      t3: [
+        { name: 'Shockwave Collapse', tag: 'Control', art: 'Collapse', cap: 'ihbDemoPush',
+          sp: n => ({ ab: 'ih_demolish', rider: { stun: .3 * n } }),
+          pro: n => `Demolition shoves every ground foe back ${(.25 * n).toFixed(2)} cells and stuns +${(.3 * n).toFixed(1)}s longer.`,
+ },
+        { name: 'Blazing Debris', tag: 'Damage', art: 'Tamped Charges',
+          sp: n => ({ ab: 'ih_demolish', rider: { burn: .22 * n, wound: 5 } }),
+          pro: n => `Demolition ignites every foe blasted (${22 * n}%/s over 3s) and leaves them Wounded.`,
+ },
+        { name: 'Exposed Rubble', tag: 'Support', art: 'Rubble',
+          sp: n => ({ ab: 'ih_demolish', rider: { mark: [.1 * n, 6], slow: [.2 + .1 * n, 3] } }),
+          pro: n => `Demolition slows foes ${Math.round((.2 + .1 * n) * 100)}% for 3s and Exposes them (+${10 * n}% team damage for 6s).`,
+ },
+      ],
+      t4: [
+        { name: 'Overpacked Charges', tag: 'Damage', art: 'Black Powder Pack', cap: 'ihbDemoBare',
+          sp: n => ({ ab: 'ih_demolish', pen: .3 * n }),
+          pro: n => `Demolition ignores ${30 * n}% armour, and bare-armour foes burst within 1.1 cells for ${30 * n}% damage.`,
+ },
+        { name: 'Chain Sapper', tag: 'Damage', art: 'Blasting Wage', cap: 'ihbDemoCad',
+          sp: n => ({ ab: 'ih_demolish', haste: [.25 * n, 3.5] }),
+          pro: n => `Casting Demolition grants +${25 * n}% attack speed for 3.5s, and basic hits on sundered foes trim ${(.45 * n).toFixed(2)}s off its cooldown.` },
+      ],
+      t5: [
+        { name: 'Breach and Clear', art: 'Breach and Clear', keepCap: 'ihcBreachClear', sp: () => ({ ab: 'ih_demolish' }),
+          pro: () => `After each Demolition: automatically plants a free Breaching Charge on the heaviest ground foe it hit.` },
+        { name: 'Aftershock Collapse', art: 'Siege Master', cap: 'ihcAftershock', sp: () => ({ ab: 'ih_demolish', kill: { cd: 3 } }),
+          pro: () => `Demolition triggers a delayed 0.45s aftershock within 1.3 cells for 95% damage, stripping 4 armour and stunning 0.65s; kills trim 3s off cooldown.` },
+      ],
+    },
+  ]);
+})();
+
+/* ================= IRONHOLD (DWARF) HEROES: 18 BESPOKE TRADEOFF FORGE TRACKS =================
+   Applies the exact same 13-node Pick-1 tradeoff Forge Track architecture to all 6 Ironhold Champions:
+   - Haldra Stonebrace (ih_thane · Shield and Hammer)
+   - Tovin Gearwright (ih_artificer · Gearwork)
+   - Grenna Barleymaul (ih_brewer · Alehouse)
+   - Torvald Emberbrand (ih_marksman · The Long Watch)
+   - Brannoc Goldvein (ih_king · The Old Blood)
+   - Hrolf Grudgebearer (ih_hrolf · The Book of Grudges)
+   Reuses window.IH_BESPOKE builder & live combat hooks from ironhold_units_bespoke.js. */
+(function () {
+  if (typeof CHAMPS === 'undefined' || typeof window === 'undefined' || !window.IH_BESPOKE) return;
+  const B = window.IH_BESPOKE;
+  const { buildBespokeTree, registerCdTrimOn4th, registerCdTrimCond, registerPush,
+    registerSplash, registerBounce, registerDelayBurst } = B;
+
+  // All 60 verified ironhold:holy:* paintings grouped cleanly per hero so every hero gets bespoke art with 0 duplicates
+  const P_THANE = [
+    'Locked Shields','Shield-Ring','Wall of the Clan','Thane','Horn of the Hold','Braced Heels',
+    'Dented Plate','Shield-Brother','Deep Roots','Shield-Toll','War Cry','Unbroken Line',
+    'Rising Peaks','Holds the Pass','Clan Drill','ironhold:glaive:Iron Hide',
+  ];
+  const P_ART = [
+    'Tally Wheel','Riveting Peal','Scrap Shrapnel','Engine Yard','Lodestone','Stronger Field',
+    'Barbed Rivets','Torn Loose','Counterweight','Magnetised','Overpressure','Chain Drive',
+    'Wrecking Ball','Restless Stone','Ricochet Rivets','Spare Parts',
+  ];
+  const P_BREW = [
+    'Leaky Keg','Slick Floor','Heavy Barrel','Open Tap','Firewater Breath','Double Measure',
+    'Sticky Stout','Scorching Gust','Brimming Keg','Spilled Pints','Last Call','On the Slate',
+    'Last Orders','Topped Up','Barrel-Aged','Rowdy Round',
+  ];
+  const P_TORV = [
+    'ironhold:arrow:Rifled Bores','ironhold:arrow:Sighting In','ironhold:arrow:Powder Tally',
+    'ironhold:arrow:Through and Through','ironhold:arrow:Quick Reload','ironhold:arrow:Range-Finder',
+    'ironhold:arrow:Silver Bullet','ironhold:arrow:Kneecapper','ironhold:arrow:Hot Loads',
+    'ironhold:arrow:Ramrod Rhythm','ironhold:arrow:Called Shot','ironhold:arrow:Rail Thunder',
+    'ironhold:arrow:Black Powder','ironhold:arrow:Hard Kick','ironhold:arrow:Quick Swab','ironhold:arrow:Called Volley',
+  ];
+  const P_KING = [
+    'Strong Brew','Liquid Courage','Hearty Broth','Mead of Mending','Fire in the Belly','Drinking Song',
+    'Tip Jar','Mana Mead','Smoulder Stout','Keg Stand','Dark Stout','Light Ale',
+    'Bigger Barrels','Thane','Clan Drill','Holds the Pass',
+  ];
+  const P_HROLF = [
+    'ironhold:storm:Tall Elevation','ironhold:storm:Fast Fuses','ironhold:storm:Ground Burst',
+    'ironhold:storm:Wing Shredder','ironhold:storm:Chain-Fed','ironhold:storm:Shrapnel Cones',
+    'ironhold:storm:Sky Shatter','ironhold:storm:Tracer Rounds','ironhold:storm:Hot Shrapnel',
+    'ironhold:storm:Flak Curtain','ironhold:storm:Endless Belt','ironhold:storm:Shellstorm',
+    'ironhold:storm:Scorched Barrel','ironhold:storm:Spent Flare','ironhold:storm:Reel In','ironhold:storm:Sky Watch',
+  ];
+
+  // Register custom hero hooks cleanly
+  registerCdTrimOn4th('ihhWallCad', 'ch_ironwall', .6);
+  registerCdTrimOn4th('ihhHornCad', 'ch_anvil', .6);
+  registerCdTrimCond('ihhPeakCad', 'ch_oath', .55, tg => tg.stunT > 0);
+  registerPush('ihhPeakPush', 'ch_oath', .3);
+  registerDelayBurst('ihhcWallQuake', 'ch_ironwall', 1.3, .9, '#d0603a', { ground: true, stun: .7, shred: 3 });
+  registerSplash('ihhcPeakShatter', 'ch_oath', 1.3, .7, '#e07a48', { ground: true, bareOnly: true, shred: 4 });
+
+  registerCdTrimOn4th('ihhSentCad', 'ch_sentry', .6);
+  registerCdTrimCond('ihhCoilCad', 'ch_coil', .5, tg => tg.shredT > 0 && tg.shred > 0);
+  registerCdTrimOn4th('ihhBallCad', 'ch_barrage', .65);
+  registerPush('ihhBallPush', 'ch_barrage', .28);
+  registerBounce('ihhSentRico', 'ch_sentry', .3, '#c8a24a');
+  registerSplash('ihhCoilBare', 'ch_coil', 1.15, .3, '#9ab8d8', { bareOnly: true, stun: .35 });
+  registerDelayBurst('ihhcCoilNova', 'ch_coil', 1.3, .95, '#9ab8d8', { shred: 4, stun: .6 });
+
+  registerCdTrimCond('ihhKegCad', 'ch_rollkeg', .5, tg => tg.slowT > 0);
+  registerCdTrimCond('ihhFireCad', 'ch_firebrew', .5, tg => tg.burnT > 0);
+  registerCdTrimCond('ihhOrdCad', 'ch_onthehouse', .55, tg => tg.burnT > 0 || tg.slowT > 0);
+  registerPush('ihhFirePush', 'ch_firebrew', .22);
+  registerDelayBurst('ihhcKegBlast', 'ch_rollkeg', 1.3, .95, '#e8a83a', { ground: true, stun: .6 });
+
+  registerCdTrimOn4th('ihhFarCad', 'ch_farshot', .6);
+  registerCdTrimOn4th('ihhPowCad', 'ch_powder', .55);
+  registerCdTrimCond('ihhHeadCad', 'ch_headsman', .6, tg => tg.hp < tg.maxHp * .5);
+  registerSplash('ihhPowWide', 'ch_powder', 1.1, .3, '#ff9a40', { shred: 2 });
+  registerBounce('ihhFarRico', 'ch_farshot', .3, '#e0a050');
+  registerDelayBurst('ihhcPowBarrage', 'ch_powder', 1.25, .9, '#ff9a40', { stun: .5, shred: 3 });
+
+  registerCdTrimOn4th('ihhMustCad', 'ch_muster', .65);
+  registerCdTrimOn4th('ihhOathCad', 'ch_oathhammer', .55);
+  registerCdTrimCond('ihhMtnCad', 'ch_mountaindue', .55, tg => tg.shredT > 0 && tg.shred > 0);
+  registerSplash('ihhOathCleave', 'ch_oathhammer', 1.2, .3, '#e89c4a', { ground: true, shred: 2 });
+  registerPush('ihhMtnPush', 'ch_mountaindue', .28);
+  registerDelayBurst('ihhcMtnQuake', 'ch_mountaindue', 1.5, .95, '#c89a3a', { ground: true, stun: .75, shred: 4 });
+
+  registerCdTrimCond('ihhBatCad', 'ch_battery', .5, tg => !!tg.fly);
+  registerCdTrimCond('ihhGruCad', 'ch_grudgeshell', .5, tg => !!tg.fly || tg.lowT > G.time);
+  registerCdTrimOn4th('ihhOldCad', 'ch_oldgrudge', .7);
+  registerSplash('ihhGruCrash', 'ch_grudgeshell', 1.15, .3, '#c8b478', { ground: true, shred: 2 });
+  registerDelayBurst('ihhcOldAfter', 'ch_oldgrudge', 1.5, .95, '#ff9a50', { stun: .75, shred: 4 });
+
+  /* ============================================================================================
+     1. HALDRA STONEBRACE (ih_thane · Shield and Hammer)
+     ============================================================================================ */
+  if (CHAMPS.ih_thane) {
+    const C = CHAMPS.ih_thane;
+    buildBespokeTree(C.tree, 'holy', C.unit.id, P_THANE, [
+      {
+        spell: 'ch_ironwall', arch: 'Bulwark', blurb: 'Block · Expose · Push', hue: '#d0603a',
+        pitch: 'Locks shields across the road to halt and Expose foes, then shoves them back. Build into a stunning stone ridge or relentless line-holding wall.',
+        t1: [
+          { name: 'Shield-Ring', tag: 'Control', art: 'Shield-Ring', keepCap: 'ihfRing', pro: n => `Every 4th basic attack stuns ground foes within 1 cell for ${(.2 * n).toFixed(1)}s.` },
+          { name: 'Clan Drill', tag: 'Damage', art: 'Clan Drill', keepCap: 'ihfDrill', pro: n => `Basic attacks strip ${n === 1 ? 1 : 3} extra armour from foes an Ironbreaker recently hit.` },
+          { name: 'Shield-Toll', tag: 'Mana', art: 'Shield-Toll', keepCap: 'ihfToll', pro: n => `Basic hits make targets stop to hammer her shield for 0.5s, granting +${4 * n} mana.` },
+        ],
+        t2: [
+          { name: 'Wall of the Clan', tag: 'Control', art: 'Wall of the Clan', keepCap: 'ihfClanWall',
+            sp: n => ({ ab: 'ch_ironwall', rider: { mark: [.08 * n, 6] } }),
+            pro: n => `Iron Wall lasts longer beside Ironbreakers and deepens its Expose (+${8 * n}% team damage for 6s).`,
+ },
+          { name: 'Quick Lock', tag: 'Spell', art: 'Thane',
+            sp: n => ({ ab: 'ch_ironwall', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Iron Wall's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Locked Shields', tag: 'Control', art: 'Locked Shields', keepCap: 'ihfLocked',
+            sp: n => ({ ab: 'ch_ironwall', rider: { stun: .3 * n } }),
+            pro: n => `When Iron Wall falls, shoved foes are stunned +${(.3 * n).toFixed(1)}s longer.`,
+ },
+          { name: 'Dented Plate', tag: 'Damage', art: 'Dented Plate',
+            sp: n => ({ ab: 'ch_ironwall', rider: { shred: [3 * n, 16], wound: 5 } }),
+            pro: n => `Iron Wall strips ${3 * n} armour for 5s and leaves shoved foes Wounded.`,
+ },
+          { name: 'War Cry', tag: 'Support', art: 'War Cry', keepCap: 'ihfCowed',
+            sp: n => ({ ab: 'ch_ironwall', rider: { slow: [.25 + .1 * n, 3.5] } }),
+            pro: n => `Foes shoved by Iron Wall count as stunned for 4s and are slowed ${Math.round((.25 + .1 * n) * 100)}%.`,
+ },
+        ],
+        t4: [
+          { name: 'Braced Retaliation', tag: 'Damage', art: 'Braced Heels', cap: 'ihbHigh50',
+            sp: n => ({ ab: 'ch_ironwall', pen: .3 * n }),
+            pro: n => `Iron Wall's shove ignores ${30 * n}% armour and hits foes above half health ${25 * n}% harder.`,
+ },
+          { name: 'Shield Cadence', tag: 'Damage', art: 'Shield-Brother', cap: 'ihhWallCad',
+            sp: n => ({ ab: 'ch_ironwall', haste: [.25 * n, 3.5] }),
+            pro: n => `Raising Iron Wall grants +${25 * n}% attack speed for 3.5s, and every 4th basic hit trims ${(.6 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Holds the Pass', art: 'Holds the Pass', keepCap: 'ihcRidge', sp: () => ({ ab: 'ch_ironwall' }),
+            pro: () => `Iron Wall also raises a stone ridge for 4s: every ground foe reaching it is stunned 1s.` },
+          { name: 'Rampart Collapse', art: 'Deep Roots', cap: 'ihhcWallQuake', sp: () => ({ ab: 'ch_ironwall', kill: { cd: 3.5 } }),
+            pro: () => `When Iron Wall breaks, a delayed 0.45s quake slams within 1.3 cells for 90% damage, stripping 3 armour and stunning 0.7s; kills trim 3.5s off cooldown.` },
+        ],
+      },
+      {
+        spell: 'ch_anvil', arch: 'War-Leader', blurb: 'Ally Heat · Mana · Shove', hue: '#e0a060',
+        pitch: 'Fills nearby dwarves\' Heat, grants allies mana, and shoves foes back. Build into an Unbroken Line commander or rapid battle-horn cycling.',
+        t1: [
+          { name: 'Braced Heels', tag: 'Support', art: 'Braced Heels', sp: n => ({ ab: 'ch_anvil', ally: 6 * n }), pro: n => `Horn of the Hold pulses an extra +${6 * n} mana to nearby allies.` },
+          { name: "Thane's Line", tag: 'Mana', art: 'Thane', sp: n => ({ ab: 'ch_anvil', cost: -.12 * n }), pro: n => `Reduces Horn of the Hold's mana cost by ${12 * n}%.` },
+          { name: 'Clan Mettle', tag: 'Control', art: 'Shield-Ring', keepCap: 'ihfRing', pro: n => `Every 4th basic attack stuns ground foes within 1 cell for ${(.2 * n).toFixed(1)}s.` },
+        ],
+        t2: [
+          { name: 'Resounding Horn', tag: 'Support', art: 'Horn of the Hold',
+            sp: n => ({ ab: 'ch_anvil', reach: .5 * n, ally: 8 * n }),
+            pro: n => `Horn of the Hold reaches +${(.5 * n).toFixed(1)} cells farther and grants +${8 * n} bonus mana to nearby allies.`,
+ },
+          { name: 'Quick Call', tag: 'Spell', art: 'Shield-Brother',
+            sp: n => ({ ab: 'ch_anvil', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Horn of the Hold's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Rattling Blast', tag: 'Control', art: 'Locked Shields',
+            sp: n => ({ ab: 'ch_anvil', rider: { stun: .3 * n } }),
+            pro: n => `Horn of the Hold's shockwave stuns ground foes hit for ${(.3 * n).toFixed(1)}s.`,
+ },
+          { name: 'Sunder Call', tag: 'Damage', art: 'Dented Plate',
+            sp: n => ({ ab: 'ch_anvil', rider: { shred: [3 * n, 15], mark: [.08 * n, 5] } }),
+            pro: n => `Horn of the Hold strips ${3 * n} armour and Exposes foes hit (+${8 * n}% team damage for 5s).`,
+ },
+          { name: 'Battle-Cry', tag: 'Support', art: 'War Cry',
+            sp: n => ({ ab: 'ch_anvil', haste: [.25 * n, 4], rider: { slow: [.2 + .1 * n, 3] } }),
+            pro: n => `Blowing the Horn speeds up Haldra's attacks by ${25 * n}% for 4s and slows foes ${Math.round((.2 + .1 * n) * 100)}%.`,
+ },
+        ],
+        t4: [
+          { name: 'Iron Charge', tag: 'Damage', art: 'Clan Drill', cap: 'ihbHigh50',
+            sp: n => ({ ab: 'ch_anvil', vs: ['big', .25 * n] }),
+            pro: n => `Horn of the Hold hits bosses/elites and foes above half health ${25 * n}% harder.`,
+ },
+          { name: 'Drumbeat', tag: 'Support', art: 'Shield-Toll', cap: 'ihhHornCad',
+            sp: n => ({ ab: 'ch_anvil', cd: -.06 * n }),
+            pro: n => `Every 4th basic attack trims ${(.6 * n).toFixed(1)}s off Horn of the Hold's cooldown.` },
+        ],
+        t5: [
+          { name: 'Unbroken Line', art: 'Unbroken Line', keepCap: 'ihcLine', sp: () => ({ ab: 'ch_anvil' }),
+            pro: () => `Each Horn of the Hold also raises a free Iron Wall right in front of Haldra.` },
+          { name: 'Grand Rally', art: 'Wall of the Clan', sp: () => ({ ab: 'ch_anvil', every: 3, ally: 22 }),
+            pro: () => `Every 3rd Horn of the Hold refunds its full mana cost and pulses +22 bonus mana to every nearby ally.` },
+        ],
+      },
+      {
+        spell: 'ch_oath', arch: 'Earth-Shaker', blurb: 'Cone · Stun · Shred', hue: '#c87048',
+        pitch: 'Erupts stone pillars in a wide cone that stun, strip armour, and crush stunned foes. Build into double aftershock eruptions or bare-armour shatters.',
+        t1: [
+          { name: 'Stone-Splitter', tag: 'Damage', art: 'Clan Drill', keepCap: 'ihfDrill', pro: n => `Basic attacks strip ${n === 1 ? 1 : 3} extra armour from foes recently struck by Ironbreakers.` },
+          { name: 'Earth-Toll', tag: 'Mana', art: 'Shield-Toll', sp: n => ({ ab: 'ch_oath', kill: { mana: 16 * n } }), pro: n => `Rising Peaks kills restore ${16 * n} mana.` },
+          { name: 'Hammer-Ring', tag: 'Control', art: 'Shield-Ring', keepCap: 'ihfRing', pro: n => `Every 4th basic attack stuns ground foes within 1 cell for ${(.2 * n).toFixed(1)}s.` },
+        ],
+        t2: [
+          { name: 'Jagged Spire', tag: 'Spell', art: 'Rising Peaks',
+            sp: n => ({ ab: 'ch_oath', vs: ['big', .28 * n], rider: { shred: [2 * n, 18] } }),
+            pro: n => `Rising Peaks strips ${2 * n} extra armour and hits bosses and elites ${28 * n}% harder.`,
+ },
+          { name: 'Quick Tremor', tag: 'Spell', art: 'Thane',
+            sp: n => ({ ab: 'ch_oath', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Rising Peaks's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Avalanche', tag: 'Control', art: 'Holds the Pass', cap: 'ihhPeakPush',
+            sp: n => ({ ab: 'ch_oath', rider: { stun: .3 * n } }),
+            pro: n => `Rising Peaks shoves ground foes back ${(.3 * n).toFixed(1)} cells and stuns +${(.3 * n).toFixed(1)}s longer.`,
+ },
+          { name: 'Fault-Line', tag: 'Support', art: 'War Cry',
+            sp: n => ({ ab: 'ch_oath', rider: { mark: [.1 * n, 6], slow: [.25 + .1 * n, 3.5] } }),
+            pro: n => `Rising Peaks slows foes ${Math.round((.25 + .1 * n) * 100)}% and Exposes them (+${10 * n}% team damage for 6s).`,
+ },
+          { name: 'Crushing Slate', tag: 'Damage', art: 'Dented Plate',
+            sp: n => ({ ab: 'ch_oath', pen: .3 * n, rider: { bleed: .22 * n, wound: 5 } }),
+            pro: n => `Rising Peaks ignores ${30 * n}% armour and leaves foes Bleeding (${22 * n}% over 3s) and Wounded.`,
+ },
+        ],
+        t4: [
+          { name: 'Titan Breaker', tag: 'Damage', art: 'Braced Heels',
+            sp: n => ({ ab: 'ch_oath', vs: ['stunned', .35 * n] }),
+            pro: n => `Rising Peaks deals an extra ${35 * n}% damage to already-stunned foes.`,
+ },
+          { name: 'Aftershock Rhythm', tag: 'Damage', art: 'Locked Shields', cap: 'ihhPeakCad',
+            sp: n => ({ ab: 'ch_oath', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Rising Peaks grants +${25 * n}% attack speed for 3.5s, and basic hits on stunned foes trim ${(.55 * n).toFixed(2)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Deep Roots', art: 'Deep Roots', keepCap: 'ihcRoots', sp: () => ({ ab: 'ch_oath' }),
+            pro: () => `Rising Peaks erupts a second time 1s later across the exact same cone for 60% attack damage.` },
+          { name: 'Peak-Shatter', art: 'Unbroken Line', cap: 'ihhcPeakShatter', sp: () => ({ ab: 'ch_oath', kill: { cd: 4 } }),
+            pro: () => `Bare-armour foes hit by Rising Peaks burst within 1.3 cells for 70% damage and strip 4 armour; kills trim 4s off cooldown.` },
+        ],
+      },
+    ]);
+  }
+
+  /* ============================================================================================
+     2. TOVIN GEARWRIGHT (ih_artificer · Gearwork)
+     ============================================================================================ */
+  if (CHAMPS.ih_artificer) {
+    const C = CHAMPS.ih_artificer;
+    buildBespokeTree(C.tree, 'holy', C.unit.id, P_ART, [
+      {
+        spell: 'ch_sentry', arch: 'Turret-Wright', blurb: 'Summon · Rapid · Blast', hue: '#c8a24a',
+        pitch: 'Drops a rapid-firing clockwork turret that explodes on expiry. Build into a self-extending turret battery or bouncing shrapnel gunners.',
+        t1: [
+          { name: 'Ricochet Rivets', tag: 'Damage', art: 'Ricochet Rivets', keepCap: 'ihfRico', pro: n => `Basic kills bounce to a nearby foe within 1.5 cells for ${45 * n}% damage.` },
+          { name: 'Engine Yard', tag: 'Mana', art: 'Engine Yard', sp: n => ({ ab: 'ch_sentry', cost: -.12 * n }), pro: n => `Reduces Clockwork Sentry's mana cost by ${12 * n}%.` },
+          { name: 'Spare Parts', tag: 'Mana', art: 'Spare Parts', keepCap: 'ihfSalv', pro: n => `When Clockwork Sentry blows up, Tovin recovers +${15 * n} mana.` },
+        ],
+        t2: [
+          { name: 'Heavy Turret', tag: 'Spell', art: 'Overpressure',
+            sp: n => ({ ab: 'ch_sentry', vs: ['big', .25 * n], rider: { shred: [2 * n, 14] } }),
+            pro: n => `Clockwork Sentry strips ${2 * n} armour and hits bosses and elites ${25 * n}% harder.`,
+ },
+          { name: 'Quick Deploy', tag: 'Spell', art: 'Riveting Peal',
+            sp: n => ({ ab: 'ch_sentry', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Clockwork Sentry's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Bouncing Rivets', tag: 'Damage', art: 'Scrap Shrapnel', cap: 'ihhSentRico',
+            sp: n => ({ ab: 'ch_sentry' }),
+            pro: n => `Sentry hits ricochet into another nearby foe for ${30 * n}% damage.`,
+ },
+          { name: 'Barbed Rivets', tag: 'Damage', art: 'Barbed Rivets',
+            sp: n => ({ ab: 'ch_sentry', rider: { bleed: .22 * n, wound: 4 } }),
+            pro: n => `Sentry hits leave foes Bleeding (${22 * n}% over 3s) and Wounded.`,
+ },
+          { name: 'Spotter Lens', tag: 'Support', art: 'Stronger Field',
+            sp: n => ({ ab: 'ch_sentry', rider: { mark: [.1 * n, 5], slow: [.2 + .1 * n, 2] } }),
+            pro: n => `Sentry shots slow foes ${Math.round((.2 + .1 * n) * 100)}% and Expose them (+${10 * n}% team damage).`,
+ },
+        ],
+        t4: [
+          { name: 'Overclocked Barrel', tag: 'Damage', art: 'Counterweight',
+            sp: n => ({ ab: 'ch_sentry', pen: .3 * n, rider: { burn: .18 * n } }),
+            pro: n => `Sentry ignores ${30 * n}% armour and ignites foes (${18 * n}%/s over 3s).`,
+ },
+          { name: 'Tinker Rhythm', tag: 'Damage', art: 'Chain Drive', cap: 'ihhSentCad',
+            sp: n => ({ ab: 'ch_sentry', haste: [.25 * n, 3.5] }),
+            pro: n => `Deploying Sentry grants +${25 * n}% attack speed for 3.5s, and every 4th basic shot trims ${(.6 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Overclocked Sentry', art: 'Tally Wheel', keepCap: 'ihfWheel', sp: () => ({ ab: 'ch_sentry', cd: -.2, rider: { shred: [4, 16] } }),
+            pro: () => `Clockwork Sentry cools down 20% faster, lasts 2s longer per kill (up to +4s), and its blast strips 4 armour.` },
+          { name: 'Scrap-Cannon', art: 'Wrecking Ball', keepCap: 'ihfScrap', sp: () => ({ ab: 'ch_sentry', kill: { cd: 2.5, mana: 20 } }),
+            pro: () => `Clockwork Sentry's final blast strips 4 armour, and every Sentry kill refunds 2.5s cooldown and 20 mana.` },
+        ],
+      },
+      {
+        spell: 'ch_coil', arch: 'Magnet-Smith', blurb: 'Zone · Shred · Slow', hue: '#9ab8d8',
+        pitch: 'Slows armoured foes and rips plates off them before flinging the iron back. Build into hopping Restless Stones or bare-armour stun fields.',
+        t1: [
+          { name: 'Riveting Peal', tag: 'Spell', art: 'Riveting Peal', sp: n => ({ ab: 'ch_coil', cd: -.08 * n }), pro: n => `Reduces Lodestone's cooldown by ${8 * n}%.` },
+          { name: 'Ricochet Shots', tag: 'Damage', art: 'Ricochet Rivets', keepCap: 'ihfRico', pro: n => `Basic kills bounce to a nearby foe for ${45 * n}% damage.` },
+          { name: 'Magnetic Reclaim', tag: 'Mana', art: 'Spare Parts', sp: n => ({ ab: 'ch_coil', kill: { mana: 14 * n } }), pro: n => `Lodestone kills restore ${14 * n} mana.` },
+        ],
+        t2: [
+          { name: 'Stronger Field', tag: 'Spell', art: 'Stronger Field',
+            sp: n => ({ ab: 'ch_coil', by: { dur: .6 * n }, reach: .35 * n }),
+            pro: n => `Lodestone lasts +${(.6 * n).toFixed(1)}s longer and pulls +${(.35 * n).toFixed(2)} cells wider.`,
+ },
+          { name: 'Pulse Coil', tag: 'Spell', art: 'Engine Yard',
+            sp: n => ({ ab: 'ch_coil', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Lodestone's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Torn Loose', tag: 'Control', art: 'Torn Loose', cap: 'ihhCoilBare',
+            sp: n => ({ ab: 'ch_coil', rider: { stun: .25 * n } }),
+            pro: n => `Bare-armour foes inside Lodestone burst within 1.15 cells for ${30 * n}% damage and are stunned 0.35s.`,
+ },
+          { name: 'Magnetised', tag: 'Damage', art: 'Magnetised',
+            sp: n => ({ ab: 'ch_coil', vs: ['sundered', .3 * n] }),
+            pro: n => `Lodestone deals ${30 * n}% more damage to foes missing armour.`,
+ },
+          { name: 'Polarity Lock', tag: 'Support', art: 'Lodestone',
+            sp: n => ({ ab: 'ch_coil', rider: { mark: [.1 * n, 6], slow: [.25 + .1 * n, 3.5] } }),
+            pro: n => `Lodestone slows foes ${Math.round((.25 + .1 * n) * 100)}% and Exposes them (+${10 * n}% team damage for 6s).`,
+ },
+        ],
+        t4: [
+          { name: 'Arc Overload', tag: 'Damage', art: 'Overpressure',
+            sp: n => ({ ab: 'ch_coil', pen: .3 * n, rider: { shred: [2 * n, 16] } }),
+            pro: n => `Lodestone ignores ${30 * n}% armour and strips ${2 * n} extra armour.`,
+ },
+          { name: 'Coil Cadence', tag: 'Damage', art: 'Tally Wheel', cap: 'ihhCoilCad',
+            sp: n => ({ ab: 'ch_coil', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Lodestone grants +${25 * n}% attack speed for 3.5s, and basic hits on sundered foes trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Restless Stone', art: 'Restless Stone', keepCap: 'ihcStone', sp: () => ({ ab: 'ch_coil' }),
+            pro: () => `When Lodestone ends, it hops 1.5 cells up the road and activates a second time for half as long.` },
+          { name: 'Magnetic Nova', art: 'Scrap Shrapnel', cap: 'ihhcCoilNova', sp: () => ({ ab: 'ch_coil', kill: { cd: 3 } }),
+            pro: () => `Lodestone triggers a delayed 0.45s magnetic collapse within 1.3 cells for 95% damage, stripping 4 armour and stunning 0.6s; kills trim 3s off cooldown.` },
+        ],
+      },
+      {
+        spell: 'ch_barrage', arch: 'Siege-Engine', blurb: 'Sweep · Push · Heat', hue: '#e09854',
+        pitch: 'Swings a massive wrecking ball out and back, shoving foes and stripping armour. Build into a relentless triple-swing Chain Drive or boss-crushing pendulum.',
+        t1: [
+          { name: 'Well-Oiled Gears', tag: 'Spell', art: 'Riveting Peal', sp: n => ({ ab: 'ch_barrage', cd: -.08 * n }), pro: n => `Reduces Wrecking Ball's cooldown by ${8 * n}%.` },
+          { name: 'Fuel Reserve', tag: 'Mana', art: 'Engine Yard', sp: n => ({ ab: 'ch_barrage', cost: -.12 * n }), pro: n => `Reduces Wrecking Ball's mana cost by ${12 * n}%.` },
+          { name: 'Wreckage Salvage', tag: 'Mana', art: 'Spare Parts', sp: n => ({ ab: 'ch_barrage', kill: { mana: 15 * n } }), pro: n => `Wrecking Ball kills restore ${15 * n} mana.` },
+        ],
+        t2: [
+          { name: 'Heavy Pendulum', tag: 'Spell', art: 'Counterweight',
+            sp: n => ({ ab: 'ch_barrage', vs: ['big', .3 * n], rider: { shred: [2 * n, 16] } }),
+            pro: n => `Wrecking Ball strips ${2 * n} extra armour and hits bosses and elites ${30 * n}% harder.`,
+ },
+          { name: 'Light Chain', tag: 'Spell', art: 'Tally Wheel',
+            sp: n => ({ ab: 'ch_barrage', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Wrecking Ball's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Battering Arc', tag: 'Control', art: 'Wrecking Ball', cap: 'ihhBallPush',
+            sp: n => ({ ab: 'ch_barrage', rider: { stun: .3 * n } }),
+            pro: n => `Wrecking Ball shoves ground foes an extra ${(.28 * n).toFixed(2)} cells back and stuns them ${(.3 * n).toFixed(1)}s.`,
+ },
+          { name: 'Spiked Iron', tag: 'Damage', art: 'Barbed Rivets',
+            sp: n => ({ ab: 'ch_barrage', rider: { bleed: .24 * n, wound: 5 } }),
+            pro: n => `Wrecking Ball leaves foes Bleeding (${24 * n}% over 3s) and Wounded.`,
+ },
+          { name: 'Shattered Ranks', tag: 'Support', art: 'Magnetised',
+            sp: n => ({ ab: 'ch_barrage', rider: { mark: [.1 * n, 6], slow: [.2 + .1 * n, 3] } }),
+            pro: n => `Wrecking Ball slows foes ${Math.round((.2 + .1 * n) * 100)}% and Exposes them (+${10 * n}% team damage for 6s).`,
+ },
+        ],
+        t4: [
+          { name: 'Full-Swing Inertia', tag: 'Damage', art: 'Overpressure', cap: 'ihbHigh50',
+            sp: n => ({ ab: 'ch_barrage', pen: .3 * n }),
+            pro: n => `Wrecking Ball ignores ${30 * n}% armour and hits foes above half health ${25 * n}% harder.`,
+ },
+          { name: 'Gearwork Tempo', tag: 'Damage', art: 'Scrap Shrapnel', cap: 'ihhBallCad',
+            sp: n => ({ ab: 'ch_barrage', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Wrecking Ball grants +${25 * n}% attack speed for 3.5s, and every 4th basic shot trims ${(.65 * n).toFixed(2)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Chain Drive', art: 'Chain Drive', keepCap: 'ihcDrive', sp: () => ({ ab: 'ch_barrage', cd: -.15, by: { n: 1 } }),
+            pro: () => `Wrecking Ball cools down 15% faster and swings across 3 full times instead of 2.` },
+          { name: 'Siege-Pendulum', art: 'Restless Stone', sp: () => ({ ab: 'ch_barrage', vs: ['sundered', .75], kill: { cd: 4, mana: 30 } }),
+            pro: () => `Wrecking Ball deals 75% more damage to foes missing armour, and kills immediately refund 4s cooldown and 30 mana.` },
+        ],
+      },
+    ]);
+  }
+
+  /* ============================================================================================
+     3. GRENNA BARLEYMAUL (ih_brewer · Alehouse)
+     ============================================================================================ */
+  if (CHAMPS.ih_brewer) {
+    const C = CHAMPS.ih_brewer;
+    buildBespokeTree(C.tree, 'holy', C.unit.id, P_BREW, [
+      {
+        spell: 'ch_rollkeg', arch: 'Keg-Roller', blurb: 'Push · Slow · Burn', hue: '#e8a83a',
+        pitch: 'Rolls an ale keg up the road, pushing and slowing foes before bursting in flame. Build into stunning burning-ale kegs or rapid road-clearing barrels.',
+        t1: [
+          { name: 'Topped Up', tag: 'Control', art: 'Topped Up', keepCap: 'ihfTop', pro: n => `Basic attacks leave slowing ale puddles for ${2 * n}s.` },
+          { name: 'Slick Floor', tag: 'Control', art: 'Slick Floor', keepCap: 'ihfSlick', pro: n => `Basic attacks stun ground foes standing in ale for ${(.2 * n).toFixed(1)}s.` },
+          { name: 'On the Slate', tag: 'Mana', art: 'On the Slate', keepCap: 'ihfSlate', pro: n => `Restores +${(.5 * n).toFixed(1)} mana/s per ground foe standing in ale.` },
+        ],
+        t2: [
+          { name: 'Heavy Barrel', tag: 'Spell', art: 'Heavy Barrel', keepCap: 'ihfBarrel',
+            sp: n => ({ ab: 'ch_rollkeg', reach: .45 * n, rider: { burn: .2 * n } }),
+            pro: n => `Rolling Keg rolls +${(.45 * n).toFixed(2)} cells farther and ignites foes (${20 * n}%/s over 3s).`,
+ },
+          { name: 'Small Cask', tag: 'Spell', art: 'Open Tap',
+            sp: n => ({ ab: 'ch_rollkeg', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Rolling Keg's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Sticky Stout', tag: 'Control', art: 'Sticky Stout', keepCap: 'ihfStout',
+            sp: n => ({ ab: 'ch_rollkeg', rider: { stun: .3 * n } }),
+            pro: n => `Rolling Keg stuns ground foes it rolls over for ${(.3 * n).toFixed(1)}s.`,
+ },
+          { name: 'Leaky Keg', tag: 'Support', art: 'Leaky Keg', keepCap: 'ihfLeak',
+            sp: n => ({ ab: 'ch_rollkeg', rider: { mark: [.1 * n, 5], slow: [.25 + .1 * n, 3] } }),
+            pro: n => `Rolling Keg trails ale puddles, slowing foes ${Math.round((.25 + .1 * n) * 100)}% and Exposing them (+${10 * n}% team damage).`,
+ },
+          { name: 'High-Proof Burst', tag: 'Damage', art: 'Barrel-Aged',
+            sp: n => ({ ab: 'ch_rollkeg', vs: ['burning', .28 * n], rider: { shred: [2 * n, 14] } }),
+            pro: n => `Rolling Keg strips ${2 * n} armour and hits burning foes ${28 * n}% harder.`,
+ },
+        ],
+        t4: [
+          { name: 'Over-Fermented', tag: 'Damage', art: 'Rowdy Round',
+            sp: n => ({ ab: 'ch_rollkeg', pen: .3 * n, vs: ['slowed', .28 * n] }),
+            pro: n => `Rolling Keg ignores ${30 * n}% armour and deals ${28 * n}% more damage to slowed foes.`,
+ },
+          { name: 'Barmaid Hustle', tag: 'Damage', art: 'Spilled Pints', cap: 'ihhKegCad',
+            sp: n => ({ ab: 'ch_rollkeg', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Rolling Keg grants +${25 * n}% attack speed for 3.5s, and basic hits on slowed foes trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Last Call', art: 'Last Call', keepCap: 'ihfLastCall', sp: () => ({ ab: 'ch_rollkeg', rider: { stun: .6 } }),
+            pro: () => `Rolling Keg stuns foes 0.6s and bursts into 3 burning ale puddles across the road.` },
+          { name: 'Keg-Detonation', art: 'Brimming Keg', cap: 'ihhcKegBlast', sp: () => ({ ab: 'ch_rollkeg', kill: { cd: 3 } }),
+            pro: () => `Rolling Keg's burst echoes 0.45s later in a 1.3-cell fiery shockwave for 95% damage and 0.6s stun; kills trim 3s off cooldown.` },
+        ],
+      },
+      {
+        spell: 'ch_firebrew', arch: 'Fire-Breather', blurb: 'Cone · Ignite · Combo', hue: '#ff8a3a',
+        pitch: 'Breathes 3 gouts of flame that ignite foes and detonate ale puddles. Build into a 5-gout stunning firestorm or rapid scorching gusts.',
+        t1: [
+          { name: 'Ale Puddles', tag: 'Control', art: 'Topped Up', keepCap: 'ihfTop', pro: n => `Basic attacks leave ale puddles for ${2 * n}s to fuel Firewater Breath.` },
+          { name: 'Tab Settled', tag: 'Mana', art: 'On the Slate', sp: n => ({ ab: 'ch_firebrew', kill: { mana: 12 * n } }), pro: n => `Firewater Breath kills restore ${12 * n} mana.` },
+          { name: 'Rowdy Toss', tag: 'Control', art: 'Slick Floor', keepCap: 'ihfSlick', pro: n => `Basic attacks stun foes in ale for ${(.2 * n).toFixed(1)}s.` },
+        ],
+        t2: [
+          { name: 'Deep Breath', tag: 'Spell', art: 'Firewater Breath',
+            sp: n => ({ ab: 'ch_firebrew', by: { n: n }, reach: .3 * n }),
+            pro: n => `Firewater Breath breathes ${n} extra gout${n > 1 ? 's' : ''} of flame and reaches +${(.3 * n).toFixed(1)} cells farther.`,
+ },
+          { name: 'Quick Sip', tag: 'Spell', art: 'Open Tap',
+            sp: n => ({ ab: 'ch_firebrew', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Firewater Breath's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Scorching Gust', tag: 'Control', art: 'Scorching Gust', cap: 'ihhFirePush',
+            sp: n => ({ ab: 'ch_firebrew', rider: { stun: .25 * n } }),
+            pro: n => `Firewater Breath shoves ground foes back ${(.22 * n).toFixed(2)} cells and stuns them ${(.25 * n).toFixed(2)}s.`,
+ },
+          { name: 'Cask-Strength', tag: 'Damage', art: 'Barrel-Aged',
+            sp: n => ({ ab: 'ch_firebrew', vs: ['burning', .3 * n], rider: { wound: 5 } }),
+            pro: n => `Firewater Breath deals ${30 * n}% more damage to burning foes and leaves them Wounded.`,
+ },
+          { name: 'Smoke Screen', tag: 'Support', art: 'Rowdy Round',
+            sp: n => ({ ab: 'ch_firebrew', rider: { mark: [.1 * n, 5], shred: [2 * n, 14] } }),
+            pro: n => `Firewater Breath strips ${2 * n} armour and Exposes foes (+${10 * n}% team damage for 5s).`,
+ },
+        ],
+        t4: [
+          { name: 'Dragon-Proof', tag: 'Damage', art: 'Heavy Barrel',
+            sp: n => ({ ab: 'ch_firebrew', pen: .3 * n, rider: { burn: .22 * n } }),
+            pro: n => `Firewater Breath ignores ${30 * n}% armour and intensifies burning (+${22 * n}%/s).`,
+ },
+          { name: 'Steady Pour', tag: 'Damage', art: 'Leaky Keg', cap: 'ihhFireCad',
+            sp: n => ({ ab: 'ch_firebrew', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Firewater Breath grants +${25 * n}% attack speed for 3.5s, and basic hits on burning foes trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Double Measure', art: 'Double Measure', sp: () => ({ ab: 'ch_firebrew', by: { n: 2 }, rider: { stun: .55 } }),
+            pro: () => `Firewater Breath breathes 2 extra gouts of flame and stuns every burning foe it scorches for 0.55s.` },
+          { name: 'Spilled Pints', art: 'Spilled Pints', keepCap: 'ihcPints', sp: () => ({ ab: 'ch_firebrew', kill: { cd: 2.5, mana: 20 } }),
+            pro: () => `Foes dying burning leave fresh burning ale puddles behind, and Firewater Breath kills refund 2.5s cooldown and 20 mana.` },
+        ],
+      },
+      {
+        spell: 'ch_onthehouse', arch: 'Tavern-Keeper', blurb: 'Flood · Slip · Detonate', hue: '#f2b850',
+        pitch: 'Floods a wide zone with slippery ale, then ignites every puddle in an inferno. Build into twin-zone floods or relentless burning-ale chains.',
+        t1: [
+          { name: 'House Puddles', tag: 'Control', art: 'Topped Up', keepCap: 'ihfTop', pro: n => `Basic attacks leave slowing ale puddles for ${2 * n}s.` },
+          { name: 'Bar Tab', tag: 'Mana', art: 'On the Slate', keepCap: 'ihfSlate', pro: n => `Restores +${(.5 * n).toFixed(1)} mana/s per ground foe standing in ale.` },
+          { name: 'Last-Order Tips', tag: 'Mana', art: 'Rowdy Round', sp: n => ({ ab: 'ch_onthehouse', kill: { mana: 15 * n } }), pro: n => `Last Orders kills restore ${15 * n} mana.` },
+        ],
+        t2: [
+          { name: 'Grand Flood', tag: 'Spell', art: 'Last Orders',
+            sp: n => ({ ab: 'ch_onthehouse', reach: .45 * n, rider: { slow: [.25 + .1 * n, 4] } }),
+            pro: n => `Last Orders floods +${(.45 * n).toFixed(2)} cells wider and slows foes up to ${Math.round((.25 + .1 * n) * 100)}%.`,
+ },
+          { name: 'Quick Round', tag: 'Spell', art: 'Open Tap',
+            sp: n => ({ ab: 'ch_onthehouse', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Last Orders's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Slippery Floor', tag: 'Control', art: 'Slick Floor',
+            sp: n => ({ ab: 'ch_onthehouse', rider: { stun: .3 * n } }),
+            pro: n => `Last Orders makes ground foes slip and stay stunned +${(.3 * n).toFixed(1)}s longer.`,
+ },
+          { name: 'Boiling Malt', tag: 'Damage', art: 'Barrel-Aged',
+            sp: n => ({ ab: 'ch_onthehouse', rider: { burn: .22 * n, wound: 5 }, vs: ['burning', .25 * n] }),
+            pro: n => `Last Orders intensifies burning (+${22 * n}%/s), Wounds foes, and hits burning foes ${25 * n}% harder.`,
+ },
+          { name: 'Open Bar', tag: 'Support', art: 'Sticky Stout',
+            sp: n => ({ ab: 'ch_onthehouse', rider: { mark: [.1 * n, 6], shred: [2 * n, 14] } }),
+            pro: n => `Last Orders strips ${2 * n} armour and Exposes every foe in the flood (+${10 * n}% team damage for 6s).`,
+ },
+        ],
+        t4: [
+          { name: 'Flashpoint', tag: 'Damage', art: 'Heavy Barrel', cap: 'ihbHigh50',
+            sp: n => ({ ab: 'ch_onthehouse', pen: .3 * n }),
+            pro: n => `Last Orders ignores ${30 * n}% armour and hits foes above half health ${25 * n}% harder.`,
+ },
+          { name: 'Closing Time', tag: 'Damage', art: 'Last Call', cap: 'ihhOrdCad',
+            sp: n => ({ ab: 'ch_onthehouse', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Last Orders grants +${25 * n}% attack speed for 3.5s, and basic hits on slowed or burning foes trim ${(.55 * n).toFixed(2)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Brimming Keg', art: 'Brimming Keg', keepCap: 'ihcKeg2', sp: () => ({ ab: 'ch_onthehouse' }),
+            pro: () => `Last Orders floods a second zone 1.5 cells up the road and ignites both in sequence.` },
+          { name: 'Endless Tap', art: 'Spilled Pints', keepCap: 'ihcPints', sp: () => ({ ab: 'ch_onthehouse', kill: { cd: 3.5, mana: 25 } }),
+            pro: () => `Foes dying burning leave burning ale behind for Last Orders to relight, and kills refund 3.5s cooldown and 25 mana.` },
+        ],
+      },
+    ]);
+  }
+
+  /* ============================================================================================
+     4. TORVALD EMBERBRAND (ih_marksman · The Long Watch)
+     ============================================================================================ */
+  if (CHAMPS.ih_marksman) {
+    const C = CHAMPS.ih_marksman;
+    buildBespokeTree(C.tree, 'holy', C.unit.id, P_TORV, [
+      {
+        spell: 'ch_farshot', arch: 'Sniper', blurb: 'Map-Wide · Line · Haste', hue: '#e0a050',
+        pitch: 'Fires a map-spanning line shot that stuns bosses and hastes ranged allies on kill. Build into global basic range or piercing boss-slayers.',
+        t1: [
+          { name: 'Steady Breath', tag: 'Damage', art: 'ironhold:arrow:Sighting In', keepCap: 'ihtBreath', pro: n => `After staying on one target, gains +${5 * n}% range and +${10 * n}% crit chance.` },
+          { name: 'Windage', tag: 'Damage', art: 'ironhold:arrow:Rifled Bores', keepCap: 'ihtWind', pro: n => `Crits on foes 3+ cells away deal +${(.25 * n).toFixed(2)}× more damage.` },
+          { name: 'Spent Brass', tag: 'Mana', art: 'ironhold:arrow:Powder Tally', keepCap: 'ihtSpent', pro: n => `Each foe Torvald kills restores ${4 * n} mana.` },
+        ],
+        t2: [
+          { name: 'Heavy Watch-Rifle', tag: 'Spell', art: 'ironhold:arrow:Through and Through',
+            sp: n => ({ ab: 'ch_farshot', vs: ['big', .28 * n], pen: .3 * n }),
+            pro: n => `Ridgeline Shot ignores ${30 * n}% armour and deals ${28 * n}% more damage to bosses and elites.`,
+ },
+          { name: 'Patient Aim', tag: 'Spell', art: 'ironhold:arrow:Quick Reload', keepCap: 'ihtAim',
+            sp: n => ({ ab: 'ch_farshot', cd: -.16 * n, cost: -.15 * n }),
+            pro: n => `Aims faster and cuts Ridgeline Shot's cooldown by ${16 * n}% and mana cost by ${15 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Sky-Watch', tag: 'Spell', art: 'ironhold:arrow:Range-Finder',
+            sp: n => [{ ab: 'ch_farshot', vs: ['flyer', .35 * n], rider: { low: 2 * n } }],
+            pro: n => `Ridgeline Shot deals ${35 * n}% more damage to flyers and grounds them for ${2 * n}s.`,
+ },
+          { name: 'Ricochet Line', tag: 'Damage', art: 'ironhold:arrow:Silver Bullet', cap: 'ihhFarRico',
+            sp: n => ({ ab: 'ch_farshot' }),
+            pro: n => `Every foe pierced by Ridgeline Shot ricochets a splinter into another nearby foe for ${30 * n}% damage.`,
+ },
+          { name: 'Spotter Mark', tag: 'Support', art: 'ironhold:arrow:Kneecapper',
+            sp: n => ({ ab: 'ch_farshot', rider: { mark: [.1 * n, 6], slow: [.25 + .1 * n, 3] } }),
+            pro: n => `Ridgeline Shot slows every foe on its line and Exposes them (+${10 * n}% team damage for 6s).`,
+ },
+        ],
+        t4: [
+          { name: 'Punch-Through', tag: 'Damage', art: 'ironhold:arrow:Hot Loads', keepCap: 'ihtDeep',
+            sp: n => ({ ab: 'ch_farshot', rider: { shred: [3 * n, 16] } }),
+            pro: n => `Every 4th basic shot is a piercing sure crit, and Ridgeline Shot strips ${3 * n} armour.`,
+ },
+          { name: 'Watch Cadence', tag: 'Damage', art: 'ironhold:arrow:Ramrod Rhythm', cap: 'ihhFarCad',
+            sp: n => ({ ab: 'ch_farshot', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Ridgeline Shot grants +${25 * n}% attack speed for 3.5s, and every 4th basic shot trims ${(.6 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Eye on the Whole Field', art: 'ironhold:arrow:Called Shot', keepCap: 'ihtWhole', sp: () => ({ ab: 'ch_farshot' }),
+            pro: () => `Torvald's basic attacks can strike any foe on the entire map, supporting Ridgeline Shot from anywhere.` },
+          { name: 'Ridgeline Reaper', art: 'ironhold:arrow:Rail Thunder', sp: () => ({ ab: 'ch_farshot', vs: ['low', .75], kill: { cd: 4.5, mana: 35 } }),
+            pro: () => `Ridgeline Shot hits foes below half health 75% harder, and every kill refunds 4.5s cooldown and 35 mana.` },
+        ],
+      },
+      {
+        spell: 'ch_powder', arch: 'Bombardier', blurb: 'Explosive · Multi-Shot · AoE', hue: '#ff9a40',
+        pitch: 'Loads 3 explosive rifle rounds that burst on impact. Build into a 5-round wide-blast salvo or rapid incendiary barrages.',
+        t1: [
+          { name: 'Steady Sights', tag: 'Damage', art: 'ironhold:arrow:Sighting In', keepCap: 'ihtBreath', pro: n => `Holding on one target grants +${5 * n}% range and +${10 * n}% crit chance.` },
+          { name: 'Black Powder', tag: 'Mana', art: 'ironhold:arrow:Black Powder', sp: n => ({ ab: 'ch_powder', cost: -.12 * n }), pro: n => `Reduces Powder Charge's mana cost by ${12 * n}%.` },
+          { name: 'Brass Reclaim', tag: 'Mana', art: 'ironhold:arrow:Powder Tally', keepCap: 'ihtSpent', pro: n => `Each foe Torvald kills restores ${4 * n} mana.` },
+        ],
+        t2: [
+          { name: 'Overpacked Horn', tag: 'Spell', art: 'ironhold:arrow:Hot Loads',
+            sp: n => ({ ab: 'ch_powder', by: { n: n } }),
+            pro: n => `Powder Charge loads ${n} extra explosive shot${n > 1 ? 's' : ''}.`,
+ },
+          { name: 'Quick Load', tag: 'Spell', art: 'ironhold:arrow:Quick Reload',
+            sp: n => ({ ab: 'ch_powder', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Powder Charge's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Wide Blast', tag: 'Damage', art: 'ironhold:arrow:Hard Kick', cap: 'ihhPowWide',
+            sp: n => ({ ab: 'ch_powder' }),
+            pro: n => `Explosive shots blast wider within 1.1 cells for ${30 * n}% extra splash damage and strip 2 armour.`,
+ },
+          { name: 'Incendiary Load', tag: 'Damage', art: 'ironhold:arrow:Called Volley',
+            sp: n => ({ ab: 'ch_powder', rider: { burn: .22 * n, wound: 4 } }),
+            pro: n => `Explosive shots ignite the blast (${22 * n}%/s over 3s) and leave foes Wounded.`,
+ },
+          { name: 'Concussive Powder', tag: 'Control', art: 'ironhold:arrow:Kneecapper',
+            sp: n => ({ ab: 'ch_powder', rider: { stun: .25 * n, mark: [.08 * n, 5] } }),
+            pro: n => `Explosive bursts stun foes ${(.25 * n).toFixed(2)}s and Expose them (+${8 * n}% team damage for 5s).`,
+ },
+        ],
+        t4: [
+          { name: 'Armour-Piercing Charge', tag: 'Damage', art: 'ironhold:arrow:Silver Bullet',
+            sp: n => ({ ab: 'ch_powder', pen: .3 * n, vs: ['sundered', .25 * n] }),
+            pro: n => `Explosive rounds ignore ${30 * n}% armour and hit sundered foes ${25 * n}% harder.`,
+ },
+          { name: 'Salvo Rhythm', tag: 'Damage', art: 'ironhold:arrow:Quick Swab', cap: 'ihhPowCad',
+            sp: n => ({ ab: 'ch_powder', haste: [.25 * n, 3.5] }),
+            pro: n => `Loading Powder Charge grants +${25 * n}% attack speed for 3.5s, and every 4th basic shot trims ${(.55 * n).toFixed(2)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Full Horn', art: 'ironhold:arrow:Through and Through', sp: () => ({ ab: 'ch_powder', by: { n: 2 }, reach: .3, rider: { shred: [3, 16] } }),
+            pro: () => `Powder Charge loads 2 extra explosive shots, each bursting 0.3 cells wider and stripping 3 armour.` },
+          { name: 'Powder Barrage', art: 'ironhold:arrow:Rail Thunder', cap: 'ihhcPowBarrage', sp: () => ({ ab: 'ch_powder', kill: { cd: 2 } }),
+            pro: () => `Every explosive shot triggers a delayed 0.45s cluster detonation within 1.25 cells for 90% damage, stripping 3 armour and stunning 0.5s; kills trim 2s off cooldown.` },
+        ],
+      },
+      {
+        spell: 'ch_headsman', arch: 'Executioner', blurb: 'Bosses · Execute · Reset', hue: '#e86848',
+        pitch: 'Aims a devastating shot that deals double damage to wounded targets. Build into kill-chaining free resets or armour-splitting boss executions.',
+        t1: [
+          { name: 'Mercy Shot', tag: 'Damage', art: 'ironhold:arrow:Silver Bullet', keepCap: 'ihtMercy', pro: n => `Basic attacks deal ${15 * n}% more damage to foes below half health.` },
+          { name: 'Price on Heads', tag: 'Damage', art: 'ironhold:arrow:Range-Finder', keepCap: 'ihtPrice', pro: n => `Basic attacks crit ${10 * n}% more often against bosses, leaders, and elites.` },
+          { name: 'Bounty Brass', tag: 'Mana', art: 'ironhold:arrow:Powder Tally', keepCap: 'ihtSpent', pro: n => `Each foe Torvald kills restores ${4 * n} mana.` },
+        ],
+        t2: [
+          { name: 'Bore-Calibre', tag: 'Spell', art: 'ironhold:arrow:Rifled Bores',
+            sp: n => ({ ab: 'ch_headsman', vs: ['big', .3 * n], pen: .3 * n }),
+            pro: n => `Headsman's Round ignores ${30 * n}% armour and deals ${30 * n}% more damage to bosses and elites.`,
+ },
+          { name: 'Snap Execution', tag: 'Spell', art: 'ironhold:arrow:Quick Reload',
+            sp: n => ({ ab: 'ch_headsman', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Headsman's Round's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Severing Shot', tag: 'Damage', art: 'ironhold:arrow:Hard Kick',
+            sp: n => ({ ab: 'ch_headsman', rider: { shred: [4 * n, 18], wound: 6 } }),
+            pro: n => `Headsman's Round strips ${4 * n} armour and leaves its target Wounded for 6s.`,
+ },
+          { name: 'Dread Verdict', tag: 'Control', art: 'ironhold:arrow:Kneecapper',
+            sp: n => ({ ab: 'ch_headsman', rider: { stun: .4 * n, mark: [.1 * n, 6] } }),
+            pro: n => `Headsman's Round stuns its mark ${(.4 * n).toFixed(1)}s and Exposes it (+${10 * n}% team damage for 6s).`,
+ },
+          { name: 'Heartseeker', tag: 'Damage', art: 'ironhold:arrow:Hot Loads',
+            sp: n => ({ ab: 'ch_headsman', vs: ['low', .35 * n], rider: { bleed: .25 * n } }),
+            pro: n => `Headsman's Round deals an extra ${35 * n}% damage below half health and leaves targets Bleeding.`,
+ },
+        ],
+        t4: [
+          { name: 'Heavy Recoil', tag: 'Damage', art: 'ironhold:arrow:Black Powder', cap: 'ihbHigh50',
+            sp: n => ({ ab: 'ch_headsman' }),
+            pro: n => `Headsman's Round also hits ${25 * n}% harder against foes above half health.`,
+ },
+          { name: 'Hunter Cadence', tag: 'Damage', art: 'ironhold:arrow:Ramrod Rhythm', cap: 'ihhHeadCad',
+            sp: n => ({ ab: 'ch_headsman', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Headsman's Round grants +${25 * n}% attack speed for 3.5s, and basic hits on wounded foes (<50% HP) trim ${(.6 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: "Oathbreaker's End", art: 'ironhold:arrow:Called Shot', keepCap: 'ihtEnd', sp: () => ({ ab: 'ch_headsman' }),
+            pro: () => `When Headsman's Round kills, Torvald gains 20 mana and immediately fires it again free at the strongest foe in reach (up to 3 times).` },
+          { name: 'Kingslayer Round', art: 'ironhold:arrow:Rail Thunder', sp: () => ({ ab: 'ch_headsman', vs: ['big', 1], pen: 1, rider: { stun: 1.0 } }),
+            pro: () => `Headsman's Round ignores all armour, deals double damage to bosses and elites, and stuns them for a full extra 1.0s.` },
+        ],
+      },
+    ]);
+  }
+
+  /* ============================================================================================
+     5. BRANNOC GOLDVEIN (ih_king · The Old Blood)
+     ============================================================================================ */
+  if (CHAMPS.ih_king) {
+    const C = CHAMPS.ih_king;
+    buildBespokeTree(C.tree, 'holy', C.unit.id, P_KING, [
+      {
+        spell: 'ch_muster', arch: 'Sovereign', blurb: 'Ally Haste · Double Hit · Aura', hue: '#d8b040',
+        pitch: 'Rallies allies within 3 cells to attack 25% faster and end with a double-damage strike. Build into a grand long-lasting muster or rapid war-drum bursts.',
+        t1: [
+          { name: 'Throne Room', tag: 'Damage', art: 'Clan Drill', keepCap: 'ihkThrone', pro: n => `Basic attacks strip ${n === 1 ? 1 : 3} armour from bosses.` },
+          { name: 'Royal Tithe', tag: 'Mana', art: 'Tip Jar', keepCap: 'ihkTithe', pro: n => `Each foe dying within 1.5 cells restores +${3 * n} mana.` },
+          { name: 'Crown of Iron', tag: 'Control', art: 'Thane', keepCap: 'ihkCrown', pro: n => `Foes within 2 cells are passively slowed ${5 * n}%.` },
+        ],
+        t2: [
+          { name: 'Grand Muster', tag: 'Support', art: 'Drinking Song',
+            sp: n => ({ ab: 'ch_muster', reach: .45 * n, ally: 8 * n }),
+            pro: n => `The King's Muster reaches +${(.45 * n).toFixed(2)} cells farther and grants +${8 * n} bonus mana to nearby allies.`,
+ },
+          { name: 'Old Debts', tag: 'Spell', art: 'Light Ale', keepCap: 'ihkDebt',
+            sp: n => ({ ab: 'ch_muster', cd: -.15 * n, cost: -.15 * n }),
+            pro: n => `Cuts The King's Muster's cooldown and mana cost by ${15 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Sworn Shield', tag: 'Survival', art: 'Holds the Pass', keepCap: 'ihkShield',
+            pro: n => `Allies under The King's Muster take ${8 * n}% less damage.`,
+ },
+          { name: 'Muster Drums', tag: 'Support', art: 'Strong Brew',
+            sp: n => ({ ab: 'ch_muster', haste: [.25 * n, 4.5] }),
+            pro: n => `Sounding Muster also boosts Brannoc's own attack speed by ${25 * n}% for 4.5s.`,
+ },
+          { name: 'Gilded Tithe', tag: 'Mana', art: 'Mana Mead',
+            sp: n => ({ ab: 'ch_muster', ally: 10 * n }),
+            pro: n => `Every Muster pulses +${10 * n} mana to nearby allies.`,
+ },
+        ],
+        t4: [
+          { name: 'Royal Stance', tag: 'Damage', art: 'Liquid Courage', keepCap: 'ezFull',
+            pro: n => `At full mana, Brannoc's basic strikes hit ${12 * n}% harder.` },
+          { name: 'King-Cadence', tag: 'Support', art: 'Hearty Broth', cap: 'ihhMustCad',
+            sp: n => ({ ab: 'ch_muster', cd: -.06 * n }),
+            pro: n => `Every 4th basic attack trims ${(.65 * n).toFixed(2)}s off The King's Muster's cooldown.` },
+        ],
+        t5: [
+          { name: 'Long Muster', art: 'Bigger Barrels', keepCap: 'ihkLong', sp: () => ({ ab: 'ch_muster', reach: .6 }),
+            pro: () => `The King's Muster lasts 8s (was 6s) and reaches 0.6 cells farther across the warband.` },
+          { name: 'Crowned Host', art: 'Keg Stand', sp: () => ({ ab: 'ch_muster', every: 3, ally: 22 }),
+            pro: () => `Every 3rd King's Muster refunds its full mana cost and pulses +22 bonus mana to every nearby ally.` },
+        ],
+      },
+      {
+        spell: 'ch_oathhammer', arch: 'King-Champion', blurb: 'Cleave · Bosses · Burst', hue: '#e89c4a',
+        pitch: 'Smashes his target with a heavy hammer blow that cleaves nearby foes. Build into a boss-rallying hammer or wide armour-breaking cleaves.',
+        t1: [
+          { name: 'Boss-Breaker', tag: 'Damage', art: 'Clan Drill', keepCap: 'ihkThrone', pro: n => `Basic attacks strip ${n === 1 ? 1 : 3} armour from bosses.` },
+          { name: 'Kingsblood', tag: 'Mana', art: 'Tip Jar', sp: n => ({ ab: 'ch_oathhammer', kill: { mana: 14 * n } }), pro: n => `Oathhammer kills restore ${14 * n} mana.` },
+          { name: 'Iron Presence', tag: 'Control', art: 'Thane', keepCap: 'ihkCrown', pro: n => `Foes within 2 cells are slowed ${5 * n}%.` },
+        ],
+        t2: [
+          { name: 'Great Maul', tag: 'Spell', art: 'Strong Brew',
+            sp: n => ({ ab: 'ch_oathhammer', vs: ['big', .3 * n], pen: .3 * n }),
+            pro: n => `Oathhammer ignores ${30 * n}% armour and hits bosses and elites ${30 * n}% harder.`,
+ },
+          { name: 'Quick Swing', tag: 'Spell', art: 'Light Ale',
+            sp: n => ({ ab: 'ch_oathhammer', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Oathhammer's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Broad Head', tag: 'Damage', art: 'Bigger Barrels', cap: 'ihhOathCleave',
+            sp: n => ({ ab: 'ch_oathhammer' }),
+            pro: n => `Oathhammer cleaves ground foes within 1.2 cells for ${30 * n}% extra damage and strips 2 armour.`,
+ },
+          { name: 'Hall-Breaker', tag: 'Control', art: 'Keg Stand',
+            sp: n => ({ ab: 'ch_oathhammer', rider: { shred: [3 * n, 16], stun: .3 * n } }),
+            pro: n => `Oathhammer strips ${3 * n} armour and stuns foes hit ${(.3 * n).toFixed(1)}s.`,
+ },
+          { name: 'Royal Verdict', tag: 'Support', art: 'Liquid Courage',
+            sp: n => ({ ab: 'ch_oathhammer', rider: { mark: [.1 * n, 6], wound: 5 } }),
+            pro: n => `Oathhammer Exposes foes hit for 6s (+${10 * n}% team damage) and leaves them Wounded.`,
+ },
+        ],
+        t4: [
+          { name: 'Gilded Blow', tag: 'Damage', art: 'Fire in the Belly', cap: 'ihbHigh50',
+            sp: n => ({ ab: 'ch_oathhammer' }),
+            pro: n => `Oathhammer hits ${25 * n}% harder against foes above half health.`,
+ },
+          { name: 'Hammer Cadence', tag: 'Damage', art: 'Drinking Song', cap: 'ihhOathCad',
+            sp: n => ({ ab: 'ch_oathhammer', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Oathhammer grants +${25 * n}% attack speed for 3.5s, and every 4th basic swing trims ${(.55 * n).toFixed(2)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: "The King's Due", art: 'Holds the Pass', keepCap: 'ihkDue', sp: () => ({ ab: 'ch_oathhammer', reach: .3 }),
+            pro: () => `Oathhammer cleaves 0.3 cells wider, and hitting a boss or elite rallies nearby allies (+20% attack speed for 3s).` },
+          { name: 'Oath-Reaper', art: 'Dark Stout', sp: () => ({ ab: 'ch_oathhammer', vs: ['low', .75], kill: { cd: 4, mana: 30 } }),
+            pro: () => `Oathhammer deals 75% more damage to foes below half health, and kills immediately refund 4s cooldown and 30 mana.` },
+        ],
+      },
+      {
+        spell: 'ch_mountaindue', arch: 'Under-King', blurb: 'AoE · Levy Scaling · Promote', hue: '#c87a3a',
+        pitch: 'Crushes all nearby ground foes, scaling with nearby allies\' Levy ranks. Build into wave-promoting Blood of Kings or seismic mountain quakes.',
+        t1: [
+          { name: 'Tithe of Stone', tag: 'Mana', art: 'Tip Jar', keepCap: 'ihkTithe', pro: n => `Each foe dying within 1.5 cells restores +${3 * n} mana.` },
+          { name: 'Iron Aura', tag: 'Control', art: 'Thane', keepCap: 'ihkCrown', pro: n => `Foes within 2 cells are passively slowed ${5 * n}%.` },
+          { name: 'Sundered Throne', tag: 'Damage', art: 'Clan Drill', keepCap: 'ihkThrone', pro: n => `Basic attacks strip ${n === 1 ? 1 : 3} armour from bosses.` },
+        ],
+        t2: [
+          { name: 'Weight of the Hall', tag: 'Spell', art: 'Dark Stout',
+            sp: n => ({ ab: 'ch_mountaindue', vs: ['big', .3 * n], rider: { shred: [2 * n, 16] } }),
+            pro: n => `The Mountain's Due strips ${2 * n} armour and hits bosses and elites ${30 * n}% harder.`,
+ },
+          { name: 'Light Tribute', tag: 'Spell', art: 'Light Ale',
+            sp: n => ({ ab: 'ch_mountaindue', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts The Mountain's Due's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Mountain Shock', tag: 'Control', art: 'Keg Stand', cap: 'ihhMtnPush',
+            sp: n => ({ ab: 'ch_mountaindue', rider: { stun: .35 * n } }),
+            pro: n => `The Mountain's Due shoves ground foes back ${(.28 * n).toFixed(2)} cells and stuns them ${(.35 * n).toFixed(2)}s.`,
+ },
+          { name: 'Molten Vein', tag: 'Damage', art: 'Smoulder Stout',
+            sp: n => ({ ab: 'ch_mountaindue', rider: { burn: .22 * n, wound: 5 } }),
+            pro: n => `The Mountain's Due ignites every foe hit (${22 * n}%/s over 3s) and leaves them Wounded.`,
+ },
+          { name: 'Royal Claim', tag: 'Support', art: 'Liquid Courage',
+            sp: n => ({ ab: 'ch_mountaindue', rider: { mark: [.1 * n, 6], slow: [.25 + .1 * n, 3.5] } }),
+            pro: n => `The Mountain's Due slows foes ${Math.round((.25 + .1 * n) * 100)}% and Exposes them (+${10 * n}% team damage for 6s).`,
+ },
+        ],
+        t4: [
+          { name: 'Under-King Wrath', tag: 'Damage', art: 'Fire in the Belly',
+            sp: n => ({ ab: 'ch_mountaindue', pen: .3 * n, vs: ['sundered', .28 * n] }),
+            pro: n => `The Mountain's Due ignores ${30 * n}% armour and deals ${28 * n}% more damage to foes missing armour.`,
+ },
+          { name: 'Levy Cadence', tag: 'Damage', art: 'Hearty Broth', cap: 'ihhMtnCad',
+            sp: n => ({ ab: 'ch_mountaindue', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting The Mountain's Due grants +${25 * n}% attack speed for 3.5s, and basic hits on sundered foes trim ${(.55 * n).toFixed(2)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Blood of Kings', art: 'Mead of Mending', keepCap: 'ihkBlood', sp: () => ({ ab: 'ch_mountaindue' }),
+            pro: () => `The Mountain's Due grants +15% attack speed for 4s, and once a wave permanently promotes the nearest ally with a Levy rank.` },
+          { name: 'Mountain Collapse', art: 'Bigger Barrels', cap: 'ihhcMtnQuake', sp: () => ({ ab: 'ch_mountaindue', kill: { cd: 4 } }),
+            pro: () => `The Mountain's Due echoes 0.45s later in a 1.5-cell quake for 95% damage, stripping 4 armour and stunning 0.75s; kills trim 4s off cooldown.` },
+        ],
+      },
+    ]);
+  }
+
+  /* ============================================================================================
+     6. HROLF GRUDGEBEARER (ih_hrolf · The Book of Grudges)
+     ============================================================================================ */
+  if (CHAMPS.ih_hrolf) {
+    const C = CHAMPS.ih_hrolf;
+    buildBespokeTree(C.tree, 'holy', C.unit.id, P_HROLF, [
+      {
+        spell: 'ch_battery', arch: 'Sky-Battery', blurb: 'Dual-Mode · Air · Line', hue: '#8aa0b8',
+        pitch: 'Unleashes 8 anti-air bursts or 4 flat ground shells down a line. Build into wider 10-burst full racks or rapid sky-ground switching.',
+        t1: [
+          { name: "Skywarden's Watch", tag: 'Damage', art: 'ironhold:storm:Sky Watch', keepCap: 'ihhWatch', pro: n => `Basic attacks strip ${n === 1 ? 1 : 3} armour from flyers for 3s.` },
+          { name: 'Powder Ration', tag: 'Mana', art: 'ironhold:storm:Spent Flare', keepCap: 'ihhPowder', pro: n => `Each flyer Hrolf kills restores +${4 * n} mana.` },
+          { name: 'Grudge-Fed', tag: 'Damage', art: 'ironhold:storm:Shrapnel Cones', keepCap: 'ihhFed', pro: n => `Every 3rd basic attack bursts wider and hits ${25 * n}% harder.` },
+        ],
+        t2: [
+          { name: 'Ranging Fire', tag: 'Spell', art: 'ironhold:storm:Tall Elevation',
+            sp: n => ({ ab: 'ch_battery', reach: .4 * n, vs: ['flyer', .25 * n] }),
+            pro: n => `Battery Barrage covers +${(.4 * n).toFixed(1)} cells wider and deals ${25 * n}% more damage to flyers.`,
+ },
+          { name: 'Drilled Crew', tag: 'Spell', art: 'ironhold:storm:Fast Fuses', keepCap: 'ihhDrill',
+            sp: n => ({ ab: 'ch_battery', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Switches sky/ground rapidly and cuts Battery Barrage's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Low Angle', tag: 'Damage', art: 'ironhold:storm:Ground Burst', keepCap: 'ihhLow',
+            sp: n => [{ ab: 'ch_battery', vs: ['walker', .3 * n] }, { ab: 'ch_battery', vs: ['flyer', -.12 * n] }],
+            pro: n => `Battery Barrage's flat shells deal ${30 * n}% more damage to ground foes.`,
+ },
+          { name: 'Sky-Shredder', tag: 'Control', art: 'ironhold:storm:Wing Shredder',
+            sp: n => ({ ab: 'ch_battery', rider: { low: 1.8 * n, shred: [2 * n, 14] } }),
+            pro: n => `Battery Barrage grounds flyers for ${(1.8 * n).toFixed(1)}s and strips ${2 * n} armour.`,
+ },
+          { name: 'Grudge Ledger', tag: 'Support', art: 'ironhold:storm:Tracer Rounds',
+            sp: n => ({ ab: 'ch_battery', rider: { mark: [.1 * n, 5], slow: [.2 + .1 * n, 2.5] } }),
+            pro: n => `Battery Barrage slows foes ${Math.round((.2 + .1 * n) * 100)}% and Exposes them (+${10 * n}% team damage for 5s).`,
+ },
+        ],
+        t4: [
+          { name: 'Scorched Battery', tag: 'Damage', art: 'ironhold:storm:Scorched Barrel',
+            sp: n => ({ ab: 'ch_battery', rider: { burn: .2 * n }, pen: .25 * n }),
+            pro: n => `Battery Barrage ignores ${25 * n}% armour and ignites foes (${20 * n}%/s over 3s).`,
+ },
+          { name: 'Sky-Cadence', tag: 'Damage', art: 'ironhold:storm:Chain-Fed', cap: 'ihhBatCad',
+            sp: n => ({ ab: 'ch_battery', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Battery Barrage grants +${25 * n}% attack speed for 3.5s, and basic hits on flyers trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Full Racks', art: 'ironhold:storm:Endless Belt', keepCap: 'ihhShells', sp: () => ({ ab: 'ch_battery', reach: .35 }),
+            pro: () => `Battery Barrage fires 10 air bursts (or 6 flat ground shells) covering 0.35 cells wider.` },
+          { name: 'Sky-Storm', art: 'ironhold:storm:Shellstorm', sp: () => ({ ab: 'ch_battery', vs: ['flyer', .8], kill: { cd: 2.5, mana: 20 } }),
+            pro: () => `Battery Barrage hits flyers 80% harder, and every Battery kill immediately refunds 2.5s cooldown and 20 mana.` },
+        ],
+      },
+      {
+        spell: 'ch_grudgeshell', arch: 'Grounder', blurb: 'Knockdown · Splash · Crash', hue: '#c8b478',
+        pitch: 'Fires a heavy shell that knocks flyers down or splashes ground packs. Build into crashing Wing-Breakers or boss-stunning artillery rounds.',
+        t1: [
+          { name: 'Watchful Eye', tag: 'Damage', art: 'ironhold:storm:Sky Watch', keepCap: 'ihhWatch', pro: n => `Basic attacks strip ${n === 1 ? 1 : 3} armour from flyers for 3s.` },
+          { name: 'Spent Casings', tag: 'Mana', art: 'ironhold:storm:Spent Flare', sp: n => ({ ab: 'ch_grudgeshell', kill: { mana: 14 * n } }), pro: n => `Grudge Shell kills restore ${14 * n} mana.` },
+          { name: 'Grudge-Burst', tag: 'Damage', art: 'ironhold:storm:Shrapnel Cones', keepCap: 'ihhFed', pro: n => `Every 3rd basic attack is wider and hits ${25 * n}% harder.` },
+        ],
+        t2: [
+          { name: 'Heavy Charge', tag: 'Spell', art: 'ironhold:storm:Scorched Barrel',
+            sp: n => ({ ab: 'ch_grudgeshell', vs: ['big', .28 * n], pen: .3 * n }),
+            pro: n => `Grudge Shell ignores ${30 * n}% armour and deals ${28 * n}% more damage to bosses and elites.`,
+ },
+          { name: 'Quick Shell', tag: 'Spell', art: 'ironhold:storm:Fast Fuses',
+            sp: n => ({ ab: 'ch_grudgeshell', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts Grudge Shell's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Grounding Shell', tag: 'Control', art: 'ironhold:storm:Reel In',
+            sp: n => [{ ab: 'ch_grudgeshell', rider: { low: 2 * n }, vs: ['flyer', .3 * n] }],
+            pro: n => `Grudge Shell deals ${30 * n}% more damage to flyers and keeps them grounded +${2 * n}s longer.`,
+ },
+          { name: 'Crash Impact', tag: 'Damage', art: 'ironhold:storm:Ground Burst', cap: 'ihhGruCrash',
+            sp: n => ({ ab: 'ch_grudgeshell' }),
+            pro: n => `Grudge Shell splashes ground foes within 1.15 cells for ${30 * n}% extra damage and strips 2 armour.`,
+ },
+          { name: 'Marked Grudge', tag: 'Support', art: 'ironhold:storm:Tracer Rounds',
+            sp: n => ({ ab: 'ch_grudgeshell', rider: { mark: [.1 * n, 6], stun: .25 * n } }),
+            pro: n => `Grudge Shell stuns foes ${(.25 * n).toFixed(2)}s and Exposes them (+${10 * n}% team damage for 6s).`,
+ },
+        ],
+        t4: [
+          { name: 'Settled Score', tag: 'Damage', art: 'ironhold:storm:Hot Shrapnel', cap: 'ihbHigh50',
+            sp: n => ({ ab: 'ch_grudgeshell', rider: { wound: 5 } }),
+            pro: n => `Grudge Shell hits foes above half health ${25 * n}% harder and leaves them Wounded.`,
+ },
+          { name: 'Gunner Rhythm', tag: 'Damage', art: 'ironhold:storm:Chain-Fed', cap: 'ihhGruCad',
+            sp: n => ({ ab: 'ch_grudgeshell', haste: [.25 * n, 3.5] }),
+            pro: n => `Casting Grudge Shell grants +${25 * n}% attack speed for 3.5s, and basic hits on flyers or grounded foes trim ${(.5 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'Wing-Breaker', art: 'ironhold:storm:Sky Shatter', keepCap: 'ihhWing', sp: () => ({ ab: 'ch_grudgeshell' }),
+            pro: () => `Flyers Grudge Shell knocks down crash onto ground foes within 0.8 cells for half the shell's damage and strip 2 armour.` },
+          { name: 'Grudge-Reaper', art: 'ironhold:storm:Shellstorm', sp: () => ({ ab: 'ch_grudgeshell', vs: ['grounded', .9], kill: { cd: 4, mana: 30 } }),
+            pro: () => `Grudge Shell deals 90% more damage to grounded foes, and every kill refunds 4s cooldown and 30 mana.` },
+        ],
+      },
+      {
+        spell: 'ch_oldgrudge', arch: 'War-Rocket', blurb: 'Map-Wide · Crater · Boss', hue: '#ff9a50',
+        pitch: 'Launches a map-wide war-rocket that grounds flyers, stuns bosses, and craters the road. Build into a blazing 5s crater or collapsing rocket aftershocks.',
+        t1: [
+          { name: 'Rocket Fuel', tag: 'Mana', art: 'ironhold:storm:Spent Flare', keepCap: 'ihhPowder', pro: n => `Each flyer Hrolf kills restores +${4 * n} mana.` },
+          { name: 'Rocket-Fed', tag: 'Damage', art: 'ironhold:storm:Shrapnel Cones', keepCap: 'ihhFed', pro: n => `Every 3rd basic attack bursts wider and hits ${25 * n}% harder.` },
+          { name: 'Sky-Shred', tag: 'Damage', art: 'ironhold:storm:Sky Watch', keepCap: 'ihhWatch', pro: n => `Basic attacks strip ${n === 1 ? 1 : 3} armour from flyers for 3s.` },
+        ],
+        t2: [
+          { name: 'Overpacked Warhead', tag: 'Spell', art: 'ironhold:storm:Hot Shrapnel',
+            sp: n => ({ ab: 'ch_oldgrudge', vs: ['big', .3 * n], rider: { shred: [3 * n, 18] } }),
+            pro: n => `The Old Grudge strips ${3 * n} armour and hits bosses and elites ${30 * n}% harder.`,
+ },
+          { name: 'Light Rocket', tag: 'Spell', art: 'ironhold:storm:Fast Fuses',
+            sp: n => ({ ab: 'ch_oldgrudge', cd: -.16 * n, cost: -.16 * n }),
+            pro: n => `Cuts The Old Grudge's cooldown and mana cost by ${16 * n}%.`,
+ },
+        ],
+        t3: [
+          { name: 'Sky-Hammer', tag: 'Spell', art: 'ironhold:storm:Wing Shredder',
+            sp: n => [{ ab: 'ch_oldgrudge', vs: ['flyer', .35 * n], rider: { low: 2 * n } }],
+            pro: n => `The Old Grudge hits flyers ${35 * n}% harder and keeps them grounded +${2 * n}s longer.`,
+ },
+          { name: 'Blazing Crater', tag: 'Damage', art: 'ironhold:storm:Scorched Barrel',
+            sp: n => ({ ab: 'ch_oldgrudge', rider: { burn: .24 * n, wound: 6 } }),
+            pro: n => `The Old Grudge ignites every foe in the crater (${24 * n}%/s over 3s) and leaves them Wounded.`,
+ },
+          { name: 'Grudge-Mark', tag: 'Support', art: 'ironhold:storm:Tracer Rounds',
+            sp: n => ({ ab: 'ch_oldgrudge', rider: { mark: [.1 * n, 6], stun: .3 * n } }),
+            pro: n => `The Old Grudge stuns +${(.3 * n).toFixed(1)}s longer and Exposes every foe in the blast (+${10 * n}% team damage for 6s).`,
+ },
+        ],
+        t4: [
+          { name: 'Piercing Warhead', tag: 'Damage', art: 'ironhold:storm:Ground Burst',
+            sp: n => ({ ab: 'ch_oldgrudge', pen: .3 * n, vs: ['sundered', .28 * n] }),
+            pro: n => `The Old Grudge ignores ${30 * n}% armour and deals ${28 * n}% more damage to foes missing armour.`,
+ },
+          { name: 'Reload Drill', tag: 'Damage', art: 'ironhold:storm:Chain-Fed', cap: 'ihhOldCad',
+            sp: n => ({ ab: 'ch_oldgrudge', haste: [.25 * n, 3.5] }),
+            pro: n => `Launching The Old Grudge grants +${25 * n}% attack speed for 3.5s, and every 4th basic shot trims ${(.7 * n).toFixed(1)}s off its cooldown.` },
+        ],
+        t5: [
+          { name: 'The Long Grudge', art: 'ironhold:storm:Flak Curtain', keepCap: 'ihhLong', sp: () => ({ ab: 'ch_oldgrudge' }),
+            pro: () => `The Old Grudge's crater burns 5s (was 3s), and each foe it kills restores 10 mana.` },
+          { name: 'Grudge Aftershock', art: 'ironhold:storm:Shellstorm', cap: 'ihhcOldAfter', sp: () => ({ ab: 'ch_oldgrudge', kill: { cd: 4 } }),
+            pro: () => `The Old Grudge detonates again 0.45s later within 1.5 cells for 95% damage, stripping 4 armour and stunning 0.75s; kills trim 4s off cooldown.` },
+        ],
+      },
+    ]);
+  }
+
+  // Keep FORCES.ironhold.talents.holy synced to Torvald's default tree
+  if (typeof FORCES !== 'undefined' && FORCES.ironhold && FORCES.ironhold.talents && CHAMPS.ih_marksman && CHAMPS.ih_marksman.tree) {
+    FORCES.ironhold.talents.holy = CHAMPS.ih_marksman.tree;
+  }
+})();
+
+/* ================= SHARED BESPOKE FORGE TRACK KIT FOR ALL FORCES =================
+   Provides clean, 100% live-hooked fork & capstone builders on top of window.IH_BESPOKE
+   so Grove, Silver, Conclave, Stormborn, and Wardbound each author completely bespoke,
+   faction-authentic 13-node Pick-1 Forge Tracks with clean opportunity-cost choices
+   (zero forced bonus+negative penalties). */
+(function () {
+  if (typeof window === 'undefined' || !window.IH_BESPOKE) return;
+  const B = window.IH_BESPOKE;
+  let _cid = 0;
+  const uid = p => `fb_${p}_${++_cid}`;
+
+  // Clean shorthand builders for bespoke Col 1..5 nodes (every node gets a handcrafted name & bespoke flavor)
+  const K = {
+    // --- Col 1 (Open 0/2 archetype foundations) ---
+    cKeep: (name, tag, keepCap, pro, art) => ({ name, tag, keepCap, pro, art }),
+    cRange: (name, amt, art) => ({ name, tag: 'Range', art, mod: n => ({ range: amt * n }), pro: n => `Increases basic attack range by ${(amt * n).toFixed(2)} cells.` }),
+    cRamp: (name, pct, art) => ({ name, tag: 'Damage', art, mod: n => ({ rampD: pct * n, rampDMax: 5 }), pro: n => `Consecutive basic attacks on the same target hit ${Math.round(pct * 100 * n)}% harder, up to 5 stacks.` }),
+    cTempo: (name, pct, art) => ({ name, tag: 'Damage', art, keepCap: 'ezTempo', mod: n => ({ rampRate: pct * n, rampMax: 5 }), pro: n => `Each basic attack fires ${Math.round(pct * 100 * n)}% faster, up to 5 stacks (2s pause resets).` }),
+    cKillMana: (name, spId, amt, art) => ({ name, tag: 'Mana', art, sp: n => ({ ab: spId, kill: { mana: amt * n } }), pro: n => `Each foe slain by this spell restores ${amt * n} mana.` }),
+    cCost: (name, spId, pct, art) => ({ name, tag: 'Mana', art, sp: n => ({ ab: spId, cost: -pct * n }), pro: n => `Reduces this spell's mana cost by ${Math.round(pct * 100 * n)}%.` }),
+    cAllyMana: (name, spId, amt, art) => ({ name, tag: 'Support', art, sp: n => ({ ab: spId, ally: amt * n }), pro: n => `Casting this spell pulses +${amt * n} mana to nearby allies.` }),
+    cShred: (name, maxS, art) => {
+      const ck = uid('shred'); B.registerShredAtk(ck, maxS || 8);
+      return { name, tag: 'Damage', art, cap: ck, pro: n => `Each basic attack strips ${n} armour for 5s (up to ${maxS || 8}).` };
+    },
+    cPen: (name, pct, art) => ({ name, tag: 'Damage', art, mod: n => ({ armorPen: pct * n }), pro: n => `Basic attacks ignore ${Math.round(pct * 100 * n)}% of armour.` }),
+    cSplash: (name, pct, art) => ({ name, tag: 'Damage', art, mod: n => ({ splash: 1 + pct * n }), pro: n => `Increases basic splash radius by ${Math.round(pct * 100 * n)}%.` }),
+
+    // --- Col 2 (PICK 1 · Spell Form / Cadence) ---
+    fHeavyBoss: (name, spId, opts) => ({
+      name, tag: 'Spell', art: opts && opts.art,
+      sp: n => ({ ab: spId, vs: ['big', .24 * n], pen: .22 * n }),
+      pro: n => `Ignores ${22 * n}% armour and deals ${24 * n}% more damage to bosses and elites.`,
+    }),
+    fLongReach: (name, spId, opts) => {
+      const r = (opts && opts.r) || .45, extra = opts && opts.byKey;
+      return {
+        name, tag: 'Spell', art: opts && opts.art,
+        sp: n => { const e = { ab: spId, reach: r * n }; if (extra) e.by = { [extra]: (opts.byStep || 1) * n }; return e; },
+        pro: n => `Reaches +${(r * n).toFixed(2)} cells farther${extra ? ` with enhanced ${opts.byDesc || 'effect'}` : ''}.`,
+      };
+    },
+    fExtended: (name, spId, byKey, byStep, desc, opts) => ({
+      name, tag: 'Spell', art: opts && opts.art,
+      sp: n => ({ ab: spId, by: { [byKey]: byStep * n } }),
+      pro: n => `${desc(n)}.`,
+    }),
+    fQuickShort: (name, spId, opts) => ({
+      name, tag: 'Spell', art: opts && opts.art,
+      sp: n => ({ ab: spId, cd: -.12 * n, cost: -.12 * n }),
+      pro: n => `Cuts cooldown and mana cost by ${12 * n}% for rapid cycling.`,
+    }),
+    fQuickLight: (name, spId, opts) => ({
+      name, tag: 'Spell', art: opts && opts.art,
+      sp: n => ({ ab: spId, cd: -.12 * n, cost: -.12 * n }),
+      pro: n => `Cuts cooldown and mana cost by ${12 * n}% for rapid cycling.`,
+    }),
+    fQuickTrim: (name, spId, byKey, desc, opts) => ({
+      name, tag: 'Spell', art: opts && opts.art,
+      sp: n => ({ ab: spId, cd: -.12 * n, cost: -.12 * n }),
+      pro: n => `Cuts cooldown and mana cost by ${12 * n}% for rapid cycling.`,
+    }),
+
+    // --- Col 3 (PICK 1 · Tactical Payload / Faction Specialty) ---
+    pAir: (name, spId, opts) => ({
+      name, tag: 'Spell', art: opts && opts.art,
+      sp: n => ({ ab: spId, vs: ['flyer', .32 * n], rider: { low: 1.6 * n } }),
+      pro: n => `Deals ${32 * n}% more damage to flyers and grounds them for ${(1.6 * n).toFixed(1)}s so every unit can hit them.`,
+    }),
+    pSplash: (name, spId, col, opts) => {
+      const ck = uid('spl'), rad = (opts && opts.rad) || 1.15;
+      B.registerSplash(ck, spId, rad, .24, col || '#ffd280', { ground: !!(opts && opts.ground), shred: (opts && opts.shred) || 0, stun: (opts && opts.stun) || 0 });
+      return {
+        name, tag: 'Damage', art: opts && opts.art, cap: ck,
+        sp: () => ({ ab: spId }),
+        pro: n => `Blasts nearby foes within ${rad} cells for ${24 * n}% splash damage${opts && opts.shred ? ` and strips ${opts.shred} armour` : ''}.`,
+      };
+    },
+    pBounce: (name, spId, col, opts) => {
+      const ck = uid('bnc');
+      B.registerBounce(ck, spId, .24, col || '#ffd280');
+      return {
+        name, tag: 'Damage', art: opts && opts.art, cap: ck,
+        sp: () => ({ ab: spId }),
+        pro: n => `Ricochets into another foe within 1.6 cells for ${24 * n}% damage.`,
+      };
+    },
+    pPush: (name, spId, opts) => {
+      const ck = uid('psh'); B.registerPush(ck, spId, .25);
+      return {
+        name, tag: 'Control', art: opts && opts.art, cap: ck,
+        sp: n => ({ ab: spId, rider: { stun: .25 * n } }),
+        pro: n => `Shoves ground foes back ${(.25 * n).toFixed(2)} cells and stuns them ${(.25 * n).toFixed(2)}s.`,
+      };
+    },
+    pExpose: (name, spId, opts) => ({
+      name, tag: 'Support', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { mark: [.1 * n, 5.5], slow: [.2 + .08 * n, 3] } }),
+      pro: n => `Slows foes hit ${Math.round((.2 + .08 * n) * 100)}% for 3s and Exposes them (+${10 * n}% team damage for 5.5s).`,
+    }),
+    pBurn: (name, spId, opts) => ({
+      name, tag: 'Damage', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { burn: .2 * n, wound: 4 }, vs: ['burning', .18 * n] }),
+      pro: n => `Ignites foes (${20 * n}%/s over 3s), leaves them Wounded, and hits burning foes ${18 * n}% harder.`,
+    }),
+    pBleed: (name, spId, opts) => ({
+      name, tag: 'Damage', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { bleed: .22 * n, wound: 5, shred: [2 * n, 14] } }),
+      pro: n => `Strips ${2 * n} armour and leaves foes Bleeding (${22 * n}% over 3s) and Wounded.`,
+    }),
+    pRoot: (name, spId, opts) => ({
+      name, tag: 'Control', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { root: .45 * n }, vs: ['rooted', .22 * n] }),
+      pro: n => `Roots ground foes hit for ${(.45 * n).toFixed(2)}s and hits rooted foes ${22 * n}% harder.`,
+    }),
+    pSpore: (name, spId, opts) => ({
+      name, tag: 'Damage', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { spore: 1, slow: [.16 * n, 3] }, vs: ['spored', .22 * n] }),
+      pro: n => `Seeds foes with Grove spores, slows them ${16 * n}%, and deals ${22 * n}% more damage to spored foes.`,
+    }),
+    pJudge: (name, spId, opts) => ({
+      name, tag: 'Support', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { judge: n, mark: [.08 * n, 5] }, vs: ['judged', .18 * n] }),
+      pro: n => `Applies ${n} extra Judgement, Exposes foes (+${8 * n}% team damage), and hits judged foes ${18 * n}% harder.`,
+    }),
+    pChill: (name, spId, opts) => ({
+      name, tag: 'Control', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { chill: [.2 + .1 * n, 3.5] }, vs: ['chilled', .22 * n] }),
+      pro: n => `Chills foes ${Math.round((.2 + .1 * n) * 100)}% for 3.5s and deals ${22 * n}% more damage to chilled foes.`,
+    }),
+    pElement: (name, spId, elem, opts) => ({
+      name, tag: 'Spell', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { element: elem || 'arcane' }, vs: ['elmarked', .24 * n] }),
+      pro: n => `Etches a Conclave elemental mark on foes hit and deals ${24 * n}% more damage to marked foes.`,
+    }),
+    pSoak: (name, spId, opts) => ({
+      name, tag: 'Control', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { soak: 2.5 * n }, vs: ['wet', .24 * n] }),
+      pro: n => `Soaks foes hit for ${(2.5 * n).toFixed(1)}s and deals ${24 * n}% more damage to wet foes.`,
+    }),
+    pHex: (name, spId, opts) => ({
+      name, tag: 'Damage', art: opts && opts.art,
+      sp: n => ({ ab: spId, rider: { hex: [.12 * n, 4] }, vs: ['hexed', .24 * n] }),
+      pro: n => `Hexes foes hit for 4s and deals ${24 * n}% more damage to hexed foes.`,
+    }),
+    pAlly: (name, spId, opts) => ({
+      name, tag: 'Support', art: opts && opts.art,
+      sp: n => ({ ab: spId, ally: 10 * n }),
+      pro: n => `Every cast pulses +${10 * n} bonus mana to allies within 1.6 cells.`,
+    }),
+
+    // --- Col 4 (PICK 1 · Combat Loop / Opening Burst vs Cadence) ---
+    lOvercharge: (name, spId, opts) => ({
+      name, tag: 'Spell', art: opts && opts.art, cap: 'ihbHigh50',
+      sp: n => ({ ab: spId, pen: .22 * n }),
+      pro: n => `Ignores ${22 * n}% armour and hits foes above half health ${22 * n}% harder.`,
+    }),
+    lVentCond: (name, spId, condKey, condLabel, opts) => ({
+      name, tag: 'Damage', art: opts && opts.art,
+      sp: n => ({ ab: spId, vs: [condKey, .28 * n], pen: .22 * n }),
+      pro: n => `Ignores ${22 * n}% armour and deals ${28 * n}% more damage to ${condLabel} foes.`,
+    }),
+    lBareBurst: (name, spId, col, opts) => {
+      const ck = uid('bare');
+      B.registerSplash(ck, spId, 1.15, .28, col || '#86c2f0', { bareOnly: true, shred: 2 });
+      return {
+        name, tag: 'Damage', art: opts && opts.art, cap: ck,
+        sp: n => ({ ab: spId, pen: .22 * n }),
+        pro: n => `Ignores ${22 * n}% armour, and foes stripped to 0 armour burst within 1.15 cells for ${28 * n}% damage.`,
+      };
+    },
+    lCadence4: (name, spId, secPerRank, opts) => {
+      const ck = uid('cad4'); B.registerCdTrimOn4th(ck, spId, secPerRank || .55);
+      return {
+        name, tag: 'Damage', art: opts && opts.art, cap: ck,
+        sp: n => ({ ab: spId, haste: [.22 * n, 3.5] }),
+        pro: n => `Casting grants +${22 * n}% attack speed for 3.5s, and every 4th basic attack trims ${((secPerRank || .55) * n).toFixed(2)}s off this spell's cooldown.`,
+      };
+    },
+    lCadenceCond: (name, spId, condFn, condLabel, secPerRank, opts) => {
+      const ck = uid('cadc'); B.registerCdTrimCond(ck, spId, secPerRank || .5, condFn);
+      return {
+        name, tag: 'Damage', art: opts && opts.art, cap: ck,
+        sp: n => ({ ab: spId, haste: [.22 * n, 3.5] }),
+        pro: n => `Casting grants +${22 * n}% attack speed for 3.5s, and basic hits on ${condLabel} foes trim ${((secPerRank || .5) * n).toFixed(2)}s off its cooldown.`,
+      };
+    },
+
+    // --- Col 5 (PICK 1 · Dual Evolved Capstones, 0/1 each) ---
+    capKeep: (name, spId, keepCap, spFn, pro, art) => ({ name, keepCap, art, sp: spFn || (() => ({ ab: spId })), pro }),
+    capDelay: (name, spId, col, opts) => {
+      const ck = uid('cdl'), rad = (opts && opts.rad) || 1.3;
+      B.registerDelayBurst(ck, spId, rad, .92, col || '#ffd068', { ground: !!(opts && opts.ground), shred: (opts && opts.shred) || 3, stun: (opts && opts.stun) || .65 });
+      return {
+        name, cap: ck, art: opts && opts.art,
+        sp: () => ({ ab: spId, kill: { cd: 3 } }),
+        pro: () => `Triggers a delayed 0.45s aftershock within ${rad} cells for 92% damage${opts && opts.shred ? `, stripping ${opts.shred} armour` : ''} and stunning ${(opts && opts.stun) || .65}s; kills trim 3s off cooldown.`,
+      };
+    },
+    capReset: (name, spId, condKey, condLabel, opts) => ({
+      name, art: opts && opts.art,
+      sp: () => ({ ab: spId, vs: [condKey || 'low', .8], kill: { cd: 4, mana: 30 } }),
+      pro: () => `Deals 80% more damage to ${condLabel || 'foes below half health'}, and every kill immediately refunds 4s cooldown and 30 mana.`,
+    }),
+    capBoss: (name, spId, opts) => ({
+      name, art: opts && opts.art,
+      sp: () => ({ ab: spId, vs: ['big', .9], pen: .8, rider: { stun: .9, wound: 6 } }),
+      pro: () => `Ignores 80% armour, deals 90% more damage to bosses and elites, stuns them 0.9s, and leaves them Wounded for 6s.`,
+    }),
+    capBounce: (name, spId, col, opts) => {
+      const ck = uid('cbn'); B.registerBounce(ck, spId, .75, col || '#ffd280');
+      return {
+        name, cap: ck, art: opts && opts.art,
+        sp: () => ({ ab: spId, pen: .5, kill: { cd: 2.5 } }),
+        pro: () => `Ignores 50% armour and arcs into another nearby foe for 75% damage; kills trim 2.5s off cooldown.`,
+      };
+    },
+    capRelay: (name, spId, opts) => ({
+      name, art: opts && opts.art,
+      sp: () => ({ ab: spId, every: 3, ally: 22 }),
+      pro: () => `Every 3rd cast refunds its full mana cost and pulses +22 bonus mana to every nearby ally.`,
+    }),
+  };
+
+  // Deduplicated wrapper around B.buildBespokeTree for any force
+  K.applyForceSlot = (forceId, slot, unitId, paintPool, tracks) => {
+    if (typeof FORCES === 'undefined' || !FORCES[forceId] || !FORCES[forceId].talents) return;
+    const T = FORCES[forceId].talents[slot];
+    if (!T) return;
+    B.buildBespokeTree(T, slot, unitId, [...new Set(paintPool)], tracks);
+  };
+  K.applyHero = (heroId, paintPool, tracks) => {
+    if (typeof CHAMPS === 'undefined' || !CHAMPS[heroId] || !CHAMPS[heroId].tree) return;
+    const C = CHAMPS[heroId];
+    B.buildBespokeTree(C.tree, 'holy', C.unit.id, [...new Set(paintPool)], tracks);
+  };
+
+  window.BESPOKE_KIT = K;
+})();
+
+/* ================= THE GROVE: 33 BESPOKE TRADEOFF FORGE TRACKS (8 UNITS + 3 HEROES) ================= */
+(function () {
+  if (typeof window === 'undefined' || !window.BESPOKE_KIT) return;
+  const K = window.BESPOKE_KIT;
+  const isRoot = c => c.rootT > G.time || c.stunT > 0;
+  const isSlow = c => c.slowT > 0 || c.rootT > G.time;
+  const isSpore = c => !!(c.poison && c.poison.length);
+  const isFly = c => !!c.fly || c.lowT > G.time;
+
+  // 1. THORNGUARD (glaive · Spearwall)
+  K.applyForceSlot('grove', 'glaive', 'thornguard', [
+    'Long Haft','Deep Thrust','Hold the Line','Phalanx','Skewer','Shieldsplitter',
+    'Set Spears','Rootbreaker','Bloodthorn','Thornburst','Wall of Spears','Impaler',
+    'Thornhedge','Spearwood Rising','Thornwall Ward','Living Palisade',
+  ], [
+    {
+      spell: 'lunge', arch: 'Spear-Lunger', blurb: 'Thrust · Root · Skewer', hue: '#68b86a',
+      pitch: 'Lunges forward to impale and root a priority foe. Build into long-haft piercing thrusts or rapid thorn-rooting strikes.',
+      t1: [
+        K.cKeep('Pinned Prey', 'Damage', 'tgpPin', n => `Basic attacks deal ${15 * n}% more damage to rooted or stunned foes.`),
+        K.cShred('Shieldsplitter', 8),
+        K.cKillMana('Thorn Tithe', 'lunge', 14),
+      ],
+      t2: [
+        K.fLongReach('Long Haft', 'lunge', { r: .5, byKey: 'root', byStep: .3, byDesc: 'root duration' }),
+        K.fQuickShort('Quick Thrust', 'lunge', { r: .35 }),
+      ],
+      t3: [
+        K.pRoot('Barbed Tang', 'lunge'),
+        K.pBleed('Bloodthorn', 'lunge'),
+        K.pExpose('Hold the Line', 'lunge'),
+      ],
+      t4: [
+        K.lVentCond('Rootbreaker', 'lunge', 'rooted', 'rooted'),
+        K.lCadenceCond('Spear Cadence', 'lunge', isRoot, 'rooted or stunned', .5),
+      ],
+      t5: [
+        K.capKeep('Skewer', 'lunge', 'skewer', () => ({ ab: 'lunge', pen: .6 }), () => `Thorn Lunge skewers straight through lined foes behind its mark and ignores 60% armour.`),
+        K.capReset('Impaler', 'lunge', 'rooted', 'rooted foes'),
+      ],
+    },
+    {
+      spell: 'brambleguard', arch: 'Line-Skewer', blurb: '2.6-Cell Pierce · Armour Shred · Column', hue: '#4ea85a',
+      pitch: 'Drives the spear straight through every ground foe in a 2.6-cell line, stripping 4 armour. Build into long armour-cracking pike lines or relentless lane skewers.',
+      t1: [
+        K.cKeep('Slow Death', 'Damage', 'tgpSlow', n => `Basic attacks deal ${15 * n}% more damage for each second a foe has been rooted.`),
+        K.cKeep('Through Pinned', 'Damage', 'tgpThru', n => `Attacks on rooted foes also strike the nearest foe behind for ${60 * n}% damage.`),
+        K.cCost('Deep Bark', 'brambleguard', .12),
+      ],
+      t2: [
+        K.fExtended('Long Skewer', 'brambleguard', 'len', .45, n => `Impaling Line drives +${(.45 * n).toFixed(2)} cells farther down the column`),
+        K.fQuickLight('Swift Recoil', 'brambleguard'),
+      ],
+      t3: [
+        K.pPush('Set Spears', 'brambleguard'),
+        K.pSpore('Thornburst', 'brambleguard'),
+        K.pExpose('Phalanx Signal', 'brambleguard'),
+      ],
+      t4: [
+        K.lBareBurst('Splinter Hedge', 'brambleguard', '#68b86a'),
+        K.lCadence4('Phalanx Drill', 'brambleguard', .55),
+      ],
+      t5: [
+        K.capKeep('Wall of Spears', 'brambleguard', 'spearwall', () => ({ ab: 'brambleguard', by: { len: .8, shred: 3 } }), () => `Impaling Line punches +0.8 cells deeper, strips +3 extra armour, and fortifies a Wall of Spears.`),
+        K.capDelay('Thornhedge Eruption', 'brambleguard', '#58c068', { ground: true, shred: 3, stun: .65 }),
+      ],
+    },
+    {
+      spell: 'sunder', arch: 'Spear-Flurry', blurb: '4s Melee Cleave · Root Payoff', hue: '#84c658',
+      pitch: 'Unleashes an accelerating 4s flurry of spears hitting every ground foe in reach — striking rooted foes twice per beat. Build into relentless melee shredding.',
+      t1: [
+        K.cTempo('Spear Rhythm', .05),
+        K.cKeep('Thorn & Spear', 'Damage', 'tgpAll', () => `Each basic attack on a rooted foe also strikes every other rooted foe in reach.`),
+        K.cKillMana('Woodland Spoils', 'sunder', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Ironwood Spikes', 'sunder'),
+        K.fQuickLight('Shallow Spears', 'sunder'),
+      ],
+      t3: [
+        K.pRoot('Snaring Spikes', 'sunder'),
+        K.pBleed('Jagged Bark', 'sunder'),
+        K.pSplash('Splintering Earth', 'sunder', '#84c658', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lOvercharge('Spearwood Surge', 'sunder'),
+        K.lCadenceCond('Sunder Tempo', 'sunder', c => c.shredT > 0 && c.shred > 0, 'sundered', .5),
+      ],
+      t5: [
+        K.capDelay('Spearwood Rising', 'sunder', '#84c658', { ground: true, shred: 4, stun: .7 }),
+        K.capBoss('Heartwood Piercer', 'sunder'),
+      ],
+    },
+  ]);
+
+  // 2. GLADEBOW (arrow · Gladecraft)
+  K.applyForceSlot('grove', 'arrow', 'gladebow', [
+    'Quick Nock','Canopy Sight','Thornpoint Arrows','Patient Hunter','Hunter','Mark the Quarry',
+    'Wounded Prey','Snaring Shot','Paired Shafts','Heartseeker','Still Quarry','Hail of Leaves',
+    'Thornrain','Pinning Shot','Splitting Shaft','Nailing Shaft',
+  ], [
+    {
+      spell: 'aimedshot', arch: 'Line-Archer', blurb: 'Line · Pierce · Precision', hue: '#7ec468',
+      pitch: 'Fires a piercing shaft down a long line, punishing rooted and bare-armour foes. Build into map-spanning Deadeye lines or rapid canopy volleys.',
+      t1: [
+        K.cRange('Canopy Sight', .35),
+        K.cKeep('Long Flight', 'Damage', 'gbFar', n => `Basic arrows deal up to ${15 * n}% more damage at long range.`),
+        K.cKillMana('Hunter Reclaim', 'aimedshot', 14),
+      ],
+      t2: [
+        K.fLongReach('Deadeye Draw', 'aimedshot', { r: .6 }),
+        K.fQuickShort('Quick Nock', 'aimedshot', { r: .4 }),
+      ],
+      t3: [
+        K.pAir('Sky-Fletch', 'aimedshot'),
+        K.pRoot('Snaring Shot', 'aimedshot'),
+        K.pExpose('Mark the Quarry', 'aimedshot'),
+      ],
+      t4: [
+        K.lVentCond('Still Quarry', 'aimedshot', 'rooted', 'rooted'),
+        K.lCadence4('Paired Cadence', 'aimedshot', .5),
+      ],
+      t5: [
+        K.capKeep('Deadeye Line', 'aimedshot', 'gbLine', () => ({ ab: 'aimedshot', pen: .6 }), () => `Aimed Shot ignores 60% armour and ramps harder through every foe on its piercing line.`),
+        K.capReset('Heartseeker', 'aimedshot', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'volley', arch: 'Mage-Hunter', blurb: 'Drain · Wound · Anti-Caster', hue: '#58b88a',
+      pitch: 'Drains a caster\'s mana, Wounds it, and roots it if its spell fails. Build into sweeping Thornrain showers or ruthless caster lockdowns.',
+      t1: [
+        K.cKeep('Thornpoint Arrows', 'Damage', 'gbPrey', n => `Basic shots deal ${15 * n}% more damage to slowed or rooted prey.`),
+        K.cKeep('First Arrow', 'Damage', 'ap_grove.arrow.First Arrow', n => `First shot on a fresh foe deals ${25 * n}% more damage.`),
+        K.cCost('Light Quiver', 'volley', .12),
+      ],
+      t2: [
+        K.fHeavyBoss('Sap-Drainer', 'volley'),
+        K.fQuickShort('Snap-Seed', 'volley', { r: .35 }),
+      ],
+      t3: [
+        K.pSpore('Venom-Seed', 'volley'),
+        K.pBounce('Paired Shafts', 'volley', '#58b88a'),
+        K.pExpose('Wounded Prey', 'volley'),
+      ],
+      t4: [
+        K.lOvercharge('Patient Hunter', 'volley'),
+        K.lCadenceCond('Canopy Tempo', 'volley', isSlow, 'slowed or rooted', .45),
+      ],
+      t5: [
+        K.capKeep('Thornrain', 'volley', 'gbRain', () => ({ ab: 'volley', by: { n: 2 } }), () => `Thornseed Arrow rains thorns across nearby foes and hits 2 extra targets.`),
+        K.capBounce('Hail of Leaves', 'volley', '#68d098'),
+      ],
+    },
+    {
+      spell: 'arrowrain', arch: 'Pin-Hunter', blurb: 'Bosses · Wall-Pin · Heavy', hue: '#a6c858',
+      pitch: 'Fires a heavy nailing shaft that pins targets hard beside walls or allies. Build into boss-cracking pins or explosive splintering shafts.',
+      t1: [
+        K.cRamp('Steady Draw', .07),
+        K.cKeep('Through the Gap', 'Damage', 'ap_grove.arrow.Through the Gap', n => `Basic arrows pierce through 1 foe for ${25 * n}% damage.`),
+        K.cKillMana('Quarry Spoils', 'arrowrain', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Iron-Tipped Shaft', 'arrowrain'),
+        K.fQuickLight('Light Shaft', 'arrowrain'),
+      ],
+      t3: [
+        K.pRoot('Pinning Shot', 'arrowrain'),
+        K.pBleed('Barbed Broadhead', 'arrowrain'),
+        K.pSplash('Splintering Shaft', 'arrowrain', '#a6c858', { shred: 2 }),
+      ],
+      t4: [
+        K.lBareBurst('Shattered Bark', 'arrowrain', '#a6c858'),
+        K.lCadence4('Draw Rhythm', 'arrowrain', .55),
+      ],
+      t5: [
+        K.capBoss('Great Bow', 'arrowrain'),
+        K.capDelay('Briar Impact', 'arrowrain', '#a6c858', { shred: 4, stun: .7 }),
+      ],
+    },
+  ]);
+
+  // 3. BRIARWARDEN (frost · Rootbinding)
+  K.applyForceSlot('grove', 'frost', 'briarwarden', [
+    'Deep Roots','Warden','Thorned Vines','Clinging Briars','Second Snare','Thorn Hold',
+    'Spreading Roots','Heartwood Staff','Bramble Snarl','Overgrowth','Rootburst','Strangleroot',
+    'Mothcloud','The Deep Hungers','Bloodbriar','Bramble Squeeze',
+  ], [
+    {
+      spell: 'thicket', arch: 'Root-Binder', blurb: 'AoE Root · Lockdown · Burst', hue: '#4eb86e',
+      pitch: 'Erupts grasping roots across the road to pin ground packs in place. Build into spreading Rootburst chains or rapid low-cost snares.',
+      t1: [
+        K.cKeep('Deep Roots', 'Control', 'bwRoot', n => `Roots hold ground foes ${(.2 * n).toFixed(1)}s longer.`),
+        K.cKeep('Root Run', 'Damage', 'ap_grove.frost.Root Run', n => `Basic attacks lash 1 extra foe near the target for ${25 * n}% damage.`),
+        K.cKillMana('Heartwood Sap', 'thicket', 14),
+      ],
+      t2: [
+        K.fLongReach('Overgrowth', 'thicket', { r: .4, byKey: 'root', byStep: .35, byDesc: 'root duration' }),
+        K.fQuickShort('Quick Sprout', 'thicket', { r: .3 }),
+      ],
+      t3: [
+        K.pBleed('Thorned Vines', 'thicket'),
+        K.pSpore('Clinging Briars', 'thicket'),
+        K.pExpose('Bramble Snarl', 'thicket'),
+      ],
+      t4: [
+        K.lVentCond('Strangleroot', 'thicket', 'rooted', 'rooted'),
+        K.lCadenceCond('Briar Cadence', 'thicket', isRoot, 'rooted', .5),
+      ],
+      t5: [
+        K.capKeep('Rootburst', 'thicket', 'rootburst', () => ({ ab: 'thicket', reach: .4 }), () => `Grasping Thicket reaches 0.4 cells wider and bursts rooted foes in a deadly thorn shockwave.`),
+        K.capKeep('Spreading Roots', 'thicket', 'rootspread', () => ({ ab: 'thicket', kill: { cd: 3 } }), () => `Roots spread automatically to adjacent unrooted foes, and Thicket kills trim 3s off cooldown.`),
+      ],
+    },
+    {
+      spell: 'constrict', arch: 'Moth-Keeper', blurb: 'Cloud · Slow · Anti-Caster', hue: '#68c89e',
+      pitch: 'Shrouds foes in biting moths that slow and punish enemy casters. Build into lingering spore-clouds or rapid sky-grounding swarms.',
+      t1: [
+        K.cKeep('Second Snare', 'Control', 'snare2', n => `Every 4th basic attack roots a second nearby foe.`),
+        K.cKeep('Lashing Roots', 'Damage', 'ap_grove.frost.Lashing Roots', n => `Basic hits strike again for ${20 * n}% damage.`),
+        K.cCost('Soft Wings', 'constrict', .12),
+      ],
+      t2: [
+        K.fExtended('Endless Flutter', 'constrict', 'dur', 1, n => `Mothcloud lingers +${n}s longer`),
+        K.fQuickTrim('Brief Swarm', 'constrict', 'dur', 'Cloud lasts 1s shorter'),
+      ],
+      t3: [
+        K.pAir('High Moths', 'constrict'),
+        K.pSpore('Spore-Dust', 'constrict'),
+        K.pExpose('Blinding Wings', 'constrict'),
+      ],
+      t4: [
+        K.lVentCond('Choking Dust', 'constrict', 'slowed', 'slowed'),
+        K.lCadenceCond('Flutter Rhythm', 'constrict', isSlow, 'slowed', .45),
+      ],
+      t5: [
+        K.capDelay('Moth-Burst', 'constrict', '#68c89e', { shred: 3, stun: .6 }),
+        K.capReset('The Deep Hungers', 'constrict', 'slowed', 'slowed foes'),
+      ],
+    },
+    {
+      spell: 'briarfield', arch: 'Blight-Warden', blurb: 'Shred · Slow · Boss-Melt', hue: '#5ea048',
+      pitch: 'Withers a priority target, stripping its armour and speed every second. Build into boss-melting rot or spreading armour-shatter bursts.',
+      t1: [
+        K.cShred('Rot-Touch', 10),
+        K.cRange('Heartwood Reach', .35),
+        K.cKillMana('Withered Tithe', 'briarfield', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Creeping Decay', 'briarfield'),
+        K.fQuickLight('Quick Wilt', 'briarfield'),
+      ],
+      t3: [
+        K.pRoot('Rotting Grip', 'briarfield'),
+        K.pSpore('Spore-Rot', 'briarfield'),
+        K.pSplash('Contagious Wilt', 'briarfield', '#5ea048', { shred: 2 }),
+      ],
+      t4: [
+        K.lBareBurst('Hollow Husk', 'briarfield', '#78c058'),
+        K.lCadenceCond('Warden Pulse', 'briarfield', c => c.shredT > 0 && c.shred > 0, 'sundered', .5),
+      ],
+      t5: [
+        K.capBoss('Heart-Wither', 'briarfield'),
+        K.capDelay('Blight Collapse', 'briarfield', '#78c058', { shred: 4, stun: .7 }),
+      ],
+    },
+  ]);
+
+  // 4. STAGLANCER (arcane · Stagriding)
+  K.applyForceSlot('grove', 'arcane', 'staglancer', [
+    'Long Gallop','Heavy Lance','Trample','Wheel About','Run to Ground','Bowl Over',
+    'Second Charge','Mark of the Hunt','Goring Antlers','Endless Hunt','Lord of the Glade',
+    'Hooves of Thunder','Bounding Leap','White Hart','Bounding Leap','White Hart',
+  ], [
+    {
+      spell: 'heroiccharge', arch: 'Vanguard-Rider', blurb: 'Charge · Bosses · Rally', hue: '#88d068',
+      pitch: 'Charges past its range into bosses and elites, inspiring nearby allies. Build into trampling shock-charges or rapid hit-and-run lances.',
+      t1: [
+        K.cKeep('Heavy Lance', 'Damage', 'stagRun', n => `Basic lance hits deal extra momentum damage on approach.`),
+        K.cKeep('Opening Charge', 'Damage', 'ap_grove.arcane.Opening Charge', n => `First strike on an untouched foe hits ${25 * n}% harder.`),
+        K.cKillMana('Horn Spoils', 'heroiccharge', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Goring Antlers', 'heroiccharge'),
+        K.fQuickShort('Short Gallop', 'heroiccharge', { r: .35 }),
+      ],
+      t3: [
+        K.pPush('Bowl Over', 'heroiccharge'),
+        K.pBleed('Splintered Lance', 'heroiccharge'),
+        K.pExpose('Mark of the Hunt', 'heroiccharge'),
+      ],
+      t4: [
+        K.lOvercharge('Long Gallop', 'heroiccharge'),
+        K.lCadence4('Wheel About', 'heroiccharge', .55),
+      ],
+      t5: [
+        K.capKeep('Lord of the Glade', 'heroiccharge', 'glade', () => ({ ab: 'heroiccharge', vs: ['big', .5] }), () => `Heroic Charge hits bosses 50% harder and empowers the warband as Lord of the Glade.`),
+        K.capReset('Second Charge', 'heroiccharge', 'low', 'wounded foes'),
+      ],
+    },
+    {
+      spell: 'stampede', arch: 'Leap-Charger', blurb: 'Leap · AoE · Root', hue: '#60c488',
+      pitch: 'Leaps across 4.5 cells onto a ground pack with a crashing shockwave. Build into thunderous trampling leaps or rapid bounding raids.',
+      t1: [
+        K.cKeep('Trample', 'Damage', 'trample', n => `Basic strikes trample nearby ground foes for ${25 * n}% damage.`),
+        K.cKeep('Through and On', 'Damage', 'ap_grove.arcane.Through and On', n => `Basic lance thrusts pierce into 1 foe behind.`),
+        K.cCost('Fleet Hooves', 'stampede', .12),
+      ],
+      t2: [
+        K.fLongReach('Vaulting Stag', 'stampede', { r: .6, byKey: 'root', byStep: .35, byDesc: 'root' }),
+        K.fQuickShort('Quick Bound', 'stampede', { r: .4 }),
+      ],
+      t3: [
+        K.pRoot('Run to Ground', 'stampede'),
+        K.pSplash('Hooves of Thunder', 'stampede', '#60c488', { ground: true, stun: .3 }),
+        K.pExpose('Stag Call', 'stampede'),
+      ],
+      t4: [
+        K.lBareBurst('Crushed Earth', 'stampede', '#60c488'),
+        K.lCadenceCond('Bounding Rhythm', 'stampede', isRoot, 'rooted or stunned', .5),
+      ],
+      t5: [
+        K.capDelay('Thunderous Stampede', 'stampede', '#60c488', { ground: true, shred: 3, stun: .7 }),
+        K.capKeep('Endless Hunt', 'stampede', 'ap_grove.arcane.Endless Hunt', () => ({ ab: 'stampede', kill: { cd: 3.5 } }), () => `Each kill ramps attack speed across the wave, and Bounding Leap kills trim 3.5s off cooldown.`),
+      ],
+    },
+    {
+      spell: 'runthrough', arch: 'White Hart', blurb: '5-Charge · Root-Payoff · Chain', hue: '#b8e090',
+      pitch: 'Charges 5 times through the pack, dealing double damage to rooted or stunned foes. Build into an unstoppable 8-charge rampage or boss-shredding sprints.',
+      t1: [
+        K.cTempo('Gallop Rhythm', .05),
+        K.cShred('Antler-Crack', 8),
+        K.cKillMana('Hart Tribute', 'runthrough', 12),
+      ],
+      t2: [
+        K.fExtended('Wild Stampede', 'runthrough', 'n', 1, n => `White Hart's Hunt charges ${n} extra time${n > 1 ? 's' : ''}`),
+        K.fQuickTrim('Short Sprint', 'runthrough', 'n', 'Charges 1 fewer time'),
+      ],
+      t3: [
+        K.pRoot('Tangle-Hoof', 'runthrough'),
+        K.pBleed('Antler Gore', 'runthrough'),
+        K.pBounce('Glancing Charge', 'runthrough', '#b8e090'),
+      ],
+      t4: [
+        K.lVentCond('Hunt Down', 'runthrough', 'held', 'rooted or stunned'),
+        K.lCadenceCond('Hunt Tempo', 'runthrough', isRoot, 'rooted or stunned', .45),
+      ],
+      t5: [
+        K.capReset('White Hart Fury', 'runthrough', 'held', 'rooted or stunned foes'),
+        K.capDelay('Stag Shockwave', 'runthrough', '#b8e090', { ground: true, shred: 4, stun: .65 }),
+      ],
+    },
+  ]);
+
+  // 5. WAYFARER (storm · Shapelore)
+  K.applyForceSlot('grove', 'storm', 'wayfarer', [
+    'Hawk','Skypiercer','Ground Watch','Swift Fletching','Wing-Clipper','Twin Fletch',
+    'Grounded Prey','Steady Breath','Kestrel Arrows','Skyfall','Hawk Lord','Wildwood Tithe',
+    'Bramble Claws','Moonsap Bolts','Talon Rend',
+  ], [
+    {
+      spell: 'shift', arch: 'Form-Shifter', blurb: 'Owl · Bear · Sage Stances', hue: '#58b8a8',
+      pitch: 'Shifts between Owl, Bear, and Sage forms on demand with an arrival strike. Build into rapid constant stance-dancing or long empowered forms.',
+      t1: [
+        K.cKeep("Owl's Reach", 'Range', 'gfHawk', n => `Owl form gains +${(.3 * n).toFixed(1)} cell range against flyers.`),
+        K.cKeep('Moonsap Bolts', 'Mana', 'moonsap', n => `Sage form restores extra mana per hit.`),
+        K.cCost('Fluid Form', 'shift', .14),
+      ],
+      t2: [
+        K.fExtended('Lingering Form', 'shift', 'dur', 1, n => `Arrival form bonuses last +${n}s longer`),
+        K.fQuickLight('Snap-Shift', 'shift'),
+      ],
+      t3: [
+        K.pAir('Wing-Clipper', 'shift'),
+        K.pRoot('Bramble Claws', 'shift'),
+        K.pAlly('Wildwood Tithe', 'shift'),
+      ],
+      t4: [
+        K.lOvercharge('Apex Aspect', 'shift'),
+        K.lCadence4('Fluid Tempo', 'shift', .5),
+      ],
+      t5: [
+        K.capKeep('Skyfall', 'shift', 'skyfall', () => ({ ab: 'shift', vs: ['flyer', .6] }), () => `Owl arrival strikes crash down onto ground foes below and deal 60% more to flyers.`),
+        K.capRelay('Heart of the Wild', 'shift'),
+      ],
+    },
+    {
+      spell: 'wildstrike', arch: 'Primal Hunter', blurb: 'Adaptive · Ground-Air · Burst', hue: '#74c878',
+      pitch: 'Strikes in the exact form its target calls for — grounding flyers or mauling ground foes. Build into deadly sky-diving strikes or savage mauls.',
+      t1: [
+        K.cKeep('Bramble Grip', 'Damage', 'sfHeld', n => `Basic hits deal ${15 * n}% more damage to rooted or stunned foes.`),
+        K.cKeep('Through Prey', 'Damage', 'ap_grove.storm.Through the Prey', n => `Basic hits pierce into 1 foe behind.`),
+        K.cKillMana('Primal Tithe', 'wildstrike', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Savage Swipe', 'wildstrike'),
+        K.fQuickShort('Swift Fletching', 'wildstrike', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Skypiercer', 'wildstrike'),
+        K.pBleed('Rending Claws', 'wildstrike'),
+        K.pExpose('Ground Watch', 'wildstrike'),
+      ],
+      t4: [
+        K.lVentCond('Grounded Prey', 'wildstrike', 'grounded', 'grounded flyers'),
+        K.lCadenceCond('Kestrel Rhythm', 'wildstrike', isFly, 'flyers or grounded foes', .5),
+      ],
+      t5: [
+        K.capReset('Hawk Lord', 'wildstrike', 'flyer', 'flyers'),
+        K.capBounce('Twin Fletch', 'wildstrike', '#74c878'),
+      ],
+    },
+    {
+      spell: 'wildsurge', arch: 'Shapestorm', blurb: 'Triple-Form · Combo · Burst', hue: '#50b0c8',
+      pitch: 'Unleashes Owl, Bear, and Sage in one triple-form storm. Build into earth-shaking tri-aspect combos or rapid cyclical surges.',
+      t1: [
+        K.cTempo('Wild Cadence', .05),
+        K.cRange('Far-Sight', .3),
+        K.cKillMana('Storm Sap', 'wildsurge', 15),
+      ],
+      t2: [
+        K.fHeavyBoss('Primal Apex', 'wildsurge'),
+        K.fQuickLight('Brief Surge', 'wildsurge'),
+      ],
+      t3: [
+        K.pAir('Kestrel Dive', 'wildsurge'),
+        K.pPush('Bear Maul', 'wildsurge'),
+        K.pSpore('Sage Blight', 'wildsurge'),
+      ],
+      t4: [
+        K.lBareBurst('Shattered Aspects', 'wildsurge', '#50b0c8'),
+        K.lCadence4('Aspect Loop', 'wildsurge', .6),
+      ],
+      t5: [
+        K.capDelay('Tempest of Forms', 'wildsurge', '#50b0c8', { shred: 3, stun: .65 }),
+        K.capBoss('Elder Shifter', 'wildsurge'),
+      ],
+    },
+  ]);
+
+  // 6. BLADEDANCER (earth · Bladesong)
+  K.applyForceSlot('grove', 'earth', 'bladedancer', [
+    'Wide Whirl','Flowing Steps','Leaf-Edged Blades','Into the Throng','Duelist','Tripping Blades',
+    'Blade Rhythm','Twin Whirl','Thorn Dance','Gale of Blades','Bladestorm','Unbroken Dance',
+    'Threading Dance','Curtain Call','Quickstep','Petal Cuts',
+  ], [
+    {
+      spell: 'whirlwind', arch: 'Whirl-Dancer', blurb: '3-Spin · AoE · Slow', hue: '#70c87a',
+      pitch: 'Spins 3 times in rapid succession, slicing and slowing all ground foes around her. Build into an endless Bladestorm or tripping petal flurries.',
+      t1: [
+        K.cKeep('Leaf-Edged Blades', 'Damage', 'bdHeld', n => `Basic cuts deal ${15 * n}% more damage to slowed or rooted foes.`),
+        K.cKeep('Dance of Blades', 'Damage', 'ap_grove.earth.Dance of Blades', n => `Each spin ramps attack speed cleanly.`),
+        K.cKillMana('Petal Tribute', 'whirlwind', 12),
+      ],
+      t2: [
+        K.fExtended('Wide Whirl', 'whirlwind', 'n', 1, n => `Whirlwind spins ${n} extra time${n > 1 ? 's' : ''}`),
+        K.fQuickTrim('Quick Twirl', 'whirlwind', 'n', 'Spins 1 fewer time'),
+      ],
+      t3: [
+        K.pBleed('Thorn Dance', 'whirlwind'),
+        K.pRoot('Tripping Blades', 'whirlwind'),
+        K.pExpose('Flowing Steps', 'whirlwind'),
+      ],
+      t4: [
+        K.lVentCond('Into the Throng', 'whirlwind', 'slowed', 'slowed'),
+        K.lCadenceCond('Blade Rhythm', 'whirlwind', isSlow, 'slowed', .45),
+      ],
+      t5: [
+        K.capKeep('Bladestorm', 'whirlwind', 'bladestorm', () => ({ ab: 'whirlwind', by: { n: 2 } }), () => `Whirlwind erupts into a relentless Bladestorm with 2 extra spins across the throng.`),
+        K.capKeep('Twin Whirl', 'whirlwind', 'twinwhirl', () => ({ ab: 'whirlwind', kill: { cd: 3 } }), () => `A shadow twin mirrors Whirlwind beside her, and kills trim 3s off cooldown.`),
+      ],
+    },
+    {
+      spell: 'leafdance', arch: 'Thread-Dancer', blurb: 'Dash-Chain · Multi-Cut · Slow', hue: '#50c098',
+      pitch: 'Darts through up to 3 ground foes in a blur, slowing them all. Build into long-chaining threading leaps or bleeding duelist cuts.',
+      t1: [
+        K.cKeep('Petalfall', 'Damage', 'ap_grove.earth.Petalfall', n => `Basic hits drop slicing petals onto nearby foes.`),
+        K.cTempo('Nimble Footwork', .05),
+        K.cCost('Light Step', 'leafdance', .12),
+      ],
+      t2: [
+        K.fExtended('Extended Thread', 'leafdance', 'n', 1, n => `Threading Dance darts through ${n} extra foe${n > 1 ? 's' : ''}`),
+        K.fQuickTrim('Short Dart', 'leafdance', 'n', 'Darts through 1 fewer foe'),
+      ],
+      t3: [
+        K.pBounce('Gale Slash', 'leafdance', '#50c098'),
+        K.pRoot('Root-Step', 'leafdance'),
+        K.pBleed('Duelist Cut', 'leafdance'),
+      ],
+      t4: [
+        K.lBareBurst('Shatter-Step', 'leafdance', '#50c098'),
+        K.lCadence4('Unbroken Step', 'leafdance', .55),
+      ],
+      t5: [
+        K.capKeep('Gale of Blades', 'leafdance', 'gale', () => ({ ab: 'leafdance', by: { n: 2 } }), () => `Threading Dance hits 2 extra foes and unleashes a Gale of Blades down her path.`),
+        K.capReset('Unbroken Dance', 'leafdance', 'low', 'wounded foes'),
+      ],
+    },
+    {
+      spell: 'harvest', arch: 'Encore-Artist', blurb: 'Afterimages · Finisher · AoE', hue: '#9ad078',
+      pitch: 'Summons afterimages to strike every ground foe she recently cut. Build into lethal curtain-call executions or rapid echo loops.',
+      t1: [
+        K.cRamp('Mark of the Blade', .07),
+        K.cShred('Edge-Trim', 8),
+        K.cKillMana('Applause', 'harvest', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Grand Finale', 'harvest'),
+        K.fQuickLight('Quick Echo', 'harvest'),
+      ],
+      t3: [
+        K.pBleed('Crimson Petals', 'harvest'),
+        K.pPush('Sweeping Bow', 'harvest'),
+        K.pExpose('Spotlight', 'harvest'),
+      ],
+      t4: [
+        K.lOvercharge('Peak Performance', 'harvest'),
+        K.lCadence4('Encore Tempo', 'harvest', .6),
+      ],
+      t5: [
+        K.capDelay('Curtain Call', 'harvest', '#9ad078', { ground: true, shred: 3, stun: .65 }),
+        K.capReset('Standing Ovation', 'harvest', 'low', 'foes below half health'),
+      ],
+    },
+  ]);
+
+  // 7. SEEDCASTER (cannon · Seedlore)
+  K.applyForceSlot('grove', 'cannon', 'seedcaster', [
+    'Ripe Pods','Hard Husk','Potent Spores','Far Cast','Bramble Patch','Choking Spores',
+    'Clinging Spores','Swollen Pods','Seed Scatter','Drifting Spores','Bursting Rot','Seedstorm',
+    'Spore Cloud','Puffcap Sowing','Thorned Husks',
+  ], [
+    {
+      spell: 'haze', arch: 'Spore-Weaver', blurb: 'Cloud · Poison · Sustained', hue: '#8ac848',
+      pitch: 'Blankets the road in a choking spore haze that rapidly stacks poison. Build into lingering Choking clouds or bursting rot fields.',
+      t1: [
+        K.cKeep('Potent Spores', 'Damage', 'sporek', n => `All spores deal ${15 * n}% stronger poison damage.`),
+        K.cKeep('Ripe Pods', 'Damage', 'gfRipe', n => `Basic pods ripen faster for heavier hits.`),
+        K.cKillMana('Drifting Sap', 'haze', 12),
+      ],
+      t2: [
+        K.fExtended('Lingering Haze', 'haze', 'dur', 1, n => `Choking Haze lingers +${n}s longer`),
+        K.fQuickTrim('Thin Mist', 'haze', 'dur', 'Haze lasts 1s shorter'),
+      ],
+      t3: [
+        K.pSpore('Clinging Spores', 'haze'),
+        K.pRoot('Bramble Patch', 'haze'),
+        K.pExpose('Blinding Pollen', 'haze'),
+      ],
+      t4: [
+        K.lVentCond('Swollen Spores', 'haze', 'spored', 'spored'),
+        K.lCadenceCond('Haze Tempo', 'haze', isSpore, 'spored', .5),
+      ],
+      t5: [
+        K.capKeep('Spore Cloud', 'haze', 'sporecloud', () => ({ ab: 'haze', reach: .4 }), () => `Choking Haze spreads 0.4 cells wider and drifts across nearby packs as a dense Spore Cloud.`),
+        K.capKeep('Bursting Rot', 'haze', 'gcRot', () => ({ ab: 'haze', kill: { cd: 3 } }), () => `Spored foes erupt in rot on death, and Haze kills trim 3s off cooldown.`),
+      ],
+    },
+    {
+      spell: 'barrage', arch: 'Puffcap-Sower', blurb: 'Mines · Spores · Trap', hue: '#a6d048',
+      pitch: 'Sows 3 volatile puffcaps along the road that explode in spores when stepped on. Build into 6-pod minefields or rapid-sown spore scatter.',
+      t1: [
+        K.cKeep('Seed Split', 'Damage', 'ap_grove.cannon.Seed Split', n => `Basic pods split onto nearby foes.`),
+        K.cRange('Far Cast', .3),
+        K.cCost('Light Husk', 'barrage', .12),
+      ],
+      t2: [
+        K.fExtended('Swollen Pods', 'barrage', 'n', 1, n => `Sows ${n} extra puffcap${n > 1 ? 's' : ''} along the road`),
+        K.fQuickTrim('Sparse Sowing', 'barrage', 'n', 'Sows 1 fewer puffcap'),
+      ],
+      t3: [
+        K.pSplash('Seed Scatter', 'barrage', '#a6d048', { ground: true, shred: 2 }),
+        K.pPush('Pop-Cap Blast', 'barrage'),
+        K.pSpore('Hard Husk', 'barrage'),
+      ],
+      t4: [
+        K.lBareBurst('Acidic Rot', 'barrage', '#a6d048'),
+        K.lCadence4('Sower Rhythm', 'barrage', .5),
+      ],
+      t5: [
+        K.capDelay('Seedstorm', 'barrage', '#a6d048', { ground: true, shred: 3, stun: .6 }),
+        K.capKeep('Choking Spores', 'barrage', 'paralytic', () => ({ ab: 'barrage', by: { n: 2 } }), () => `Sows 2 extra puffcaps, and thick spores choke and briefly stun poisoned foes.`),
+      ],
+    },
+    {
+      spell: 'bindseed', arch: 'Bloom-Tender', blurb: 'Summon · Bite · Root', hue: '#68c058',
+      pitch: 'Grows a biting Snapjaw Bloom that chomps and roots nearby ground foes every 0.7s. Build into a long-lived apex bloom or rapid snapping seeds.',
+      t1: [
+        K.cSplash('Wide Pods', .12),
+        K.cShred('Acid Sap', 8),
+        K.cKillMana('Bloom Compost', 'bindseed', 14),
+      ],
+      t2: [
+        K.fExtended('Deep Taproot', 'bindseed', 'dur', 1, n => `Snapjaw Bloom stays rooted +${n}s longer`),
+        K.fQuickTrim('Wild Sprout', 'bindseed', 'dur', 'Bloom lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Jaws of Briar', 'bindseed'),
+        K.pBleed('Serrated Petals', 'bindseed'),
+        K.pSpore('Venom Nectar', 'bindseed'),
+      ],
+      t4: [
+        K.lVentCond('Fed Bloom', 'bindseed', 'rooted', 'rooted'),
+        K.lCadenceCond('Garden Cadence', 'bindseed', isSpore, 'spored', .5),
+      ],
+      t5: [
+        K.capBoss('Apex Snapjaw', 'bindseed'),
+        K.capDelay('Bloom Burst', 'bindseed', '#68c058', { ground: true, shred: 4, stun: .7 }),
+      ],
+    },
+  ]);
+
+  // 8. BOGWITCH (venom · Fencraft)
+  K.applyForceSlot('grove', 'venom', 'bogwitch', [
+    'Hunter','Barbed Darts','Quick Quiver','Lone Prey','Long Severance','Sap Thief',
+    'Bramble Snare','Briar Gibbet','Silent Stalk','Deep Snare','Thornmark Trail','Choking Thorns',
+    'Snare Line','Apex Stalker','Clinging Mud','Marsh Fever',
+  ], [
+    {
+      spell: 'bw_swarm', arch: 'Swarm-Hexer', blurb: 'DoT · Anti-Heal · Air/Ground', hue: '#78b048',
+      pitch: 'Covers one foe (air or ground) in biting insects that halt all healing. Build into spreading marsh plagues or rapid anti-air swarms.',
+      t1: [
+        K.cKeep('Clinging Mud', 'Control', 'bwMud', n => `Basic hits mire foes in slowing mud.`),
+        K.cKeep('Marsh Fever', 'Damage', 'bwFever', n => `Basic attacks deal extra damage to slowed or wounded foes.`),
+        K.cKillMana('Sap Thief', 'bw_swarm', 14),
+      ],
+      t2: [
+        K.fExtended('Endless Buzz', 'bw_swarm', 'dur', 1.5, n => `Insect Swarm lasts +${(1.5 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Bite', 'bw_swarm', 'dur', 'Swarm lasts 1s shorter'),
+      ],
+      t3: [
+        K.pAir('Sky-Locusts', 'bw_swarm'),
+        K.pBounce('Plague Jump', 'bw_swarm', '#78b048'),
+        K.pExpose('Choking Bugs', 'bw_swarm'),
+      ],
+      t4: [
+        K.lVentCond('Fever Pitch', 'bw_swarm', 'wounded', 'wounded'),
+        K.lCadenceCond('Swarm Rhythm', 'bw_swarm', isSlow, 'slowed', .45),
+      ],
+      t5: [
+        K.capKeep('Plague of the Fen', 'bw_swarm', 'bwPlague', () => ({ ab: 'bw_swarm', kill: { cd: 3 } }), () => `Insect Swarm spreads as a contagious Fen Plague, and kills trim 3s off cooldown.`),
+        K.capReset('Apex Swarm', 'bw_swarm', 'wounded', 'wounded foes'),
+      ],
+    },
+    {
+      spell: 'bw_bogbody', arch: 'Bog-Binder', blurb: 'Blocker · Summon · Slow', hue: '#5a9a58',
+      pitch: 'Raises a Bog Body on the road that physically blocks ground foes before bursting. Build into durable mud-walls or explosive mire-bodies.',
+      t1: [
+        K.cKeep('Splatter Spit', 'Damage', 'ap_grove.venom.Splattering Spit', n => `Basic spits splash nearby foes.`),
+        K.cKeep('Black Water', 'Control', 'ap_grove.venom.Black Water', n => `Basic hits leave dark slowing pools.`),
+        K.cCost('Shallow Mire', 'bw_bogbody', .12),
+      ],
+      t2: [
+        K.fExtended('Dense Peat', 'bw_bogbody', 'dur', 1, n => `Bog Body holds the road +${n}s longer`),
+        K.fQuickTrim('Quick Mud', 'bw_bogbody', 'dur', 'Bog Body lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Bramble Snare', 'bw_bogbody'),
+        K.pSplash('Peat Burst', 'bw_bogbody', '#5a9a58', { ground: true, shred: 2 }),
+        K.pSpore('Rotting Peat', 'bw_bogbody'),
+      ],
+      t4: [
+        K.lOvercharge('Sinking Weight', 'bw_bogbody'),
+        K.lCadence4('Fen Cadence', 'bw_bogbody', .55),
+      ],
+      t5: [
+        K.capDelay('Mire Collapse', 'bw_bogbody', '#5a9a58', { ground: true, shred: 3, stun: .7 }),
+        K.capKeep('The Drowned Queen', 'bw_bogbody', 'bwQueen', () => ({ ab: 'bw_bogbody', by: { blows: 4 } }), () => `Bog Body endures 4 extra blows and calls upon the Drowned Queen's fen power.`),
+      ],
+    },
+    {
+      spell: 'bw_bogdue', arch: 'Fen-Executioner', blurb: 'Sinkhole · Root · Shred', hue: '#4a8a52',
+      pitch: 'Opens a devouring bog beneath the toughest ground foe, rooting and stripping armour. Build into boss-swallowing pits or spreading mire chains.',
+      t1: [
+        K.cRange('Silent Stalk', .35),
+        K.cShred('Acidic Mire', 8),
+        K.cKillMana('Fen Tribute', 'bw_bogdue', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Bottomless Pit', 'bw_bogdue'),
+        K.fQuickLight('Shallow Sink', 'bw_bogdue'),
+      ],
+      t3: [
+        K.pRoot('Deep Snare', 'bw_bogdue'),
+        K.pBleed('Briar Gibbet', 'bw_bogdue'),
+        K.pExpose('Thornmark Trail', 'bw_bogdue'),
+      ],
+      t4: [
+        K.lBareBurst('Sunken Ruin', 'bw_bogdue', '#4a8a52'),
+        K.lCadenceCond('Bog Rhythm', 'bw_bogdue', isRoot, 'rooted', .55),
+      ],
+      t5: [
+        K.capBoss('Swallow Whole', 'bw_bogdue'),
+        K.capDelay('Fen Eruption', 'bw_bogdue', '#4a8a52', { ground: true, shred: 4, stun: .75 }),
+      ],
+    },
+  ]);
+
+  // 9. GROVE HEROES (Elowen, Faelan, Nyssa)
+  const P_GH1 = ['Hunting Horn','War Rhythm','Carrying Call','Heartwood Song','Call of the Hunt','Horn Call','Antler Crown','Mending Call','Bark-Piercer','Rallying Cry','Gilded Horn','The Wild Hunt','Rootsong','Unison','grove:frost:Deep Roots','grove:frost:Rootburst'];
+  const P_GH2 = ['grove:arrow:Quick Nock','grove:arrow:Canopy Sight','grove:arrow:Thornpoint Arrows','grove:arrow:Patient Hunter','grove:arrow:Mark the Quarry','grove:arrow:Wounded Prey','grove:arrow:Snaring Shot','grove:arrow:Paired Shafts','grove:arrow:Heartseeker','grove:arrow:Still Quarry','grove:arrow:Hail of Leaves','grove:arrow:Thornrain','grove:arrow:Pinning Shot','grove:arrow:Splitting Shaft','grove:storm:Skypiercer','grove:storm:Skyfall'];
+  const P_GH3 = ['grove:cannon:Ripe Pods','grove:cannon:Hard Husk','grove:cannon:Potent Spores','grove:cannon:Far Cast','grove:cannon:Bramble Patch','grove:cannon:Choking Spores','grove:cannon:Clinging Spores','grove:cannon:Swollen Pods','grove:cannon:Seed Scatter','grove:cannon:Drifting Spores','grove:cannon:Bursting Rot','grove:cannon:Seedstorm','grove:cannon:Spore Cloud','grove:frost:Mothcloud','grove:frost:Overgrowth','grove:venom:Marsh Fever'];
+
+  K.applyHero('rootmother', P_GH1, [
+    {
+      spell: 'ch_entangle', arch: 'Heart-Binder', blurb: 'AoE Root · Area · Lockdown', hue: '#58b868',
+      pitch: 'Roots ground foes across a 1.7-cell grove. Build into sweeping Twin Elder snares or crushing thorn-roots.',
+      t1: [K.cKeep('Patient Earth', 'Control', 'gfEarth', n => `Basic hits root ground foes longer.`), K.cKeep('Long Vines', 'Range', 'gfVines', n => `Increases reach by ${(.3 * n).toFixed(1)} cells.`), K.cKillMana('Heartwood Tithe', 'ch_entangle', 14)],
+      t2: [K.fLongReach('Deep Grip', 'ch_entangle', { r: .45 }), K.fQuickShort('Quick Tendrils', 'ch_entangle', { r: .3 })],
+      t3: [K.pRoot('Ancient Vines', 'ch_entangle'), K.pSpore('Moss-Rot', 'ch_entangle'), K.pExpose('Rootsong', 'ch_entangle')],
+      t4: [K.lVentCond('Ironbark Crush', 'ch_entangle', 'rooted', 'rooted'), K.lCadenceCond('Grove Pulse', 'ch_entangle', isRoot, 'rooted', .5)],
+      t5: [K.capKeep('Rootmother', 'ch_entangle', 'gcRootmother', () => ({ ab: 'ch_entangle', reach: .4 }), () => `Entangle reaches wider and awakens the Rootmother's full forest surge.`), K.capDelay('Heartwood Tremor', 'ch_entangle', '#58b868', { ground: true, shred: 3, stun: .7 })],
+    },
+    {
+      spell: 'ch_rootway', arch: 'Path-Warden', blurb: 'Pulse Root · Gate-Guard · Control', hue: '#48a878',
+      pitch: 'Continuously roots the ground foe nearest the gate every 0.5s. Build into a long unbreakable rootway or rapid cycling wards.',
+      t1: [K.cKeep('Sapling Warden', 'Support', 'gfSapling', n => `Summons helpful saplings along the road.`), K.cTempo('Woodland Tempo', .05), K.cCost('Gentle Sap', 'ch_rootway', .12)],
+      t2: [K.fExtended('Endless Rootway', 'ch_rootway', 'dur', 1, n => `Rootway pulses +${n}s longer`), K.fQuickTrim('Brief Snare', 'ch_rootway', 'dur', 'Lasts 1s shorter')],
+      t3: [K.pBleed('Briar Path', 'ch_rootway'), K.pPush('Rolling Roots', 'ch_rootway'), K.pAlly('Mending Call', 'ch_rootway')],
+      t4: [K.lBareBurst('Shatter-Root', 'ch_rootway', '#48a878'), K.lCadence4('Bark Rhythm', 'ch_rootway', .55)],
+      t5: [K.capKeep('Twin Elders', 'ch_rootway', 'gcTwin', () => ({ ab: 'ch_rootway', by: { dur: 2 } }), () => `Rootway lasts 2s longer and calls Twin Elders to guard the lane.`), K.capReset('Gate-Keeper', 'ch_rootway', 'rooted', 'rooted foes')],
+    },
+    {
+      spell: 'ch_oldwood', arch: 'Treant-Caller', blurb: 'Marching Tree · Crush · AoE', hue: '#78b048',
+      pitch: 'Sends an ancient tree marching up the road to crush every ground foe it meets. Build into a relentless ancient juggernaut or shattering bark-waves.',
+      t1: [K.cShred('Bark-Piercer', 10), K.cRange('Far Canopy', .3), K.cKillMana('Ancient Compost', 'ch_oldwood', 16)],
+      t2: [K.fHeavyBoss('Elder Trunk', 'ch_oldwood'), K.fQuickLight('Young Sapling', 'ch_oldwood')],
+      t3: [K.pPush('Crushing Boughs', 'ch_oldwood'), K.pRoot('Walking Roots', 'ch_oldwood'), K.pExpose('Forest Roar', 'ch_oldwood')],
+      t4: [K.lOvercharge('Primeval Weight', 'ch_oldwood'), K.lCadenceCond('Elder Cadence', 'ch_oldwood', isRoot, 'rooted', .55)],
+      t5: [K.capBoss('Lord of Timber', 'ch_oldwood'), K.capDelay('Canopy Fall', 'ch_oldwood', '#78b048', { ground: true, shred: 4, stun: .75 })],
+    },
+  ]);
+
+  K.applyHero('thornbow', P_GH2, [
+    {
+      spell: 'ch_thornvolley', arch: 'Rain-Warden', blurb: '3-Wave Rain · AoE · Root-Bonus', hue: '#78c460',
+      pitch: 'Rains arrows 3 times over a wide area, punishing rooted foes. Build into snaring arrow storms or bleeding thorn showers.',
+      t1: [K.cKeep('Steady Draw', 'Damage', 'gfDraw', n => `Basic shots ramp steadily on target.`), K.cKeep('High Boughs', 'Range', 'gfBough', n => `Increases range by ${(.3 * n).toFixed(1)} cells.`), K.cKillMana('Quiver Reclaim', 'ch_thornvolley', 14)],
+      t2: [K.fLongReach('Wide Canopy Rain', 'ch_thornvolley', { r: .45 }), K.fQuickShort('Quick Shower', 'ch_thornvolley', { r: .35 })],
+      t3: [K.pRoot('Snaring Rain', 'ch_thornvolley'), K.pAir('Sky-Volley', 'ch_thornvolley'), K.pBleed('Barbed Shower', 'ch_thornvolley')],
+      t4: [K.lVentCond('Pinned Rain', 'ch_thornvolley', 'rooted', 'rooted'), K.lCadence4('Warden Cadence', 'ch_thornvolley', .55)],
+      t5: [K.capKeep('Blood Moon Rain', 'ch_thornvolley', 'gcBlood', () => ({ ab: 'ch_thornvolley', vs: ['rooted', .6] }), () => `Thorn Volley hits rooted foes 60% harder beneath Faelan's Blood Moon.`), K.capDelay('Thornfall', 'ch_thornvolley', '#78c460', { shred: 3, stun: .6 })],
+    },
+    {
+      spell: 'ch_pinarrow', arch: 'Longshot-Warden', blurb: 'Long-Range · Snipe · Root', hue: '#50b878',
+      pitch: 'Fires at the farthest foe for massive distance-scaled damage and roots it. Build into map-edge boss executions or bouncing pin shafts.',
+      t1: [K.cKeep('Patient Sight', 'Damage', 'gfPatient', n => `Holding aim boosts shot precision.`), K.cKeep('Snarled Ground', 'Control', 'gfSnarl', n => `Basic hits snare foes briefly.`), K.cCost('Light String', 'ch_pinarrow', .12)],
+      t2: [K.fHeavyBoss('Great Yew', 'ch_pinarrow'), K.fQuickShort('Snap-Shot', 'ch_pinarrow', { r: .4 })],
+      t3: [K.pAir('Sky-Pin', 'ch_pinarrow'), K.pBounce('Splitting Shaft', 'ch_pinarrow', '#50b878'), K.pExpose('Hunter Mark', 'ch_pinarrow')],
+      t4: [K.lOvercharge('Far Draw', 'ch_pinarrow'), K.lCadenceCond('Watch Rhythm', 'ch_pinarrow', isRoot, 'rooted', .5)],
+      t5: [K.capBoss('Heart-Piercer', 'ch_pinarrow'), K.capReset('Farshot Reaper', 'ch_pinarrow', 'low', 'foes below half health')],
+    },
+    {
+      spell: 'ch_huntermoon', arch: 'Moon-Hunter', blurb: 'Bounce-Buff · Multi-Shot · Tempo', hue: '#a8d878',
+      pitch: 'Empowers every attack for 7.5s to bounce across up to 3 extra foes. Build into endless moonlit chains or rapid moonlight bursts.',
+      t1: [K.cTempo('Moonlit Draw', .05), K.cShred('Silver-Tipped', 8), K.cKillMana('Moon Tribute', 'ch_huntermoon', 12)],
+      t2: [K.fExtended('Full Moon', 'ch_huntermoon', 'dur', 1.2, n => `Hunter's Moon lasts +${(1.2 * n).toFixed(1)}s longer`), K.fQuickTrim('Crescent Moon', 'ch_huntermoon', 'dur', 'Lasts 1s shorter')],
+      t3: [K.pSpore('Venom-Tipped', 'ch_huntermoon'), K.pRoot('Moon-Snare', 'ch_huntermoon'), K.pExpose('Lunar Spotlight', 'ch_huntermoon')],
+      t4: [K.lBareBurst('Silver Shatter', 'ch_huntermoon', '#a8d878'), K.lCadence4('Lunar Tempo', 'ch_huntermoon', .65)],
+      t5: [K.capBounce('Star-Ricochet', 'ch_huntermoon', '#a8d878'), K.capReset('Blood Moon Hunt', 'ch_huntermoon', 'low', 'wounded foes')],
+    },
+  ]);
+
+  K.applyHero('hivemother', P_GH3, [
+    {
+      spell: 'ch_sporecloud', arch: 'Spore-Mother', blurb: 'AoE Poison · Jump-On-Death', hue: '#96d048',
+      pitch: 'Blankets an area in contagious spores that jump to new hosts on death. Build into overripe chain-bursts or choking spore clouds.',
+      t1: [K.cKeep('Ripe Seeds', 'Damage', 'gfRipeSeed', n => `Spores ripen faster for heavier ticks.`), K.cKeep('Passing Spores', 'Damage', 'gfPass', n => `Dying spored foes pass spores farther.`), K.cKillMana('Hive Nectar', 'ch_sporecloud', 14)],
+      t2: [K.fLongReach('Wide Canopy Drift', 'ch_sporecloud', { r: .45 }), K.fQuickShort('Quick Puff', 'ch_sporecloud', { r: .3 })],
+      t3: [K.pSpore('Thick Pollen', 'ch_sporecloud'), K.pRoot('Vining Spores', 'ch_sporecloud'), K.pExpose('Noxious Cloud', 'ch_sporecloud')],
+      t4: [K.lVentCond('Over-Saturated', 'ch_sporecloud', 'spored', 'spored'), K.lCadenceCond('Pollen Drift', 'ch_sporecloud', isSpore, 'spored', .5)],
+      t5: [K.capKeep('Overripe', 'ch_sporecloud', 'gcOverripe', () => ({ ab: 'ch_sporecloud', reach: .4 }), () => `Spores ripen to bursting across a wider cloud, detonating hosts in poison.`), K.capDelay('Spore Nova', 'ch_sporecloud', '#96d048', { shred: 3, stun: .6 })],
+    },
+    {
+      spell: 'ch_garden', arch: 'Moth-Queen', blurb: 'Summon Moths · Slow · Spores', hue: '#68c888',
+      pitch: 'Sends up to 3 moths to cling to foes, continuously seeding spores and slowing them. Build into a sweeping Bloom of Moths or rapid stinging swarms.',
+      t1: [K.cKeep('Drifting Pods', 'Damage', 'gfPods', n => `Basic hits drift spore pods onto nearby foes.`), K.cKeep('Pollen Trail', 'Control', 'gfPollen', n => `Basic hits leave slowing pollen.`), K.cCost('Light Wings', 'ch_garden', .12)],
+      t2: [K.fExtended('Greater Brood', 'ch_garden', 'n', 1, n => `Sends ${n} extra spore moth${n > 1 ? 's' : ''}`), K.fQuickTrim('Small Brood', 'ch_garden', 'n', 'Sends 1 fewer moth')],
+      t3: [K.pAir('Sky-Moths', 'ch_garden'), K.pBleed('Biting Moths', 'ch_garden'), K.pExpose('Dust-Mark', 'ch_garden')],
+      t4: [K.lOvercharge('Queen Command', 'ch_garden'), K.lCadenceCond('Wingbeat Tempo', 'ch_garden', isSlow, 'slowed', .5)],
+      t5: [K.capKeep('Bloom of Moths', 'ch_garden', 'gcMoths', () => ({ ab: 'ch_garden', by: { n: 2 } }), () => `Calls 2 extra moths and erupts a full Bloom of Moths across the pack.`), K.capReset('Hungry Swarm', 'ch_garden', 'spored', 'spored foes')],
+    },
+    {
+      spell: 'ch_fullbloom', arch: 'Bloom-Detonator', blurb: 'Detonate All Spores · Burst', hue: '#c8d850',
+      pitch: 'Detonates every active spore within 2.9 cells at once for massive burst. Build into chain-blooming explosions or boss-melting poison bursts.',
+      t1: [K.cTempo('Rapid Seeding', .05), K.cShred('Corrosive Sap', 8), K.cKillMana('Bloom Harvest', 'ch_fullbloom', 16)],
+      t2: [K.fHeavyBoss('Apex Bloom', 'ch_fullbloom'), K.fQuickLight('Early Bud', 'ch_fullbloom')],
+      t3: [K.pSplash('Pollen Shockwave', 'ch_fullbloom', '#c8d850', { shred: 2 }), K.pRoot('Snaring Bloom', 'ch_fullbloom'), K.pExpose('Scent of Rot', 'ch_fullbloom')],
+      t4: [K.lVentCond('Peak Toxicity', 'ch_fullbloom', 'spored', 'spored'), K.lCadenceCond('Harvest Cycle', 'ch_fullbloom', isSpore, 'spored', .55)],
+      t5: [K.capDelay('Second Bloom', 'ch_fullbloom', '#c8d850', { shred: 4, stun: .7 }), K.capBoss('Blight Sovereign', 'ch_fullbloom')],
+    },
+  ]);
+
+  if (typeof FORCES !== 'undefined' && FORCES.grove && FORCES.grove.talents && typeof CHAMPS !== 'undefined' && CHAMPS.rootmother) {
+    FORCES.grove.talents.holy = CHAMPS.rootmother.tree;
+  }
+})();
+
+/* ================= THE SILVER ORDER: 33 BESPOKE TRADEOFF FORGE TRACKS (8 UNITS + 3 HEROES) ================= */
+(function () {
+  if (typeof window === 'undefined' || !window.BESPOKE_KIT) return;
+  const K = window.BESPOKE_KIT;
+  const isJudged = c => typeof soJ === 'function' && soJ(c) > 0;
+  const isStun = c => c.stunT > 0;
+  const isFly = c => !!c.fly || c.lowT > G.time;
+  const isBurn = c => c.burnT > 0;
+
+  // 1. OATHSWORN (glaive · Shieldwall)
+  K.applyForceSlot('silver', 'glaive', 'oathsworn', [
+    'Braced Line','Edge of Dawn','Witness the Blow','Unyielding','Challenge','Shield of Faith',
+    'Staggering Bash','Steady Blade','Vigil','Wall of Shields','Verdict of Steel','Unbroken Oath',
+    'Shield-Ward','Rampart of Dawn','The Line Held','Dawn Shield',
+  ], [
+    {
+      spell: 'so_bash', arch: 'Shield-Basher', blurb: 'Push · Judgement · Stun', hue: '#e8d8a8',
+      pitch: 'Bashes a foe backward with Judgement (stuns bosses). Build into ringing shield shockwaves or rapid-bashing line defense.',
+      t1: [
+        K.cKeep('Shield-Ward', 'Survival', 'sofBashWard', n => `Bulwark Bash wards the Oathsworn cleanly on impact.`),
+        K.cKeep('Braced Shield', 'Control', 'osBrace', n => `Basic hits stand firm and build Judgement steadily.`),
+        K.cKillMana('Silver Tithe', 'so_bash', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Verdict of Steel', 'so_bash'),
+        K.fQuickLight('Quick Rim', 'so_bash'),
+      ],
+      t3: [
+        K.pPush('Staggering Bash', 'so_bash'),
+        K.pJudge('Witness the Blow', 'so_bash'),
+        K.pExpose('Challenge', 'so_bash'),
+      ],
+      t4: [
+        K.lVentCond('Judged Impact', 'so_bash', 'judged', 'Judged'),
+        K.lCadenceCond('Shield Cadence', 'so_bash', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capKeep('Ringing Shield', 'so_bash', 'gbRing', () => ({ ab: 'so_bash', pen: .6 }), () => `Bulwark Bash ignores 60% armour and rings out across nearby ground foes.`),
+        K.capReset('Edge of Dawn', 'so_bash', 'judged', 'Judged foes'),
+      ],
+    },
+    {
+      spell: 'so_aegis', arch: 'Dawn-Wall', blurb: 'Rolling Wave · Push · Blind', hue: '#f0e088',
+      pitch: 'Rolls a wall of light 2.5 cells up the road, carrying ground foes and marking Judgement. Build into an impenetrable Wall of Shields or burning dawn waves.',
+      t1: [
+        K.cKeep('Shield of Faith', 'Support', 'so_shield_aura', n => `Projects an aura of faith to nearby allies.`),
+        K.cKeep('Oath Unbroken', 'Damage', 'ap_silver.glaive.Oath Unbroken', n => `Basic strikes grow stronger as the wave presses in.`),
+        K.cCost('Vigilant Stance', 'so_aegis', .12),
+      ],
+      t2: [
+        K.fLongReach('Long Rampart', 'so_aegis', { r: .5, byKey: 'len', byStep: .4, byDesc: 'roll distance' }),
+        K.fQuickShort('Short Barrier', 'so_aegis', { r: .35 }),
+      ],
+      t3: [
+        K.pJudge('Radiant Judgement', 'so_aegis'),
+        K.pBurn('Solar Edge', 'so_aegis'),
+        K.pExpose('Blinding Light', 'so_aegis'),
+      ],
+      t4: [
+        K.lOvercharge('Unyielding Light', 'so_aegis'),
+        K.lCadence4('Braced Rhythm', 'so_aegis', .55),
+      ],
+      t5: [
+        K.capKeep('Wall of Shields', 'so_aegis', 'so_shield_wall', () => ({ ab: 'so_aegis', by: { dur: 1 } }), () => `Rampart of Dawn lasts longer and fortifies the road with a Wall of Shields.`),
+        K.capDelay('Dawn Collapse', 'so_aegis', '#f0e088', { ground: true, shred: 3, stun: .7 }),
+      ],
+    },
+    {
+      spell: 'so_rebuke', arch: 'Oath-Challenger', blurb: 'Aura Slow · Judgement · Hold', hue: '#c8d8e8',
+      pitch: 'Slows nearby ground foes 50% and stacks Judgement every second. Build into punishing judgement bursts or rapid defensive rebukes.',
+      t1: [
+        K.cShred('Steel Verdict', 8),
+        K.cTempo('Steady Blade', .05),
+        K.cKillMana('Faithful Reclaim', 'so_rebuke', 14),
+      ],
+      t2: [
+        K.fExtended('Enduring Challenge', 'so_rebuke', 'dur', 1, n => `Oath of Challenge lasts +${n}s longer`),
+        K.fQuickTrim('Brief Rebuke', 'so_rebuke', 'dur', 'Lasts 1s shorter'),
+      ],
+      t3: [
+        K.pJudge('Heavy Verdict', 'so_rebuke'),
+        K.pPush('Repelling Oath', 'so_rebuke'),
+        K.pSplash('Radiant Pulse', 'so_rebuke', '#c8d8e8', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lVentCond('Threefold Guilt', 'so_rebuke', 'judged3', 'heavily Judged (3+)'),
+        K.lCadenceCond('Oath Rhythm', 'so_rebuke', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capBoss('Unbroken Verdict', 'so_rebuke'),
+        K.capDelay('Pillar of Faith', 'so_rebuke', '#c8d8e8', { ground: true, shred: 4, stun: .75 }),
+      ],
+    },
+  ]);
+
+  // 2. SILVERBOLT (arrow · Arbalest)
+  K.applyForceSlot('silver', 'arrow', 'silverbolt', [
+    'Windlass','Witnessed','Bodkin Heads','Twin Quarrels','Deep Mark','Armour-Breaker',
+    'Steady Rest','Heavy Quarrel','Through and Through','Storm of Silver','Writ of Execution','Called Shot',
+    'First Testimony','Mark of the Accused','Flare Bolt','Pinning Light',
+  ], [
+    {
+      spell: 'so_sanct', arch: 'Arbalest', blurb: 'True-Armour · 3 Judgement · Snipe', hue: '#e0e8f0',
+      pitch: 'Fires an armour-piercing consecrated bolt applying 3 Judgement. Build into piercing silver lines or rapid windlass bolts.',
+      t1: [
+        K.cKeep('Opening Shot', 'Damage', 'osOpen', n => `First shot on an untouched foe hits ${25 * n}% harder.`),
+        K.cKeep('Heavy Quarrel', 'Damage', 'so_heavy_bolt', n => `Basic quarrels hit harder against armoured foes.`),
+        K.cKillMana('Silver Reclaim', 'so_sanct', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Bodkin Heads', 'so_sanct'),
+        K.fQuickShort('Windlass', 'so_sanct', { r: .4 }),
+      ],
+      t3: [
+        K.pAir('Sky-Quarrel', 'so_sanct'),
+        K.pJudge('Deep Mark', 'so_sanct'),
+        K.pBounce('Twin Quarrels', 'so_sanct', '#e0e8f0'),
+      ],
+      t4: [
+        K.lVentCond('Writ of Execution', 'so_sanct', 'judged3', 'heavily Judged (3+)'),
+        K.lCadenceCond('Steady Rest', 'so_sanct', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capKeep('Through and Through', 'so_sanct', 'so_pierce_bolt', () => ({ ab: 'so_sanct', pen: 1 }), () => `Consecrated Bolt punches straight through lined foes behind its mark through all armour.`),
+        K.capReset('Called Verdict', 'so_sanct', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'so_hail', arch: 'Flare-Arbalest', blurb: 'AoE Flare · Judgement · Zone', hue: '#f4d878',
+      pitch: 'Fires a flare bolt that radiates Judgement and damage across a 1-cell zone for 5s. Build into a Storm of Silver or blinding sky-flares.',
+      t1: [
+        K.cKeep('Siege Quarrel', 'Damage', 'ap_silver.arrow.Siege Quarrel', n => `Basic bolts deal extra damage to bosses and elites.`),
+        K.cRange('High Sight', .35),
+        K.cCost('Light Flare', 'so_hail', .12),
+      ],
+      t2: [
+        K.fExtended('Burning Beacon', 'so_hail', 'dur', 1, n => `Flare Bolt burns +${n}s longer`),
+        K.fQuickTrim('Brief Spark', 'so_hail', 'dur', 'Flare lasts 1s shorter'),
+      ],
+      t3: [
+        K.pBurn('Radiant Fire', 'so_hail'),
+        K.pAir('High Flare', 'so_hail'),
+        K.pExpose('Mark of the Accused', 'so_hail'),
+      ],
+      t4: [
+        K.lOvercharge('Blazing Bolt', 'so_hail'),
+        K.lCadence4('Arbalest Tempo', 'so_hail', .55),
+      ],
+      t5: [
+        K.capKeep('Storm of Silver', 'so_hail', 'gbSilver', () => ({ ab: 'so_hail', reach: .4 }), () => `Flare Bolt reaches 0.4 cells wider and rains a Storm of Silver across the zone.`),
+        K.capDelay('Flare Detonation', 'so_hail', '#f4d878', { shred: 3, stun: .6 }),
+      ],
+    },
+    {
+      spell: 'so_witness', arch: 'Inquisitor-Shot', blurb: 'Focus-Mark · Team-Ramp · Boss', hue: '#b8d0f0',
+      pitch: 'Marks a target for 6s, then strikes it harder for every ally that hit it meanwhile. Build into devastating boss condemnations or rapid marks.',
+      t1: [
+        K.cRamp('First Testimony', .07),
+        K.cPen('Armour-Breaker', .2),
+        K.cKillMana('Witness Tithe', 'so_witness', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Final Testimony', 'so_witness'),
+        K.fQuickLight('Swift Indictment', 'so_witness'),
+      ],
+      t3: [
+        K.pJudge('Threefold Witness', 'so_witness'),
+        K.pExpose('Public Trial', 'so_witness'),
+        K.pBleed('Silver Barb', 'so_witness'),
+      ],
+      t4: [
+        K.lBareBurst('Shattered Plate', 'so_witness', '#b8d0f0'),
+        K.lCadenceCond('Trial Cadence', 'so_witness', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capBoss('Supreme Verdict', 'so_witness'),
+        K.capReset('Swift Execution', 'so_witness', 'judged', 'Judged foes'),
+      ],
+    },
+  ]);
+
+  // 3. LIGHTBINDER (frost · Lightbinding)
+  K.applyForceSlot('silver', 'frost', 'lightbinder', [
+    'Long Chains','Heavy Links','Litany','Twin Chains','Tight Bindings','Dazzle',
+    'Quick Binding','Sister','Scouring Light','Blinding Chains','Chain of Judgement','Halo of Chains',
+    'Tightening Links','Glinting Links','Vigil Lamp','Swift Lash',
+  ], [
+    {
+      spell: 'so_bind', arch: 'Chain-Binder', blurb: 'Multi-Stun · Judgement · Control', hue: '#d8e4ff',
+      pitch: 'Chains up to 3 toughest foes, stunning them and applying Judgement. Build into Blinding Chains or rapid 2-target quick-binds.',
+      t1: [
+        K.cKeep('Tightening Links', 'Control', 'sofTighten', n => `Basic chains grip foes tighter and slower.`),
+        K.cKeep('Lash Through', 'Damage', 'ap_silver.frost.Lash Through', n => `Basic lashes strike 1 extra foe behind.`),
+        K.cKillMana('Radiant Reclaim', 'so_bind', 14),
+      ],
+      t2: [
+        K.fExtended('Twin Chains', 'so_bind', 'n', 1, n => `Binding Light chains ${n} extra foe${n > 1 ? 's' : ''}`),
+        K.fQuickTrim('Quick Binding', 'so_bind', 'n', 'Chains 1 fewer foe'),
+      ],
+      t3: [
+        K.pJudge('Chain of Judgement', 'so_bind'),
+        K.pExpose('Dazzle', 'so_bind'),
+        K.pBleed('Scouring Light', 'so_bind'),
+      ],
+      t4: [
+        K.lVentCond('Crushing Bind', 'so_bind', 'stunned', 'stunned'),
+        K.lCadenceCond('Link Tempo', 'so_bind', isStun, 'stunned', .5),
+      ],
+      t5: [
+        K.capKeep('Blinding Chains', 'so_bind', 'so_blind_bind', () => ({ ab: 'so_bind', by: { n: 2 } }), () => `Binding Light chains 2 extra foes and blinds every bound target.`),
+        K.capReset('Halo of Chains', 'so_bind', 'judged', 'Judged foes'),
+      ],
+    },
+    {
+      spell: 'so_flare', arch: 'Penance-Keeper', blurb: 'Tether · Expose · Judgement', hue: '#f0d898',
+      pitch: 'Tethers a foe to a nearby ally or Oath-Stone, Exposing it and stacking Judgement. Build into long-tethered executions or rapid penance chains.',
+      t1: [
+        K.cKeep('Radiant Hands', 'Support', 'ap_silver.frost.Radiant Hands', n => `Basic hits speed up slightly after binding.`),
+        K.cRange('Long Chains', .35),
+        K.cCost('Light Links', 'so_flare', .12),
+      ],
+      t2: [
+        K.fExtended('Heavy Links', 'so_flare', 'dur', 1, n => `Chain of Penance holds +${n}s longer`),
+        K.fQuickTrim('Short Tether', 'so_flare', 'dur', 'Tether lasts 1s shorter'),
+      ],
+      t3: [
+        K.pPush('Snap-Back', 'so_flare'),
+        K.pBurn('Searing Chain', 'so_flare'),
+        K.pJudge('Litany of Guilt', 'so_flare'),
+      ],
+      t4: [
+        K.lOvercharge('Tight Bindings', 'so_flare'),
+        K.lCadenceCond('Penance Rhythm', 'so_flare', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capDelay('Penance Shatter', 'so_flare', '#f0d898', { shred: 3, stun: .7 }),
+        K.capBoss('Grand Penance', 'so_flare'),
+      ],
+    },
+    {
+      spell: 'so_shackle', arch: 'Vigil-Weaver', blurb: 'Web of Light · Road-Trip · AoE', hue: '#a8d0ff',
+      pitch: 'Strings radiant chains between allies and Oath-Stones across the road. Build into an unbreakable web of light or explosive radiant snares.',
+      t1: [
+        K.cTempo('Glinting Links', .05),
+        K.cShred('Scour-Links', 8),
+        K.cKillMana('Vigil Offering', 'so_shackle', 14),
+      ],
+      t2: [
+        K.fExtended('Enduring Vigil', 'so_shackle', 'dur', 1, n => `Vigil Chains hold +${n}s longer`),
+        K.fQuickTrim('Brief Vigil', 'so_shackle', 'dur', 'Chains last 1s shorter'),
+      ],
+      t3: [
+        K.pJudge('Sanctified Web', 'so_shackle'),
+        K.pSplash('Radiant Arc', 'so_shackle', '#a8d0ff', { ground: true, stun: .3 }),
+        K.pExpose('Spotlight Web', 'so_shackle'),
+      ],
+      t4: [
+        K.lBareBurst('Shattered Shackles', 'so_shackle', '#a8d0ff'),
+        K.lCadence4('Vigil Cadence', 'so_shackle', .55),
+      ],
+      t5: [
+        K.capDelay('Web Detonation', 'so_shackle', '#a8d0ff', { ground: true, shred: 4, stun: .7 }),
+        K.capRelay('Sanctuary Chains', 'so_shackle'),
+      ],
+    },
+  ]);
+
+  // 4. GRAILKNIGHT (arcane · Knighthood)
+  K.applyForceSlot('silver', 'arcane', 'grailknight', [
+    'Destrier','Couched Lance','Trampling Hooves','Spurs','Grail Quest','Unhorse',
+    'Ride Again','Righteous Verdict','Shining Example','Unending Crusade','Echoing Verdict','Glory of the Charge',
+    'Full Gallop','Tourney Passes','Tourney Passes','Part the Ranks',
+  ], [
+    {
+      spell: 'so_grail', arch: 'Grail-Lancer', blurb: 'Charge · Bosses · Push', hue: '#f2cc68',
+      pitch: 'Charges into priority targets (+25% on bosses), pushing them back and wheeling round. Build into unstoppable Unhorse charges or rapid spurs.',
+      t1: [
+        K.cKeep('Full Gallop', 'Damage', 'osGallop', n => `Basic lance hits gain momentum damage.`),
+        K.cKeep('Second Pass', 'Damage', 'ap_silver.arcane.Second Pass', n => `Basic attacks strike a second time on pass-through.`),
+        K.cKillMana('Grail Tithe', 'so_grail', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Couched Lance', 'so_grail'),
+        K.fQuickShort('Spurs', 'so_grail', { r: .35 }),
+      ],
+      t3: [
+        K.pPush('Unhorse', 'so_grail'),
+        K.pJudge('Righteous Verdict', 'so_grail'),
+        K.pSplash('Trampling Hooves', 'so_grail', '#f2cc68', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lOvercharge('Grail Quest', 'so_grail'),
+        K.lCadence4('Ride Again', 'so_grail', .55),
+      ],
+      t5: [
+        K.capKeep('Glory of the Charge', 'so_grail', 'so_glory', () => ({ ab: 'so_grail', vs: ['big', .5] }), () => `Grail Charge hits bosses 50% harder and empowers nearby knights with Glory of the Charge.`),
+        K.capReset('Unending Crusade', 'so_grail', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'so_ridedown', arch: 'Tourney-Rider', blurb: 'Multi-Pass · Judgement · AoE', hue: '#e8b858',
+      pitch: 'Rides 3 sweeping passes through ground packs, stacking Judgement on every foe crossed. Build into 5-pass trampling sweeps or rapid skirmish passes.',
+      t1: [
+        K.cKeep('Thrice-Wheeled', 'Damage', 'ap_silver.arcane.Thrice-Wheeled', n => `Every 3rd attack wheels around for bonus damage.`),
+        K.cKeep('Trample', 'Damage', 'so_trample', n => `Basic passes trample nearby ground foes.`),
+        K.cCost('Light Barding', 'so_ridedown', .12),
+      ],
+      t2: [
+        K.fExtended('Grand Tourney', 'so_ridedown', 'n', 1, n => `Tourney Passes rides ${n} extra pass${n > 1 ? 'es' : ''}`),
+        K.fQuickTrim('Quick Joust', 'so_ridedown', 'n', 'Rides 1 fewer pass'),
+      ],
+      t3: [
+        K.pJudge('Echoing Verdict', 'so_ridedown'),
+        K.pBleed('Splintered Tilt', 'so_ridedown'),
+        K.pExpose('Shining Example', 'so_ridedown'),
+      ],
+      t4: [
+        K.lVentCond('Crusader Fury', 'so_ridedown', 'judged', 'Judged'),
+        K.lCadenceCond('Destrier Cadence', 'so_ridedown', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capDelay('Hooves of Dawn', 'so_ridedown', '#e8b858', { ground: true, shred: 3, stun: .65 }),
+        K.capBounce('Lancer Sweep', 'so_ridedown', '#e8b858'),
+      ],
+    },
+    {
+      spell: 'so_vow', arch: 'Banner-Knight', blurb: 'Ally Haste · Judgement · Aura', hue: '#ffe088',
+      pitch: 'Rallies allies within 2 cells to attack faster and apply Judgement on every strike. Build into long-lasting crusade vows or rapid mana-pulsing banners.',
+      t1: [
+        K.cAllyMana('Vow Offering', 'so_vow', 6),
+        K.cTempo('Knightly Zeal', .05),
+        K.cShred('Oath-Lance', 8),
+      ],
+      t2: [
+        K.fExtended('Solemn Vow', 'so_vow', 'dur', 1, n => `Charge of the Vow lasts +${n}s longer`),
+        K.fQuickTrim('Brief Rally', 'so_vow', 'dur', 'Vow lasts 1s shorter'),
+      ],
+      t3: [
+        K.pAlly('Grail Chalice', 'so_vow'),
+        K.pJudge('Banner of Verdict', 'so_vow'),
+        K.pExpose('Golden Standard', 'so_vow'),
+      ],
+      t4: [
+        K.lOvercharge('Knight Commander', 'so_vow'),
+        K.lCadence4('Crusade Drum', 'so_vow', .6),
+      ],
+      t5: [
+        K.capRelay('Eternal Vow', 'so_vow'),
+        K.capBoss('Champion of the Grail', 'so_vow'),
+      ],
+    },
+  ]);
+
+  // 5. SUNLANCE (storm · Dawnlight)
+  K.applyForceSlot('silver', 'storm', 'sunlance', [
+    'Far Sight','Zenith','Morning Rays','Sky Verdict','Blinding Noon','Steady Light',
+    'Prism','Fall from Grace','Kindled Faith','Sunburst','Judgement Ray','Lance of Heaven',
+    'Noon Sweep','Dawnfall','Piercing Dawn','Noon Sweep',
+  ], [
+    {
+      spell: 'so_sunlance', arch: 'Ray-Bearer', blurb: '4-Cell Line · Anti-Air · Judgement', hue: '#ffe278',
+      pitch: 'Fires a 4-cell beam of sunlight dealing double damage to flyers. Build into sky-cleaving Lance of Heaven beams or rapid dawn rays.',
+      t1: [
+        K.cKeep('Long Ray', 'Range', 'ap_silver.storm.Long Ray', n => `Basic sunbeams reach ${(.3 * n).toFixed(1)} cells farther.`),
+        K.cKeep('Lance on Lance', 'Damage', 'osSunlance', n => `Consecutive rays intensify steadily.`),
+        K.cKillMana('Morning Rays', 'so_sunlance', 14),
+      ],
+      t2: [
+        K.fLongReach('Zenith Beam', 'so_sunlance', { r: .55 }),
+        K.fQuickShort('Quick Flash', 'so_sunlance', { r: .4 }),
+      ],
+      t3: [
+        K.pAir('Sky Verdict', 'so_sunlance'),
+        K.pBurn('Kindled Faith', 'so_sunlance'),
+        K.pJudge('Judgement Ray', 'so_sunlance'),
+      ],
+      t4: [
+        K.lVentCond('Blinding Noon', 'so_sunlance', 'flyer', 'flying'),
+        K.lCadenceCond('Steady Light', 'so_sunlance', isFly, 'flyers or grounded foes', .5),
+      ],
+      t5: [
+        K.capKeep('Lance of Heaven', 'so_sunlance', 'so_heaven', () => ({ ab: 'so_sunlance', vs: ['flyer', .6] }), () => `Sunlance calls down a colossal Lance of Heaven, dealing +60% more to flyers.`),
+        K.capBounce('Prism Split', 'so_sunlance', '#ffe278'),
+      ],
+    },
+    {
+      spell: 'so_halo', arch: 'Arc-Sweeper', blurb: 'Wide Arc · Anti-Air · AoE', hue: '#f4c858',
+      pitch: 'Sweeps a 92° beam of sunlight across the field, doubling damage to flyers. Build into blazing Sunburst sweeps or wide exposing arcs.',
+      t1: [
+        K.cKeep('High Noon', 'Damage', 'ap_silver.storm.High Noon', n => `Basic beams hit harder against flyers.`),
+        K.cKeep('Last Light', 'Damage', 'ap_silver.storm.Last Light', n => `Basic hits deal bonus damage to low-health foes.`),
+        K.cCost('Clear Sky', 'so_halo', .12),
+      ],
+      t2: [
+        K.fLongReach('Wide Horizon', 'so_halo', { r: .45 }),
+        K.fQuickShort('Narrow Sweep', 'so_halo', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Sun-Blind', 'so_halo'),
+        K.pBurn('Solar Scorch', 'so_halo'),
+        K.pExpose('Radiant Arc', 'so_halo'),
+      ],
+      t4: [
+        K.lBareBurst('Prism Shatter', 'so_halo', '#f4c858'),
+        K.lCadence4('Noon Cadence', 'so_halo', .55),
+      ],
+      t5: [
+        K.capKeep('Sunburst', 'so_halo', 'so_sunburst', () => ({ ab: 'so_halo', kill: { cd: 3 } }), () => `Noon Sweep erupts in a dazzling Sunburst, and kills trim 3s off cooldown.`),
+        K.capDelay('Solar Flare', 'so_halo', '#f4c858', { shred: 3, stun: .65 }),
+      ],
+    },
+    {
+      spell: 'so_dawnfall', arch: 'Sky-Breaker', blurb: 'Slam Flyers · Crash · Expose', hue: '#ffba50',
+      pitch: 'Slams flyers onto the road for 3s, Exposing them and crashing into ground foes beneath. Build into devastating sky-crashes or boss-stunning beams.',
+      t1: [
+        K.cRange('Far Sight', .35),
+        K.cShred('Solar Melt', 8),
+        K.cKillMana('Dawn Tribute', 'so_dawnfall', 15),
+      ],
+      t2: [
+        K.fExtended('Fall from Grace', 'so_dawnfall', 'dur', 1, n => `Dawnfall pins flyers down +${n}s longer`),
+        K.fQuickTrim('Brief Drop', 'so_dawnfall', 'dur', 'Grounds flyers 1s shorter'),
+      ],
+      t3: [
+        K.pSplash('Crash Shockwave', 'so_dawnfall', '#ffba50', { ground: true, stun: .3 }),
+        K.pJudge('Heavenly Fall', 'so_dawnfall'),
+        K.pBurn('Meteor Trail', 'so_dawnfall'),
+      ],
+      t4: [
+        K.lVentCond('Grounded Doom', 'so_dawnfall', 'grounded', 'grounded flyers'),
+        K.lCadenceCond('Dawn Cadence', 'so_dawnfall', isFly, 'flyers or grounded foes', .5),
+      ],
+      t5: [
+        K.capReset('Sky-Reaper', 'so_dawnfall', 'flyer', 'flyers'),
+        K.capDelay('Star-Crash', 'so_dawnfall', '#ffba50', { ground: true, shred: 4, stun: .7 }),
+      ],
+    },
+  ]);
+
+  // 6. TEMPLAR (earth · Templar's Oath)
+  K.applyForceSlot('silver', 'earth', 'templar', [
+    'Broad Swing','Sundering Blow','Crushing Weight','Into the Press','Anvil','Tremor',
+    'Second Blow','Hammer of Judgement','Zeal','Shockwave','Final Judgement','Holy Ground',
+    'Press of Battle','Ringing Steel','Consecrated Earth','Sundered Plate',
+  ], [
+    {
+      spell: 'so_crush', arch: 'Crusader', blurb: 'AoE Cleave · 2 Judgement · Heavy', hue: '#e8c470',
+      pitch: 'Cleaves every ground foe in reach for heavy damage and 2 Judgement. Build into sundering broad swings or rapid twin-rhythm cuts.',
+      t1: [
+        K.cKeep('Press of Battle', 'Damage', 'osPress', n => `Basic attacks hit harder when surrounded by ground foes.`),
+        K.cKeep('Opening Cross', 'Damage', 'ap_silver.earth.Opening Cross', n => `First strike on a fresh foe hits ${25 * n}% harder.`),
+        K.cKillMana('Templar Tithe', 'so_crush', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Sundering Blow', 'so_crush'),
+        K.fQuickLight('Quick Cross', 'so_crush'),
+      ],
+      t3: [
+        K.pJudge('Hammer of Judgement', 'so_crush'),
+        K.pPush('Crushing Weight', 'so_crush'),
+        K.pBleed('Ringing Steel', 'so_crush'),
+      ],
+      t4: [
+        K.lVentCond('Into the Press', 'so_crush', 'judged', 'Judged'),
+        K.lCadenceCond('Twin Cadence', 'so_crush', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capDelay('Holy Ground', 'so_crush', '#e8c470', { ground: true, shred: 4, stun: .7 }),
+        K.capReset('Final Judgement', 'so_crush', 'judged3', 'heavily Judged foes'),
+      ],
+    },
+    {
+      spell: 'so_hallow', arch: 'Tempest-Blade', blurb: '5-Spin · Multi-Judgement · AoE', hue: '#d8d098',
+      pitch: 'Executes 5 spinning cuts hitting every ground foe in reach with Judgement. Build into an unstoppable Steel Tempest or rapid parry-ripostes.',
+      t1: [
+        K.cKeep('Twin Rhythm', 'Damage', 'tpRhythm', n => `Basic strikes build rapid attack rhythm.`),
+        K.cKeep('Parry & Riposte', 'Damage', 'tpParry', n => `Parries incoming blows with swift ripostes.`),
+        K.cCost('Zealous Footwork', 'so_hallow', .12),
+      ],
+      t2: [
+        K.fExtended('Extended Flurry', 'so_hallow', 'n', 1, n => `Whirling Flurry cuts ${n} extra time${n > 1 ? 's' : ''}`),
+        K.fQuickTrim('Short Flurry', 'so_hallow', 'n', 'Cuts 1 fewer time'),
+      ],
+      t3: [
+        K.pSplash('Broad Swing', 'so_hallow', '#d8d098', { ground: true, shred: 2 }),
+        K.pJudge('Whirling Verdict', 'so_hallow'),
+        K.pExpose('Dazzling Steel', 'so_hallow'),
+      ],
+      t4: [
+        K.lBareBurst('Anvil Shatter', 'so_hallow', '#d8d098'),
+        K.lCadence4('Zeal Tempo', 'so_hallow', .55),
+      ],
+      t5: [
+        K.capKeep('Steel Tempest', 'so_hallow', 'tpTempest', () => ({ ab: 'so_hallow', by: { n: 2 } }), () => `Whirling Flurry adds 2 extra cuts and erupts into a relentless Steel Tempest.`),
+        K.capBounce('Arcing Steel', 'so_hallow', '#d8d098'),
+      ],
+    },
+    {
+      spell: 'so_hammerfall', arch: 'Heaven-Striker', blurb: 'Delayed Smite · 3 Judgement · Boss', hue: '#ffd260',
+      pitch: 'Calls down a giant sword from the sky 1s later for massive Judgement burst. Build into earth-cracking shockwaves or boss-cleaving smites.',
+      t1: [
+        K.cKeep('Press Forward', 'Damage', 'ap_silver.earth.Press Forward', n => `Basic strikes cleave forward through foes.`),
+        K.cShred('Judgement Edge', 8),
+        K.cKillMana('Heavenly Spoils', 'so_hammerfall', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Great Greatsword', 'so_hammerfall'),
+        K.fQuickLight('Swift Smite', 'so_hammerfall'),
+      ],
+      t3: [
+        K.pPush('Tremor Fall', 'so_hammerfall'),
+        K.pBurn('Holy Fire', 'so_hammerfall'),
+        K.pExpose('Marked for Heaven', 'so_hammerfall'),
+      ],
+      t4: [
+        K.lOvercharge('Second Blow', 'so_hammerfall'),
+        K.lCadenceCond('Smite Rhythm', 'so_hammerfall', isJudged, 'Judged', .55),
+      ],
+      t5: [
+        K.capDelay('Shockwave of Heaven', 'so_hammerfall', '#ffd260', { ground: true, shred: 4, stun: .75 }),
+        K.capBoss('Wrath of the Order', 'so_hammerfall'),
+      ],
+    },
+  ]);
+
+  // 7. CENSER (cannon · Litany of Smoke)
+  K.applyForceSlot('silver', 'cannon', 'censer', [
+    'Wide Censer','Glowing Coal','Lingering Smoke','Long Chain','Great Censer','Scattered Coals',
+    'Choking Smoke','Purging Fire','Swift Swing','Thick Smoke','Rekindling','Endless Litany',
+    'Censing of the Faithful','Fanned Embers','Fanned Embers','Ember Psalm',
+  ], [
+    {
+      spell: 'so_sweep', arch: 'Censer-Bearer', blurb: 'AoE Smoke · Judgement · Zone', hue: '#e8a858',
+      pitch: 'Sweeps glowing incense around him, leaving lingering smoke that marks Judgement. Build into thick Choking Smoke or rapid fanned embers.',
+      t1: [
+        K.cKeep('Fanned Embers', 'Damage', 'sofFan', n => `Basic sweeps fan embers hotter across foes.`),
+        K.cKeep('Coal Shower', 'Damage', 'ap_silver.cannon.Coal Shower', n => `Basic hits scatter extra hot coals.`),
+        K.cKillMana('Incense Offering', 'so_sweep', 14),
+      ],
+      t2: [
+        K.fExtended('Lingering Smoke', 'so_sweep', 'dur', 1, n => `Thurible Sweep's incense lingers +${n}s longer`),
+        K.fQuickTrim('Swift Swing', 'so_sweep', 'dur', 'Incense lasts 1s shorter'),
+      ],
+      t3: [
+        K.pBurn('Glowing Coal', 'so_sweep'),
+        K.pJudge('Censing the Faithful', 'so_sweep'),
+        K.pExpose('Thick Smoke', 'so_sweep'),
+      ],
+      t4: [
+        K.lVentCond('Purging Fire', 'so_sweep', 'burning', 'burning'),
+        K.lCadenceCond('Censer Rhythm', 'so_sweep', isBurn, 'burning', .5),
+      ],
+      t5: [
+        K.capKeep('Choking Smoke', 'so_sweep', 'so_choking', () => ({ ab: 'so_sweep', reach: .4 }), () => `Thurible Sweep reaches wider and blankets the pack in Choking Smoke.`),
+        K.capDelay('Censer Eruption', 'so_sweep', '#e8a858', { ground: true, shred: 3, stun: .6 }),
+      ],
+    },
+    {
+      spell: 'so_smoke', arch: 'Procession-Priest', blurb: 'Road Trail · Slow · Judgement', hue: '#d89868',
+      pitch: 'Lays 3 cells of slowing incense along the road, marking every ground foe. Build into an Endless Litany trail or rapid coal-scattering sweeps.',
+      t1: [
+        K.cKeep('Skipping Coal', 'Damage', 'ap_silver.cannon.Skipping Coal', n => `Basic coals bounce farther down the road.`),
+        K.cRange('Long Chain', .3),
+        K.cCost('Light Myrrh', 'so_smoke', .12),
+      ],
+      t2: [
+        K.fExtended('Long Procession', 'so_smoke', 'dur', 1, n => `Procession of Incense lingers +${n}s longer`),
+        K.fQuickTrim('Short Trail', 'so_smoke', 'dur', 'Trail lasts 1s shorter'),
+      ],
+      t3: [
+        K.pBurn('Scattered Coals', 'so_smoke'),
+        K.pJudge('Sacred Smoke', 'so_smoke'),
+        K.pSplash('Wide Censer', 'so_smoke', '#d89868', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lBareBurst('Ash Collapse', 'so_smoke', '#d89868'),
+        K.lCadence4('Litany Cadence', 'so_smoke', .55),
+      ],
+      t5: [
+        K.capKeep('Hot Coals', 'so_smoke', 'osHot', () => ({ ab: 'so_smoke', rider: { burn: .45 } }), () => `Procession of Incense burns foes fiercely over a carpet of Hot Coals.`),
+        K.capReset('Endless Litany', 'so_smoke', 'burning', 'burning foes'),
+      ],
+    },
+    {
+      spell: 'so_embers', arch: 'Pyre-Kindler', blurb: 'Detonate Smoke · Burst · Chain', hue: '#ff8a48',
+      pitch: 'Flares up to 7 incense patches in reach for massive Judgement bursts. Build into blinding rekindled firestorms or rapid ember detonations.',
+      t1: [
+        K.cKeep('Psalm of Embers', 'Damage', 'ap_silver.cannon.Psalm of Embers', n => `Basic hits leave smouldering embers.`),
+        K.cShred('Scorched Brass', 8),
+        K.cKillMana('Rekindling', 'so_embers', 14),
+      ],
+      t2: [
+        K.fExtended('Great Censer', 'so_embers', 'n', 2, n => `Flares ${2 * n} extra incense patches`),
+        K.fQuickTrim('Small Spark', 'so_embers', 'n', 'Flares 1 fewer patch'),
+      ],
+      t3: [
+        K.pBurn('Blazing Myrrh', 'so_embers'),
+        K.pPush('Flare Shock', 'so_embers'),
+        K.pExpose('Pyre Beacon', 'so_embers'),
+      ],
+      t4: [
+        K.lVentCond('Stoked Censer', 'so_embers', 'judged', 'Judged'),
+        K.lCadenceCond('Kindle Rhythm', 'so_embers', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capDelay('Pyre Detonation', 'so_embers', '#ff8a48', { ground: true, shred: 4, stun: .7 }),
+        K.capBoss('Censer of Judgement', 'so_embers'),
+      ],
+    },
+  ]);
+
+  // 8. INQUISITOR (venom · Inquisition)
+  K.applyForceSlot('silver', 'venom', 'so_inquisitor', [
+    'Broken Litany','Scorching Seal','Heavy Silence','Dry Well','Zealot','Writ of Seizure',
+    'Forfeit','Sealed Tongues','Shield of Doctrine','Writ of Iron','Heretic','Penitent Chains',
+    'Confession','Pyre Eternal','Grand Inquest',
+  ], [
+    {
+      spell: 'so_edict', arch: 'Silencer', blurb: 'AoE Silence · Anti-Caster · Zone', hue: '#e8b068',
+      pitch: 'Silences every caster within 1.3 cells for 3.5s. Build into Heavy Silence lockdowns or punishing anti-caster edicts.',
+      t1: [
+        K.cKeep('Broken Litany', 'Damage', 'sofLitany', n => `Deals extra damage to silenced or caster foes.`),
+        K.cKeep('Zeal', 'Damage', 'ap_silver.venom.Zeal', n => `Basic attacks ramp speed cleanly.`),
+        K.cKillMana('Confession Tithe', 'so_edict', 14),
+      ],
+      t2: [
+        K.fExtended('Heavy Silence', 'so_edict', 'dur', 1, n => `Silence Edict silences +${n}s longer`),
+        K.fQuickTrim('Brief Edict', 'so_edict', 'dur', 'Silences 1s shorter'),
+      ],
+      t3: [
+        K.pJudge('Sealed Tongues', 'so_edict'),
+        K.pBurn('Scorching Seal', 'so_edict'),
+        K.pExpose('Heretic Mark', 'so_edict'),
+      ],
+      t4: [
+        K.lOvercharge('Writ of Iron', 'so_edict'),
+        K.lCadenceCond('Doctrine Tempo', 'so_edict', isJudged, 'Judged', .5),
+      ],
+      t5: [
+        K.capKeep('Shield of Doctrine', 'so_edict', 'sxs_doctrine', () => ({ ab: 'so_edict', reach: .4 }), () => `Silence Edict reaches wider and shields allies with Doctrine against enemy magic.`),
+        K.capReset('Forfeit', 'so_edict', 'judged', 'Judged foes'),
+      ],
+    },
+    {
+      spell: 'so_seize', arch: 'Witch-Hunter', blurb: 'Mana-Burn · Interrupt · Chain', hue: '#d89060',
+      pitch: 'Interrupts a caster, burns 40 mana, stuns it, and arcs to 4 other casters. Build into ruthless mana-draining chains or rapid interrupts.',
+      t1: [
+        K.cKeep('Dry Well', 'Damage', 'sofDry', n => `Deals bonus damage to casters drained of mana.`),
+        K.cKeep('Forfeit Debt', 'Damage', 'sofForfeit', n => `Interrupted foes suffer extra punishment.`),
+        K.cCost('Zealot Focus', 'so_seize', .12),
+      ],
+      t2: [
+        K.fHeavyBoss('Grand Seizure', 'so_seize'),
+        K.fQuickShort('Quick Writ', 'so_seize', { r: .35 }),
+      ],
+      t3: [
+        K.pJudge('Penitent Chains', 'so_seize'),
+        K.pBleed('Iron Confession', 'so_seize'),
+        K.pBounce('Chained Writ', 'so_seize', '#d89060'),
+      ],
+      t4: [
+        K.lVentCond('Broken Will', 'so_seize', 'stunned', 'stunned'),
+        K.lCadenceCond('Hunter Cadence', 'so_seize', isStun, 'stunned', .5),
+      ],
+      t5: [
+        K.capBoss('Inquisitor General', 'so_seize'),
+        K.capReset('Relentless Writ', 'so_seize', 'low', 'wounded foes'),
+      ],
+    },
+    {
+      spell: 'so_pyre', arch: 'Pyre-Keeper', blurb: 'Burning Stake · AoE · Hold', hue: '#ff7a38',
+      pitch: 'Drives a burning stake into the road that scorches ground foes every 0.5s. Build into an Eternal Pyre or explosive cleansing flames.',
+      t1: [
+        K.cKeep('Searing Seal', 'Damage', 'sxs_burn', n => `Basic hits ignite foes with holy fire.`),
+        K.cShred('Cleansing Ash', 8),
+        K.cKillMana('Pyre Offering', 'so_pyre', 14),
+      ],
+      t2: [
+        K.fExtended('Tall Stake', 'so_pyre', 'dur', 1.2, n => `Heretic's Stake burns +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Quick Torch', 'so_pyre', 'dur', 'Burns 1s shorter'),
+      ],
+      t3: [
+        K.pBurn('Cleansing Flame', 'so_pyre'),
+        K.pRoot('Stake-Chains', 'so_pyre'),
+        K.pExpose('Beacon of Guilt', 'so_pyre'),
+      ],
+      t4: [
+        K.lVentCond('Stoked Pyre', 'so_pyre', 'burning', 'burning'),
+        K.lCadenceCond('Pyre Cadence', 'so_pyre', isBurn, 'burning', .5),
+      ],
+      t5: [
+        K.capDelay('Pyre Eternal', 'so_pyre', '#ff7a38', { ground: true, shred: 4, stun: .7 }),
+        K.capReset('Purged in Fire', 'so_pyre', 'burning', 'burning foes'),
+      ],
+    },
+  ]);
+
+  // 9. SILVER HEROES (Aurelian, Celestine, Morrow)
+  const P_SH1 = ['Bronze Voice','Quick Peal','Carrying Toll','Hymn of Mending','Knell','Swift Toll','Long Ward','Mana Peal','Ringing Steel','Radiant Toll','Alms Bell','Great Bell','Thunder of Bronze','Vespers','silver:glaive:Wall of Shields','silver:glaive:Unbroken Oath'];
+  const P_SH2 = ['silver:storm:Far Sight','silver:storm:Zenith','silver:storm:Morning Rays','silver:storm:Sky Verdict','silver:storm:Blinding Noon','silver:storm:Steady Light','silver:storm:Prism','silver:storm:Fall from Grace','silver:storm:Kindled Faith','silver:storm:Sunburst','silver:storm:Judgement Ray','silver:storm:Lance of Heaven','silver:storm:Noon Sweep','silver:storm:Dawnfall','silver:frost:Dazzle','silver:frost:Blinding Chains'];
+  const P_SH3 = ['silver:arrow:Windlass','silver:arrow:Witnessed','silver:arrow:Bodkin Heads','silver:arrow:Twin Quarrels','silver:arrow:Deep Mark','silver:arrow:Armour-Breaker','silver:arrow:Steady Rest','silver:arrow:Heavy Quarrel','silver:arrow:Through and Through','silver:arrow:Storm of Silver','silver:arrow:Writ of Execution','silver:arrow:Called Shot','silver:venom:Forfeit','silver:venom:Writ of Iron','silver:venom:Penitent Chains','silver:venom:Confession'];
+
+  K.applyHero('so_lion', P_SH1, [
+    {
+      spell: 'ch_lioncharge', arch: 'Ford-Champion', blurb: 'Arc Push · 3 Judgement · Rally', hue: '#f4d068',
+      pitch: 'Sweeps a wide arc of light pushing foes back with 3 Judgement. Build into a Shield Wall commander or sweeping dawn breaker.',
+      t1: [K.cKeep('Shoulder to Shoulder', 'Support', 'sofShoulder', n => `Grows stronger alongside Order units.`), K.cKeep('Burnished Shields', 'Survival', 'sofBurnish', n => `Hardens shields across the frontline.`), K.cKillMana('Ford Tithe', 'ch_lioncharge', 14)],
+      t2: [K.fLongReach('Wide Dawnsweep', 'ch_lioncharge', { r: .45 }), K.fQuickShort('Quick Arc', 'ch_lioncharge', { r: .3 })],
+      t3: [K.pPush('Shield-Shove', 'ch_lioncharge'), K.pJudge('Lion Verdict', 'ch_lioncharge'), K.pAlly('Rally to Shield', 'ch_lioncharge')],
+      t4: [K.lOvercharge('Lowered Shield', 'ch_lioncharge'), K.lCadenceCond('Ford Rhythm', 'ch_lioncharge', isJudged, 'Judged', .5)],
+      t5: [K.capKeep('Shield Wall', 'ch_lioncharge', 'sofWall', () => ({ ab: 'ch_lioncharge', pen: .5 }), () => `Dawnsweep ignores 50% armour and raises an unyielding Shield Wall across the ford.`), K.capDelay('Dawn Shockwave', 'ch_lioncharge', '#f4d068', { ground: true, shred: 3, stun: .7 })],
+    },
+    {
+      spell: 'ch_fordstandard', arch: 'Bulwark-Lion', blurb: 'Cone Shove · Ward · Judgement', hue: '#e8b858',
+      pitch: 'Sends a shockwave down an 80° cone pushing ground foes back and warding allies. Build into booming bell-shocks or rapid cone slams.',
+      t1: [K.cKeep('Shields Raised', 'Support', 'sofStandard', n => `Allies near Aurelian gain extra ward protection.`), K.cTempo('Bronze Tempo', .05), K.cCost('Steady Stance', 'ch_fordstandard', .12)],
+      t2: [K.fHeavyBoss('Great Bell Slam', 'ch_fordstandard'), K.fQuickLight('Quick Peal', 'ch_fordstandard')],
+      t3: [K.pPush('Thunder of Bronze', 'ch_fordstandard'), K.pExpose('Carrying Toll', 'ch_fordstandard'), K.pJudge('Ringing Verdict', 'ch_fordstandard')],
+      t4: [K.lBareBurst('Shattered Line', 'ch_fordstandard', '#e8b858'), K.lCadence4('Standard Rhythm', 'ch_fordstandard', .55)],
+      t5: [K.capKeep('Standard of Dawn', 'ch_fordstandard', 'sofRallyB', () => ({ ab: 'ch_fordstandard', ally: 18 }), () => `Bulwark Slam rallies nearby Order units and pulses +18 bonus mana.`), K.capBoss('Lion of the Ford', 'ch_fordstandard')],
+    },
+    {
+      spell: 'ch_lionsdue', arch: 'Ford-Duelist', blurb: '3-Target Stride · Boss · Burst', hue: '#ffd880',
+      pitch: 'Strides to the 3 toughest foes in reach in turn for massive blows. Build into a 5-target rampage or boss-cleaving execution.',
+      t1: [K.cShred('Edge of the Ford', 10), K.cRamp('Lion Momentum', .07), K.cKillMana('Crossing Spoils', 'ch_lionsdue', 16)],
+      t2: [K.fExtended('Grand Crossing', 'ch_lionsdue', 'n', 1, n => `The Crossing strikes ${n} extra tough foe${n > 1 ? 's' : ''}`), K.fQuickTrim('Short Stride', 'ch_lionsdue', 'n', 'Strikes 1 fewer foe')],
+      t3: [K.pJudge('Threefold Strike', 'ch_lionsdue'), K.pBleed('Deep Cut', 'ch_lionsdue'), K.pSplash('Ford Cleave', 'ch_lionsdue', '#ffd880', { ground: true, shred: 2 })],
+      t4: [K.lVentCond('Judged Prey', 'ch_lionsdue', 'judged', 'Judged'), K.lCadenceCond('Stride Cadence', 'ch_lionsdue', isJudged, 'Judged', .55)],
+      t5: [K.capReset('Unbroken Stride', 'ch_lionsdue', 'low', 'foes below half health'), K.capBoss('Sovereign Lion', 'ch_lionsdue')],
+    },
+  ]);
+
+  K.applyHero('so_dawn', P_SH2, [
+    {
+      spell: 'ch_dawnbreak', arch: 'Dawnsinger', blurb: 'AoE Slow · Expose · Judgement', hue: '#ffe888',
+      pitch: 'Calls dawn over a 1.7-cell zone, slowing, Exposing, and marking Judgement. Build into a blinding Dawn Chorus or searing light fields.',
+      t1: [K.cKeep('Early Dawn', 'Spell', 'sofEarly', n => `Basic rays strike earlier and brighter.`), K.cKeep('Clear Sky', 'Range', 'sofClear', n => `Increases reach by ${(.3 * n).toFixed(1)} cells.`), K.cKillMana('Morning Offering', 'ch_dawnbreak', 14)],
+      t2: [K.fLongReach('Wide Horizon', 'ch_dawnbreak', { r: .45 }), K.fQuickShort('First Light', 'ch_dawnbreak', { r: .35 })],
+      t3: [K.pBurn('Searing Light', 'ch_dawnbreak'), K.pAir('Sky-Dawn', 'ch_dawnbreak'), K.pJudge('Dawn Chorus', 'ch_dawnbreak')],
+      t4: [K.lVentCond('Exposed Dawn', 'ch_dawnbreak', 'marked', 'Exposed'), K.lCadenceCond('Song Rhythm', 'ch_dawnbreak', isJudged, 'Judged', .5)],
+      t5: [K.capKeep('Cloister Wall', 'ch_dawnbreak', 'so_cloister', () => ({ ab: 'ch_dawnbreak', reach: .4 }), () => `Dawnbreak reaches wider and raises a radiant Cloister Wall slowing advancing foes.`), K.capDelay('Radiant Burst', 'ch_dawnbreak', '#ffe888', { shred: 3, stun: .65 })],
+    },
+    {
+      spell: 'ch_morningstar', arch: 'Prism-Keeper', blurb: 'Oath-Stone Bounce · Blind · Chain', hue: '#f8d070',
+      pitch: 'Bounces a beam between Oath-Stones, blinding and judging every foe crossed. Build into 5-bounce prism webs or rapid blinding flashes.',
+      t1: [K.cKeep('Be Still', 'Control', 'sofStill', n => `Basic rays briefly slow and steady targets.`), K.cTempo('Prism Cadence', .05), K.cCost('Pure Light', 'ch_morningstar', .12)],
+      t2: [K.fExtended('Grand Prism', 'ch_morningstar', 'n', 1, n => `Prism of Dawn bounces to ${n} extra Oath-Stone${n > 1 ? 's' : ''}`), K.fQuickTrim('Single Flash', 'ch_morningstar', 'n', 'Bounces 1 fewer time')],
+      t3: [K.pBounce('Refracted Beam', 'ch_morningstar', '#f8d070'), K.pAir('Zenith Beam', 'ch_morningstar'), K.pExpose('Blinding Glare', 'ch_morningstar')],
+      t4: [K.lOvercharge('Focused Lens', 'ch_morningstar'), K.lCadence4('Prism Tempo', 'ch_morningstar', .55)],
+      t5: [K.capBounce('Star-Lattice', 'ch_morningstar', '#f8d070'), K.capReset('Morning Star', 'ch_morningstar', 'judged', 'Judged foes')],
+    },
+    {
+      spell: 'ch_highnoon', arch: 'Zenith-Sovereign', blurb: 'Expose Aura · 5-Target Chain', hue: '#fff0a0',
+      pitch: 'Exposes every foe in reach each second while her attacks arc to 5 other foes. Build into burning noon storms or relentless team-buffing radiance.',
+      t1: [K.cShred('Solar Scour', 8), K.cAllyMana('Noon Blessing', 'ch_highnoon', 6), K.cKillMana('Zenith Tithe', 'ch_highnoon', 14)],
+      t2: [K.fExtended('Endless Noon', 'ch_highnoon', 'dur', 1.2, n => `High Noon blazes +${(1.2 * n).toFixed(1)}s longer`), K.fQuickTrim('Brief Zenith', 'ch_highnoon', 'dur', 'Lasts 1s shorter')],
+      t3: [K.pBurn('Sun-Scorch', 'ch_highnoon'), K.pJudge('Noon Verdict', 'ch_highnoon'), K.pAir('Clear Heaven', 'ch_highnoon')],
+      t4: [K.lBareBurst('Blinding Shatter', 'ch_highnoon', '#fff0a0'), K.lCadenceCond('Noon Rhythm', 'ch_highnoon', isJudged, 'Judged', .5)],
+      t5: [K.capRelay('Eternal Dawn', 'ch_highnoon'), K.capDelay('Solar Zenith', 'ch_highnoon', '#fff0a0', { shred: 4, stun: .7 })],
+    },
+  ]);
+
+  K.applyHero('so_judge', P_SH3, [
+    {
+      spell: 'ch_sentence', arch: 'Justicar', blurb: 'Full-Reach AoE · Judgement', hue: '#c8d4e8',
+      pitch: 'Strikes every foe within full reach with heavy Judgement damage. Build into sweeping iron chains or rapid judicial sentences.',
+      t1: [K.cKeep('Swift Justice', 'Damage', 'sofSwift', n => `Basic strikes swing faster against Judged foes.`), K.cKeep('Long Arm', 'Range', 'sofLongArm', n => `Increases reach by ${(.3 * n).toFixed(1)} cells.`), K.cKillMana('Ready Ledger', 'ch_sentence', 14)],
+      t2: [K.fHeavyBoss('Heavy Sentence', 'ch_sentence'), K.fQuickLight('Summary Trial', 'ch_sentence')],
+      t3: [K.pJudge('Mark of Guilt', 'ch_sentence'), K.pPush('Force of Law', 'ch_sentence'), K.pExpose('Public Sentence', 'ch_sentence')],
+      t4: [K.lVentCond('Guilty Verdict', 'ch_sentence', 'judged3', 'heavily Judged (3+)'), K.lCadenceCond('Ledger Cadence', 'ch_sentence', isJudged, 'Judged', .5)],
+      t5: [K.capKeep('Iron Chains', 'ch_sentence', 'so_iron_chains', () => ({ ab: 'ch_sentence', rider: { stun: .7 } }), () => `Sentence binds every foe in Iron Chains, stunning them 0.7s across full reach.`), K.capReset('Clean Ledger', 'ch_sentence', 'low', 'foes below half health')],
+    },
+    {
+      spell: 'ch_summons', arch: 'Debt-Collector', blurb: 'Priority Snipe · Stun · Boss', hue: '#a8c0e0',
+      pitch: 'Strikes the toughest foe in reach and stuns it. Build into boss-shattering warrants or rapid chained collections.',
+      t1: [K.cKeep('Trampling Host', 'Damage', 'sofTrample', n => `Basic hits strike surrounding foes cleanly.`), K.cPen('Writ of Steel', .2), K.cCost('Short Summons', 'ch_summons', .12)],
+      t2: [K.fHeavyBoss('High Warrant', 'ch_summons'), K.fQuickShort('Quick Summons', 'ch_summons', { r: .35 })],
+      t3: [K.pBleed('Blood Debt', 'ch_summons'), K.pBounce('Shared Debt', 'ch_summons', '#a8c0e0'), K.pJudge('Interest Due', 'ch_summons')],
+      t4: [K.lOvercharge('Full Collection', 'ch_summons'), K.lCadenceCond('Warrant Tempo', 'ch_summons', isStun, 'stunned', .5)],
+      t5: [K.capBoss('Debt Paid in Full', 'ch_summons'), K.capReset('Chain Summons', 'ch_summons', 'judged', 'Judged foes')],
+    },
+    {
+      spell: 'ch_verdict', arch: 'High Judge', blurb: '10s Mark · +25% Order Amp · Boss', hue: '#e0c078',
+      pitch: 'Marks the toughest foe for 10s so the entire Order deals 25% more damage to it. Build into crushing gavel slams or team-wide executions.',
+      t1: [K.cRamp('Measured Trial', .07), K.cShred('Broken Defense', 10), K.cKillMana('Court Fees', 'ch_verdict', 16)],
+      t2: [K.fExtended('Eternal Trial', 'ch_verdict', 'dur', 2, n => `The Gavel's mark lasts +${2 * n}s longer`), K.fQuickTrim('Swift Gavel', 'ch_verdict', 'dur', 'Mark lasts 1s shorter')],
+      t3: [K.pExpose('Condemned', 'ch_verdict'), K.pJudge('Triple Guilt', 'ch_verdict'), K.pSplash('Gavel Shockwave', 'ch_verdict', '#e0c078', { shred: 3 })],
+      t4: [K.lBareBurst('Shattered Plea', 'ch_verdict', '#e0c078'), K.lCadenceCond('Court Cadence', 'ch_verdict', isJudged, 'Judged', .55)],
+      t5: [K.capBoss('Final Gavel', 'ch_verdict'), K.capDelay('Court Adjourned', 'ch_verdict', '#e0c078', { shred: 4, stun: .8 })],
+    },
+  ]);
+
+  if (typeof FORCES !== 'undefined' && FORCES.silver && FORCES.silver.talents && typeof CHAMPS !== 'undefined' && CHAMPS.so_lion) {
+    FORCES.silver.talents.holy = CHAMPS.so_lion.tree;
+  }
+})();
+
+/* ================= THE CONCLAVE: 33 BESPOKE TRADEOFF FORGE TRACKS (8 UNITS + 3 HEROES) ================= */
+(function () {
+  if (typeof window === 'undefined' || !window.BESPOKE_KIT) return;
+  const K = window.BESPOKE_KIT;
+  const isEl = c => !!(c.elMark || c.markT > 0);
+  const isChill = c => c.chillT > 0 || c.slowT > 0;
+  const isStun = c => c.stunT > 0;
+  const isBurn = c => c.burnT > 0;
+  const isFly = c => !!c.fly || c.lowT > G.time;
+
+  // 1. SPELLBLADE (glaive · Riftsteel Forms)
+  K.applyForceSlot('conclave', 'glaive', 'cc_spellblade', [
+    'Measured Cuts','Long Step','Runecutter','Lone Duel','Blinkstep','Starsteel',
+    'Fifth Form','Charged Edge','Spellbreaker','Thousand Edges','Phase Dancer','Weaver',
+    'Opening Salute','Riftsteel Edge','Twin Riftblades','Unbroken Step','Ghostblade Rush','Press the Opening',
+    'Binding Cut','Guard Broken',
+  ], [
+    {
+      spell: 'cc_blinkstrike', arch: 'Phase-Duelist', blurb: 'Blink · Gate-Intercept · Execute', hue: '#b8a0f8',
+      pitch: 'Blinks to the ground foe nearest the gate for a heavy riftsteel strike. Build into twin-blade phase chains or rapid blink intercepts.',
+      t1: [
+        K.cKeep('Ghost Edge', 'Damage', 'ap_conclave.glaive.Ghost Edge', () => `Basic cuts leave a trailing ghost-blade echo.`),
+        K.cKeep('Phase Dancer', 'Damage', 'ccPhase', () => `Phase steps sharpen follow-up riftsteel strikes.`),
+        K.cKillMana('Blink Reclaim', 'cc_blinkstrike', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Fifth Form', 'cc_blinkstrike'),
+        K.fQuickShort('Blinkstep', 'cc_blinkstrike', { r: .35 }),
+      ],
+      t3: [
+        K.pElement('Starsteel Mark', 'cc_blinkstrike', 'arcane'),
+        K.pBounce('Ghostblade Arc', 'cc_blinkstrike', '#b8a0f8'),
+        K.pBleed('Measured Cuts', 'cc_blinkstrike'),
+      ],
+      t4: [
+        K.lVentCond('Riftsteel Verdict', 'cc_blinkstrike', 'elmarked', 'Elementally Marked'),
+        K.lCadenceCond('Unbroken Step', 'cc_blinkstrike', isEl, 'Elementally Marked', .5),
+      ],
+      t5: [
+        K.capKeep('Twin Riftblades', 'cc_blinkstrike', 'ccxEight', () => ({ ab: 'cc_blinkstrike', pen: .55 }), () => `Rift Lunge ignores 55% armour and strikes with Twin Riftblades.`),
+        K.capReset('Lone Duel', 'cc_blinkstrike', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'cc_sigilcleave', arch: 'Ward-Breaker', blurb: 'Shield-Break · Armour Strip · Duel', hue: '#8ec8f8',
+      pitch: 'Shatters wards, shields, and armour on tough frontliners. Build into lingering rift wakes or rapid spellbreaker cycling.',
+      t1: [
+        K.cKeep('Rift Wake', 'Damage', 'ap_conclave.glaive.Rift Wake', () => `Rift cuts leave a slicing wake along the target.`),
+        K.cShred('Runecutter', 8),
+        K.cCost('Opening Salute', 'cc_sigilcleave', .12),
+      ],
+      t2: [
+        K.fExtended('Guard Broken', 'cc_sigilcleave', 'dur', 1, n => `Shield break lasts +${n}s longer`),
+        K.fQuickLight('Quick Sever', 'cc_sigilcleave'),
+      ],
+      t3: [
+        K.pSplash('Shattered Ward', 'cc_sigilcleave', '#8ec8f8', { ground: true, shred: 3 }),
+        K.pExpose('Press the Opening', 'cc_sigilcleave'),
+        K.pPush('Spellbreaker', 'cc_sigilcleave'),
+      ],
+      t4: [
+        K.lBareBurst('Bare-Ward Rupture', 'cc_sigilcleave', '#8ec8f8'),
+        K.lCadence4('Weaver Rhythm', 'cc_sigilcleave', .55),
+      ],
+      t5: [
+        K.capKeep('Rift Dance', 'cc_sigilcleave', 'ccoDance', () => ({ ab: 'cc_sigilcleave', by: { n: 1 } }), () => `Ward-Splitter hits an extra foe and flows into a Rift Dance.`),
+        K.capBoss('Charged Edge', 'cc_sigilcleave'),
+      ],
+    },
+    {
+      spell: 'cc_spectral', arch: 'Rift-Thrower', blurb: 'Line Throw · Slow · Piercing', hue: '#d4b8ff',
+      pitch: 'Hurls a spectral copy of the blade through a line of ground foes, stacking slows. Build into binding cuts or relentless blade throws.',
+      t1: [
+        K.cRange('Long Step', .35),
+        K.cTempo('Thousand Edges', .05),
+        K.cKillMana('Returned Steel', 'cc_spectral', 14),
+      ],
+      t2: [
+        K.fLongReach('Far Throw', 'cc_spectral', { r: .5, byKey: 'n', byStep: 1, byDesc: 'extra pierce' }),
+        K.fQuickShort('Close Flick', 'cc_spectral', { r: .35 }),
+      ],
+      t3: [
+        K.pChill('Rime-Edge', 'cc_spectral'),
+        K.pElement('Weave-Cut', 'cc_spectral', 'arcane'),
+        K.pPush('Sweeping Wake', 'cc_spectral'),
+      ],
+      t4: [
+        K.lVentCond('Slowed Execution', 'cc_spectral', 'slowed', 'slowed'),
+        K.lCadenceCond('Flowing Blade', 'cc_spectral', isChill, 'slowed or chilled', .5),
+      ],
+      t5: [
+        K.capKeep('Binding Cut', 'cc_spectral', 'ccBindCut', () => ({ ab: 'cc_spectral', rider: { root: 1.1 } }), () => `Thrown Riftblade roots foes along its line with a Binding Cut.`),
+        K.capDelay('Ghostblade Rush', 'cc_spectral', '#d4b8ff', { ground: true, shred: 3, stun: .65 }),
+      ],
+    },
+  ]);
+
+  // 2. MAGELING (arrow · Missilecraft)
+  K.applyForceSlot('conclave', 'arrow', 'cc_mageling', [
+    'Twin Casting','Scrying Lens','Rune Reader','Missile Swarm','Homing Runes','Echoing Missiles',
+    'Apprentice','Spark Battery','Study the Weave','Arcane Torrent','Unstable Charge','Echo Chamber',
+    'Copied Lesson','Weighted Missiles','Long Recital','Charged Missiles','Orb Lattice','Study the Reaction',
+    'Cold Focus','Lecture Hall','Margin Notes','Recitation','Static Sparks','Drawstring',
+  ], [
+    {
+      spell: 'cc_barrage', arch: 'Missile-Savant', blurb: 'Seeking Swarm · Anti-Ward · Tempo', hue: '#96c4ff',
+      pitch: 'Unleashes seeking arcane missiles that shred wards and punish full-mana casters. Build into endless missile swarms or crisp ward-stripping volleys.',
+      t1: [
+        K.cKeep('Splitting Missile', 'Damage', 'ap_conclave.arrow.Splitting Missile', () => `Basic bolts split into seeking sparks.`),
+        K.cKeep("Apprentice's Tempo", 'Damage', "ap_conclave.arrow.Apprentice's Tempo", () => `Steady casting accelerates follow-up missiles.`),
+        K.cKillMana('Spark Battery', 'cc_barrage', 14),
+      ],
+      t2: [
+        K.fExtended('Long Recital', 'cc_barrage', 'n', 2, n => `Fires +${2 * n} extra seeking missiles`),
+        K.fQuickLight('Quick Recitation', 'cc_barrage'),
+      ],
+      t3: [
+        K.pAir('Sky-Seekers', 'cc_barrage'),
+        K.pElement('Study the Weave', 'cc_barrage', 'arcane'),
+        K.pBounce('Echoing Missiles', 'cc_barrage', '#96c4ff'),
+      ],
+      t4: [
+        K.lVentCond('Rune Reader', 'cc_barrage', 'elmarked', 'Elementally Marked'),
+        K.lCadenceCond('Homing Runes', 'cc_barrage', isEl, 'Elementally Marked', .5),
+      ],
+      t5: [
+        K.capKeep('Missile Swarm', 'cc_barrage', 'ccxStream', () => ({ ab: 'cc_barrage', by: { n: 3 } }), () => `Arcane Barrage unleashes a continuous Missile Swarm (+3 missiles).`),
+        K.capReset('Arcane Torrent', 'cc_barrage', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'cc_grandorb', arch: 'Orb-Conduit', blurb: 'Charged Orb · Crowd Blast · Synergy', hue: '#c0a4ff',
+      pitch: 'Gathers nearby Mageling missiles into a growing arcane orb, then hurls it for devastating splash. Build into packed-rank overcharges or fast solo orbs.',
+      t1: [
+        K.cKeep('Ready Orb', 'Spell', 'ccFtBarrage', () => `Starts each wave primed to charge orbs faster.`),
+        K.cKeep('Opening Salvo', 'Damage', 'ap_conclave.arrow.Opening Salvo', () => `Opening missiles strike with heightened focus.`),
+        K.cAllyMana('Lecture Hall', 'cc_grandorb', 10),
+      ],
+      t2: [
+        K.fHeavyBoss('Weighted Missiles', 'cc_grandorb'),
+        K.fQuickShort('Cold Focus', 'cc_grandorb', { r: .35 }),
+      ],
+      t3: [
+        K.pSplash('Orb Lattice', 'cc_grandorb', '#c0a4ff', { shred: 2 }),
+        K.pExpose('Margin Notes', 'cc_grandorb'),
+        K.pBurn('Unstable Charge', 'cc_grandorb'),
+      ],
+      t4: [
+        K.lOvercharge('Charged Core', 'cc_grandorb'),
+        K.lCadence4('Twin Casting', 'cc_grandorb', .55),
+      ],
+      t5: [
+        K.capKeep('Packed Ranks', 'cc_grandorb', 'ccoCrowd', () => ({ ab: 'cc_grandorb', by: { gather: .35 } }), () => `Gathering Orb draws far more power from Packed Ranks.`),
+        K.capDelay('Echo Chamber', 'cc_grandorb', '#c0a4ff', { shred: 3, stun: .7 }),
+      ],
+    },
+    {
+      spell: 'cc_tidemoon', arch: 'Lunar-Puller', blurb: 'Gravity Well · Pulls Flyers · Grouping', hue: '#a8d8ff',
+      pitch: 'Suspends a small moon over the road that pulls ground and air foes tight beneath it. Build into crushing gravity implosions or rapid pull control.',
+      t1: [
+        K.cRange('Scrying Lens', .35),
+        K.cRamp('Study the Reaction', .06),
+        K.cCost('Copied Lesson', 'cc_tidemoon', .12),
+      ],
+      t2: [
+        K.fExtended('Wide Tide', 'cc_tidemoon', 'r', .25, n => `Tidemoon pulls foes from +${(.25 * n).toFixed(2)} cells farther`),
+        K.fQuickLight('Brief Orbit', 'cc_tidemoon'),
+      ],
+      t3: [
+        K.pAir('Moon-Grounded', 'cc_tidemoon'),
+        K.pChill('Cold Gravity', 'cc_tidemoon'),
+        K.pExpose('Static Sparks', 'cc_tidemoon'),
+      ],
+      t4: [
+        K.lVentCond('Pulled & Slowed', 'cc_tidemoon', 'slowed', 'slowed'),
+        K.lCadenceCond('Lunar Rhythm', 'cc_tidemoon', isFly, 'flying or grounded', .5),
+      ],
+      t5: [
+        K.capDelay('Moonfall Collapse', 'cc_tidemoon', '#a8d8ff', { shred: 4, stun: .8 }),
+        K.capRelay('Tidal Conduit', 'cc_tidemoon'),
+      ],
+    },
+  ]);
+
+  // 3. FROSTWEAVER (frost · Frostcraft)
+  K.applyForceSlot('conclave', 'frost', 'cc_rimeweaver', [
+    'Wide Glyphs','Biting Cold','Cold Stone','Scrivener','Flash Freeze','Entomb',
+    'Rime Field','Brittle Rime','Cold Library','Glacier Script','Absolute Stillness','Hoarfrost Weave',
+    'Spreading Frost','Biting Spear','Frozen Lance','Second Spear','Cold Eye','Winter',
+    'Deep Chill','Coffin Burst','Practised Hand','Singing Ice','Needle Frost','Brittle Coffin',
+  ], [
+    {
+      spell: 'cc_glacialglyph', arch: 'Orb-Caster', blurb: 'Air+Ground Orb · AoE Chill · Snipe', hue: '#88d8ff',
+      pitch: 'Hurls a glowing Frost Orb at the toughest air or ground foe, chilling nearby foes in an icy splash. Build into twin-orb boss slaying or rapid frost harassment.',
+      t1: [
+        K.cKeep('Chilling Bolts', 'Control', 'ccChill', () => `Basic bolts chill foes cleanly on hit.`),
+        K.cKeep('Deep Winter', 'Control', 'ap_conclave.frost.Deep Winter', () => `Chill lingers longer on heavily frosted foes.`),
+        K.cKillMana('Cold Library', 'cc_glacialglyph', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Frozen Lance', 'cc_glacialglyph'),
+        K.fQuickShort('Needle Frost', 'cc_glacialglyph', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Sky-Icicle', 'cc_glacialglyph'),
+        K.pChill('Biting Orb', 'cc_glacialglyph'),
+        K.pBounce('Singing Ice', 'cc_glacialglyph', '#88d8ff'),
+      ],
+      t4: [
+        K.lVentCond('Brittle Rime', 'cc_glacialglyph', 'chilled', 'chilled'),
+        K.lCadenceCond('Practised Hand', 'cc_glacialglyph', isChill, 'chilled or slowed', .5),
+      ],
+      t5: [
+        K.capKeep('Second Orb', 'cc_glacialglyph', 'ccrSecond', () => ({ ab: 'cc_glacialglyph', pen: .5 }), () => `Frost Orb ignores 50% armour and launches a bonus Second Orb every 4th cast.`),
+        K.capBoss('Glacier Script', 'cc_glacialglyph'),
+      ],
+    },
+    {
+      spell: 'cc_rimelance', arch: 'Cryo-Jailer', blurb: 'Stun Coffin · Boss Hold · Shatter', hue: '#68b8f0',
+      pitch: 'Seals the toughest foe in a solid ice block that stuns and bursts. Build into explosive Coffin Bursts or long-hold Deep Freeze lockdown.',
+      t1: [
+        K.cKeep('Deep Freeze', 'Control', 'ccoDeep', () => `Freeze holds tighter and chills nearby air.`),
+        K.cRange('Cold Eye', .35),
+        K.cCost('Scrivener', 'cc_rimelance', .12),
+      ],
+      t2: [
+        K.fExtended('Entomb', 'cc_rimelance', 'dur', .4, n => `Ice Coffin stuns +${(.4 * n).toFixed(1)}s longer`),
+        K.fQuickLight('Flash Freeze', 'cc_rimelance'),
+      ],
+      t3: [
+        K.pSplash('Brittle Coffin', 'cc_rimelance', '#68b8f0', { shred: 3 }),
+        K.pExpose('Cold Stone', 'cc_rimelance'),
+        K.pElement('Hoarfrost Weave', 'cc_rimelance', 'frost'),
+      ],
+      t4: [
+        K.lVentCond('Frozen Verdict', 'cc_rimelance', 'stunned', 'stunned'),
+        K.lCadenceCond('Rime Cadence', 'cc_rimelance', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capKeep('Coffin Burst', 'cc_rimelance', 'ccrBurst', () => ({ ab: 'cc_rimelance', vs: ['big', .45] }), () => `Ice Coffin shatters violently in a Coffin Burst, crushing elites.`),
+        K.capDelay('Winter', 'cc_rimelance', '#68b8f0', { shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'cc_hoarbloom', arch: 'Cryo-Beam', blurb: 'Channeled Beam · Piercing · Heavy Slow', hue: '#a4e8ff',
+      pitch: 'Channels a piercing cryogenic Frost Beam that slices through targets and heavily slows every foe in the ray. Build into wider sustained beams, armour-shredding lasers, or dual refracted rays.',
+      t1: [
+        K.cRamp('Biting Cold', .06),
+        K.cCost('Cryo Conduit', 'cc_hoarbloom', .12),
+        K.cKillMana('Siphoning Frost', 'cc_hoarbloom', 16),
+      ],
+      t2: [
+        { name: 'Sustained Channel', tag: 'Spell', cap: 'ccBeamWide',
+          sp: n => ({ ab: 'cc_hoarbloom', by: { dur: .55 * n } }),
+          pro: n => `Channels Shatterbloom +${(.55 * n).toFixed(2)}s longer and widens the frost beam by +${(.1 * n).toFixed(2)} cells.` },
+        { name: 'Overfocused Ray', tag: 'Spell', cap: 'ccBeamPierce',
+          sp: n => ({ ab: 'cc_hoarbloom', pen: .22 * n, vs: ['big', .24 * n] }),
+          pro: n => `Pierces +${(.8 * n).toFixed(1)} cells deeper behind its target, ignores ${22 * n}% armour, and deals ${24 * n}% more damage to bosses and elites.` },
+      ],
+      t3: [
+        { name: 'Deep Permafrost', tag: 'Control',
+          sp: n => ({ ab: 'cc_hoarbloom', by: { slow: .08 * n }, vs: ['chilled', .22 * n] }),
+          pro: n => `Deepens the beam's slow by +${8 * n}% and deals ${22 * n}% more damage to chilled foes.` },
+        { name: 'Shattering Ray', tag: 'Support', cap: 'ccBeamShred',
+          sp: () => ({ ab: 'cc_hoarbloom' }),
+          pro: n => `Each beam tick strips ${n} armour (up to 12) and Exposes foes caught in the beam (+${10 * n}% team damage for 4s).` },
+        K.pAir('Sky-Piercing Frost', 'cc_hoarbloom'),
+      ],
+      t4: [
+        { name: 'Escalating Cold', tag: 'Damage', cap: 'ccBeamRamp',
+          sp: () => ({ ab: 'cc_hoarbloom' }),
+          pro: n => `Each continuous tick of the Frost Beam hits ${4 * n}% harder than the last, snowballing into a brutal finish.` },
+        K.lCadenceCond('Refracted Cadence', 'cc_hoarbloom', isChill, 'chilled or slowed', .5),
+      ],
+      t5: [
+        K.capKeep("Winter's Garden", 'cc_hoarbloom', 'ccrGarden', () => ({ ab: 'cc_hoarbloom', pen: .5 }), () => `Shatterbloom channels +0.75s longer, widens its beam +0.25 cells, deals 25% more cold damage, and ignores 50% armour.`),
+        { name: 'Twin Prism', cap: 'ccBeamTwin',
+          sp: () => ({ ab: 'cc_hoarbloom' }),
+          pro: () => `Refracts a second piercing Frost Beam at another foe in reach for 65% damage and full chill throughout the channel.` },
+      ],
+    },
+  ]);
+
+  // 4. CHRONOMANCER (arcane · Chronology)
+  K.applyForceSlot('conclave', 'arcane', 'cc_chronomancer', [
+    'Heavy Hours','Tick Forward','Arcane Clockwork','Stopped Clock','Borrowed Time','Paradox',
+    'Long Second','Quickening Bell','Rewound Wounds','Frozen Moment','Hourglass Heart','Causality Loop',
+    'Lagging Hour','Borrowed Hour','Pendulum Swing','Stolen Sand','Patient Hours',
+  ], [
+    {
+      spell: 'cc_dilation', arch: 'Time-Stopper', blurb: '55% Zone Slow · Air+Ground · Control', hue: '#b0b8ff',
+      pitch: 'Drops a zone of dilated time that crawls both ground and air foes. Build into full Dead Hour halts or relentless clockwork zone cycling.',
+      t1: [
+        K.cKeep('Stored Hour', 'Spell', 'cmtStore', () => `Banks spare time between waves for faster opening casts.`),
+        K.cKeep('Clockwork Rhythm', 'Damage', 'ap_conclave.arcane.Clockwork Rhythm', () => `Steady cadence sharpens basic temporal bolts.`),
+        K.cCost('Patient Hours', 'cc_dilation', .12),
+      ],
+      t2: [
+        K.fExtended('Long Second', 'cc_dilation', 'dur', .8, n => `Time Dilation holds +${(.8 * n).toFixed(1)}s longer`),
+        K.fQuickShort('Quickening Bell', 'cc_dilation', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Stalled Wings', 'cc_dilation'),
+        K.pExpose('Heavy Hours', 'cc_dilation'),
+        K.pAlly('Borrowed Time', 'cc_dilation'),
+      ],
+      t4: [
+        K.lVentCond('Lagging Verdict', 'cc_dilation', 'slowed', 'slowed'),
+        K.lCadenceCond('Pendulum Swing', 'cc_dilation', isChill, 'slowed', .5),
+      ],
+      t5: [
+        K.capKeep('Dead Hour', 'cc_dilation', 'ccStopped', () => ({ ab: 'cc_dilation', rider: { stun: .75 } }), () => `Time Dilation deepens into a Dead Hour that stops foes cold.`),
+        K.capRelay('Hourglass Heart', 'cc_dilation'),
+      ],
+    },
+    {
+      spell: 'cc_quicken', arch: 'Rewind-Keeper', blurb: 'Road Rewind · Pushback · Hold', hue: '#90c0ff',
+      pitch: 'Sets a patch of road that snaps entering ground foes backward in time. Build into Midnight double-rewinds or team-amplifying temporal traps.',
+      t1: [
+        K.cRange('Stolen Sand', .35),
+        K.cRamp('Tick Forward', .06),
+        K.cKillMana('Rewound Mana', 'cc_quicken', 14),
+      ],
+      t2: [
+        K.fExtended('Lagging Hour', 'cc_quicken', 'back', .35, n => `Pushes entering foes +${(.35 * n).toFixed(2)} cells further back`),
+        K.fQuickTrim('Short Rewind', 'cc_quicken', 'dur', 'Patch lasts 1s shorter'),
+      ],
+      t3: [
+        K.pPush('Rewound Wounds', 'cc_quicken'),
+        K.pRoot('Stopped Clock', 'cc_quicken'),
+        K.pExpose('Borrowed Hour', 'cc_quicken'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Toll', 'cc_quicken'),
+        K.lCadence4('Arcane Clockwork', 'cc_quicken', .55),
+      ],
+      t5: [
+        K.capKeep('Midnight', 'cc_quicken', 'cmtMid', () => ({ ab: 'cc_quicken', by: { dur: 1.2 } }), () => `Backward Hour lasts longer and strikes Midnight on rewound foes.`),
+        K.capDelay('Frozen Moment', 'cc_quicken', '#90c0ff', { ground: true, shred: 3, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'cc_echo', arch: 'Paradox-Weaver', blurb: 'Free Ally Echo · Spell Relay · Support', hue: '#d8b0ff',
+      pitch: 'Forces a nearby Conclave ally to cast its last spell again for free. Build into Paradox loops or mana-flooding Conclave engines.',
+      t1: [
+        K.cAllyMana('Causality Pulse', 'cc_echo', 12),
+        K.cTempo('Swift Hands', .05),
+        K.cCost('Saved Hour', 'cc_echo', .12),
+      ],
+      t2: [
+        K.fExtended('Stronger Echo', 'cc_echo', 'k', .12, n => `Echoed spell strikes at +${12 * n}% extra strength`),
+        K.fQuickShort('Rapid Echo', 'cc_echo', { r: .35 }),
+      ],
+      t3: [
+        K.pAlly('Shared Clock', 'cc_echo'),
+        K.pExpose('Echoed Mark', 'cc_echo'),
+        K.pElement('Temporal Weave', 'cc_echo', 'arcane'),
+      ],
+      t4: [
+        K.lOvercharge('Overclocked Echo', 'cc_echo'),
+        K.lCadence4('Causality Loop', 'cc_echo', .6),
+      ],
+      t5: [
+        K.capKeep('Paradox', 'cc_echo', 'cmtPara', () => ({ ab: 'cc_echo', by: { k: .2 } }), () => `Recurrence triggers a Paradox with +20% stronger echoes.`),
+        K.capKeep("Time's Toll", 'cc_echo', 'cmtToll', () => ({ ab: 'cc_echo', ally: 22 }), () => `Recurrence claims Time's Toll and pulses +22 mana to nearby allies.`),
+      ],
+    },
+  ]);
+
+  // 5. ASTROLOGER (storm · Starlore)
+  K.applyForceSlot('conclave', 'storm', 'cc_astrologer', [
+    'Wide Heavens','Star-Chart','Frost Lens','Skybreaker','Falling Fragments','Comet',
+    'Grounded Stars','Zodiac','Twinkling Ice','Starfall Sky','Twin Stars','Celestial Weave',
+    'Constellation','Turning Spheres','Night Sight','Cold Starlight','Ill Omen',
+  ], [
+    {
+      spell: 'cc_fallingstar', arch: 'Comet-Caller', blurb: '2× Flyer Nuke · Grounding · Impact', hue: '#ffe088',
+      pitch: 'Calls a falling star that doubles damage on flyers and grounds them. Build into cratering starfalls or rapid skybreaker strikes.',
+      t1: [
+        K.cKeep('Bursting Stars', 'Damage', 'ccwBurst', () => `Basic starlight bursts on impact.`),
+        K.cKeep('Heavy Star', 'Damage', 'ccwHeavy', () => `Stars strike heavier against armoured targets.`),
+        K.cKillMana('Night Sight', 'cc_fallingstar', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Comet', 'cc_fallingstar'),
+        K.fQuickShort('Falling Fragments', 'cc_fallingstar', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Skybreaker', 'cc_fallingstar'),
+        K.pSplash('Twin Stars', 'cc_fallingstar', '#ffe088', { shred: 2 }),
+        K.pChill('Cold Starlight', 'cc_fallingstar'),
+      ],
+      t4: [
+        K.lVentCond('Grounded Strike', 'cc_fallingstar', 'flyer', 'flying'),
+        K.lCadenceCond('Star-Chart', 'cc_fallingstar', isFly, 'flying or grounded', .5),
+      ],
+      t5: [
+        K.capKeep('Crater', 'cc_fallingstar', 'ccwCrater', () => ({ ab: 'cc_fallingstar', pen: .55 }), () => `Falling Star ignores 55% armour and leaves a burning Crater.`),
+        K.capKeep('Starfall Sky', 'cc_fallingstar', 'ccStarSky', () => ({ ab: 'cc_fallingstar', kill: { cd: 3.5 } }), () => `Falling Star opens a Starfall Sky; kills trim 3.5s off cooldown.`),
+      ],
+    },
+    {
+      spell: 'cc_omen', arch: 'Lodestar-Guide', blurb: 'Air-Grounding Beacon · Pull · Support', hue: '#a0d0ff',
+      pitch: 'Hangs a star beacon that pulls foes and makes every nearby flyer targetable by ground units. Build into whole-sky beacons or punitive zodiac marks.',
+      t1: [
+        K.cRange('Wide Heavens', .35),
+        K.cAllyMana('Zodiac Flow', 'cc_omen', 10),
+        K.cCost('Celestial Weave', 'cc_omen', .12),
+      ],
+      t2: [
+        K.fLongReach('Far Beacon', 'cc_omen', { r: .5 }),
+        K.fQuickLight('Brief Omen', 'cc_omen'),
+      ],
+      t3: [
+        K.pAir('Grounded Stars', 'cc_omen'),
+        K.pExpose('Ill Omen', 'cc_omen'),
+        K.pElement('Frost Lens', 'cc_omen', 'storm'),
+      ],
+      t4: [
+        K.lOvercharge('Bright Constellation', 'cc_omen'),
+        K.lCadence4('Constellation Rhythm', 'cc_omen', .55),
+      ],
+      t5: [
+        K.capKeep('The Whole Sky', 'cc_omen', 'ccWholeSky', () => ({ ab: 'cc_omen', reach: .6 }), () => `Lodestar opens The Whole Sky, reaching +0.60 cells wider.`),
+        K.capDelay('Star Collapse', 'cc_omen', '#a0d0ff', { shred: 3, stun: .75 }),
+      ],
+    },
+    {
+      spell: 'cc_orrery', arch: 'Orrery-Master', blurb: 'Orbiting Planets · Slow · Sustained', hue: '#d8c8ff',
+      pitch: 'Spins three orbiting planets that batter and slow every foe they sweep. Build into fatal Omens of Ending or rapid planetary rotations.',
+      t1: [
+        K.cRamp('Turning Spheres', .06),
+        K.cTempo('Twinkling Ice', .05),
+        K.cKillMana('Orbital Reclaim', 'cc_orrery', 14),
+      ],
+      t2: [
+        K.fExtended('Long Orbit', 'cc_orrery', 'dur', 1.2, n => `Grand Orrery orbits +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Fast Revolution', 'cc_orrery', 'dur', 'Orbits 1s shorter'),
+      ],
+      t3: [
+        K.pChill('Icy Moons', 'cc_orrery'),
+        K.pBurn('Solar Sphere', 'cc_orrery'),
+        K.pBounce('Planetary Arc', 'cc_orrery', '#d8c8ff'),
+      ],
+      t4: [
+        K.lVentCond('Slowed Orbit', 'cc_orrery', 'slowed', 'slowed'),
+        K.lCadenceCond('Celestial Cadence', 'cc_orrery', isChill, 'slowed or chilled', .5),
+      ],
+      t5: [
+        K.capKeep('Omen of Ending', 'cc_orrery', 'ccwEnd', () => ({ ab: 'cc_orrery', vs: ['low', .6] }), () => `Grand Orrery triggers Omen of Ending, hitting weakened foes 60% harder.`),
+        K.capBoss('Eclipse Impact', 'cc_orrery'),
+      ],
+    },
+  ]);
+
+  // 6. GOLEMWARDEN (earth · Stonebinding)
+  K.applyForceSlot('conclave', 'earth', 'cc_golemwarden', [
+    'Broad Palms','Second Tremor','Ember Stone','Staggering Blow','Mana Quarry','Magma',
+    'Shatterground','Runic Core','Obsidian','Fault Line','Living Mountain','Molten Core',
+    'Deep Magma','Golem Core','Walking Wall','Granite Fists','Ley Reservoir','Glyph Anchor',
+  ], [
+    {
+      spell: 'cc_seismic', arch: 'Tremor-Leaper', blurb: 'Leap · Ground Stun · Aftershock', hue: '#d4b888',
+      pitch: 'Leaps onto ground foes with a stunning seismic slam. Build into Second Tremor fault lines or rapid granite leaps.',
+      t1: [
+        K.cKeep('Stone Fists', 'Control', 'ccStagger', () => `Basic fists stagger ground foes on heavy hits.`),
+        K.cKeep('Mana Quarry', 'Mana', 'ccQuarry', () => `Stone blows chip loose mana from foes.`),
+        K.cKillMana('Ley Reservoir', 'cc_seismic', 14),
+      ],
+      t2: [
+        K.fExtended('Deep Stagger', 'cc_seismic', 'stun', .35, n => `Seismic Slam stuns +${(.35 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Short Leap', 'cc_seismic', { r: .35 }),
+      ],
+      t3: [
+        K.pSplash('Shatterground', 'cc_seismic', '#d4b888', { ground: true, shred: 3 }),
+        K.pBurn('Ember Stone', 'cc_seismic'),
+        K.pPush('Broad Palms', 'cc_seismic'),
+      ],
+      t4: [
+        K.lVentCond('Staggering Blow', 'cc_seismic', 'stunned', 'stunned'),
+        K.lCadenceCond('Runic Core', 'cc_seismic', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capKeep('Second Tremor', 'cc_seismic', 'ccAfter', () => ({ ab: 'cc_seismic', pen: .55 }), () => `Seismic Slam ignores 55% armour and triggers a Second Tremor.`),
+        K.capKeep('Shockwave', 'cc_seismic', 'ap_conclave.earth.Shockwave', () => ({ ab: 'cc_seismic', vs: ['big', .5] }), () => `Seismic Slam sends out a Shockwave that crushes elites and bosses.`),
+      ],
+    },
+    {
+      spell: 'cc_tremorglyph', arch: 'Hurler-Golem', blurb: '1.8-Cell Throw · Landing Blast · Control', hue: '#c89868',
+      pitch: 'Picks up a ground foe and heaves it 1.8 cells back up the road into its allies. Build into magma craters or rapid road-clearing throws.',
+      t1: [
+        K.cShred('Obsidian Grip', 8),
+        K.cSplash('Granite Fists', .18),
+        K.cCost('Glyph Anchor', 'cc_tremorglyph', .12),
+      ],
+      t2: [
+        K.fExtended('Far Heave', 'cc_tremorglyph', 'cells', .5, n => `Throws foes +${(.5 * n).toFixed(1)} cells further up the road`),
+        K.fQuickLight('Quick Toss', 'cc_tremorglyph'),
+      ],
+      t3: [
+        K.pBurn('Magma Landing', 'cc_tremorglyph'),
+        K.pRoot('Crater Lock', 'cc_tremorglyph'),
+        K.pExpose('Shattered Landing', 'cc_tremorglyph'),
+      ],
+      t4: [
+        K.lBareBurst('Cracked Granite', 'cc_tremorglyph', '#c89868'),
+        K.lCadence4('Golem Core', 'cc_tremorglyph', .55),
+      ],
+      t5: [
+        K.capKeep('Fault Line', 'cc_tremorglyph', 'ccFault', () => ({ ab: 'cc_tremorglyph', by: { cells: .6 } }), () => `Heave splits a Fault Line across the road and hurls foes farther.`),
+        K.capDelay('Molten Core', 'cc_tremorglyph', '#c89868', { ground: true, shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'cc_boulder', arch: 'Living-Wall', blurb: 'Road Block · Dual-Strike · Anchor', hue: '#b0a898',
+      pitch: 'Plants as an immovable stone wall that blocks ground foes while battering the front two. Build into an eternal Walking Wall or mana-feeding bulwark.',
+      t1: [
+        K.cRamp('Living Mountain', .06),
+        K.cPen('Deep Magma', .16),
+        K.cAllyMana('Stone Ley', 'cc_boulder', 10),
+      ],
+      t2: [
+        K.fExtended('Enduring Bulwark', 'cc_boulder', 'dur', 1.1, n => `Living Bulwark holds +${(1.1 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Wall', 'cc_boulder', 'dur', 'Wall lasts 1s shorter'),
+      ],
+      t3: [
+        K.pPush('Repelling Wall', 'cc_boulder'),
+        K.pBurn('Searing Stone', 'cc_boulder'),
+        K.pExpose('Pinned Front', 'cc_boulder'),
+      ],
+      t4: [
+        K.lOvercharge('Unmoving Mass', 'cc_boulder'),
+        K.lCadence4('Bulwark Rhythm', 'cc_boulder', .55),
+      ],
+      t5: [
+        K.capBoss('Walking Wall', 'cc_boulder'),
+        K.capDelay('Bulwark Shatter', 'cc_boulder', '#b0a898', { ground: true, shred: 4, stun: .85 }),
+      ],
+    },
+  ]);
+
+  // 7. PYROCLAST (cannon · Pyrelore)
+  K.applyForceSlot('conclave', 'cannon', 'cc_pyroclast', [
+    'Wide Blast','Slow-Burning Ink','Frostfire Study','Pyre Scribe','Fire Feeds Mana','Rimeshatter',
+    'Firewalk','Cinder Charge','Thermal Shock','Pyre Lord','Ember Heart','Shatterstorm',
+    'Kindled Fingers','Counted Coals','Sunburst','Wardburn','Leaping Cinders','Molten Brand',
+    'Stoked Fire','Rolling Inferno','Flashover','Banked Heat','Sunfall','Pyre Bloom',
+  ], [
+    {
+      spell: 'cc_pyresigil', arch: 'Furnace-Scribe', blurb: 'Fire Cone · Burn Stacks · Sustained', hue: '#ff8a48',
+      pitch: 'Breathes a sustained cone of furnace flame that stacks burns rapidly. Build into lingering molten brands or rapid cinder sweeps.',
+      t1: [
+        K.cKeep('Pyre Scribe', 'Damage', 'ccPyre', () => `Basic embers deepen active burns on hit.`),
+        K.cKeep('Slow-Burning Ink', 'Damage', 'ccLinger', () => `Burns linger longer across burning foes.`),
+        K.cKillMana('Fire Feeds Mana', 'cc_pyresigil', 14),
+      ],
+      t2: [
+        K.fExtended('Banked Heat', 'cc_pyresigil', 'dur', .45, n => `Furnace Breath pours +${(.45 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Kindled Fingers', 'cc_pyresigil', { r: .35 }),
+      ],
+      t3: [
+        K.pBurn('Wardburn', 'cc_pyresigil'),
+        K.pElement('Frostfire Study', 'cc_pyresigil', 'fire'),
+        K.pExpose('Thermal Shock', 'cc_pyresigil'),
+      ],
+      t4: [
+        K.lVentCond('Flashover', 'cc_pyresigil', 'burning', 'burning'),
+        K.lCadenceCond('Counted Coals', 'cc_pyresigil', isBurn, 'burning', .5),
+      ],
+      t5: [
+        K.capKeep('Molten Brand', 'cc_pyresigil', 'ccPyMolten', () => ({ ab: 'cc_pyresigil', pen: .55 }), () => `Furnace Breath ignores 55% armour and sears a Molten Brand.`),
+        K.capKeep('Stoked Fire', 'cc_pyresigil', 'ccPyStoke', () => ({ ab: 'cc_pyresigil', vs: ['burning', .65] }), () => `Furnace Breath hits burning foes 65% harder with Stoked Fire.`),
+      ],
+    },
+    {
+      spell: 'cc_kindle', arch: 'Cinder-Skipper', blurb: '4-Skip Fireball · Road Clear · Chain', hue: '#ffb050',
+      pitch: 'Skips a fireball 4 times up the road, bursting on every bounce. Build into leaping cinders or sunburst road detonations.',
+      t1: [
+        K.cSplash('Wide Blast', .18),
+        K.cTempo('Cinder Charge', .05),
+        K.cCost('Ember Heart', 'cc_kindle', .12),
+      ],
+      t2: [
+        K.fExtended('Rolling Inferno', 'cc_kindle', 'n', 1, n => `Fireball skips +${n} extra times up the road`),
+        K.fQuickLight('Quick Skip', 'cc_kindle'),
+      ],
+      t3: [
+        K.pSplash('Pyre Bloom', 'cc_kindle', '#ffb050', { ground: true, shred: 2 }),
+        K.pBurn('Firewalk', 'cc_kindle'),
+        K.pPush('Blast Wave', 'cc_kindle'),
+      ],
+      t4: [
+        K.lOvercharge('Sunfall Charge', 'cc_kindle'),
+        K.lCadence4('Skipping Cadence', 'cc_kindle', .55),
+      ],
+      t5: [
+        K.capKeep('Sunburst', 'cc_kindle', 'ccPySunburst', () => ({ ab: 'cc_kindle', by: { n: 2 } }), () => `Skipping Flame skips twice more and ends in a blinding Sunburst.`),
+        K.capKeep('Leaping Cinders', 'cc_kindle', 'ccfLeap', () => ({ ab: 'cc_kindle', kill: { cd: 3 } }), () => `Skipping Flame sprays Leaping Cinders; kills trim 3s off cooldown.`),
+      ],
+    },
+    {
+      spell: 'cc_flamewave', arch: 'Comet-Caller', blurb: 'Sky-Falling Comet · Crater Blast · Burn', hue: '#ff6438',
+      pitch: 'Calls down a sky-falling Molten Comet onto the leading ground foe, blasting a blazing crater and igniting the pack. Build into wide magma calderas, crushing shockwaves, or twin meteor barrages.',
+      t1: [
+        K.cRange('Sky-Sight', .35),
+        K.cRamp('Superheated Core', .06),
+        K.cKillMana('Cinder Reclaim', 'cc_flamewave', 15),
+      ],
+      t2: [
+        { name: 'Cratered Impact', tag: 'Spell', cap: 'ccFirewalk',
+          sp: n => ({ ab: 'cc_flamewave', by: { boom: .35 * n } }),
+          pro: n => `Widens Molten Comet's crater by +${(.15 * n).toFixed(2)} cells and adds +${Math.round(35 * n)}% blast power.` },
+        K.fQuickLight('Meteor Cadence', 'cc_flamewave'),
+      ],
+      t3: [
+        { name: 'Magma Caldera', tag: 'Damage', cap: 'ccCometPool',
+          sp: n => ({ ab: 'cc_flamewave', vs: ['burning', .18 * n] }),
+          pro: n => `Leaves a blazing molten caldera in the crater for ${2 + n}s that scorches and ignites ground foes, and hits burning foes ${18 * n}% harder.` },
+        K.pPush('Shockwave Impact', 'cc_flamewave'),
+        { name: 'Shattered Crust', tag: 'Support',
+          sp: n => ({ ab: 'cc_flamewave', rider: { shred: [2 * n, 14], mark: [.1 * n, 5] } }),
+          pro: n => `Cracks the earth to strip ${2 * n} armour and Expose crater foes (+${10 * n}% team damage for 5s).` },
+      ],
+      t4: [
+        K.lVentCond('Combustion Detonation', 'cc_flamewave', 'burning', 'burning'),
+        K.lCadenceCond('Stoked Meteor', 'cc_flamewave', isBurn, 'burning', .5),
+      ],
+      t5: [
+        { name: 'Twin Meteor', cap: 'ccCometTwin',
+          sp: () => ({ ab: 'cc_flamewave' }),
+          pro: () => `Calls a second Molten Comet 0.55s later onto another pack for 75% blast damage, stripping 4 armour and stunning 0.7s.` },
+        { name: 'Cataclysm Core',
+          sp: () => ({ ab: 'cc_flamewave', vs: ['big', .9], pen: .8, rider: { stun: .9, wound: 6 }, kill: { cd: 3 } }),
+          pro: () => `Ignores 80% armour, deals 90% more damage to bosses and elites, stuns them 0.9s, leaves them Wounded 6s, and kills trim 3s off cooldown.` },
+      ],
+    },
+  ]);
+
+  // 8. SEVERER (venom · Severance)
+  K.applyForceSlot('conclave', 'venom', 'cc_severer', [
+    'Keen Crescent','Hunting Crescent','Lasting Undoing','Quick Severing','Ward Feedback','Splintering',
+    'Sever the Link','Seeking Edge','Arcane Memory','Rend the Veil','Shatterpoint','Brimming Severance',
+    'Void Ground','Unravelling Veil','Wardbreaker',
+  ], [
+    {
+      spell: 'cc_sunder', arch: 'Ward-Stripper', blurb: 'Strip Buffs · Heavy Cut · Anti-Caster', hue: '#c488ff',
+      pitch: 'Slices a foe loose from its wards, shields, and haste. Build into chaining severances or mana-stealing Spellthief executions.',
+      t1: [
+        K.cKeep('Lingering Severance', 'Control', 'sevLinger', () => `Severed foes stay stripped of buffs longer.`),
+        K.cShred('Wardbreaker', 8),
+        K.cKillMana('Ward Feedback', 'cc_sunder', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Shatterpoint', 'cc_sunder'),
+        K.fQuickShort('Quick Severing', 'cc_sunder', { r: .35 }),
+      ],
+      t3: [
+        K.pBounce('Hunting Crescent', 'cc_sunder', '#c488ff'),
+        K.pExpose('Sever the Link', 'cc_sunder'),
+        K.pElement('Arcane Memory', 'cc_sunder', 'arcane'),
+      ],
+      t4: [
+        K.lBareBurst('Unravelling Veil', 'cc_sunder', '#c488ff'),
+        K.lCadence4('Keen Cadence', 'cc_sunder', .55),
+      ],
+      t5: [
+        K.capKeep('Chain Sever', 'cc_sunder', 'sevChain', () => ({ ab: 'cc_sunder', pen: .6 }), () => `Sever ignores 60% armour and jumps via Chain Sever.`),
+        K.capKeep('Spellthief', 'cc_sunder', 'sevThief', () => ({ ab: 'cc_sunder', ally: 18 }), () => `Sever steals magic as a Spellthief and feeds +18 mana to allies.`),
+      ],
+    },
+    {
+      spell: 'cc_shards', arch: 'Crescent-Hurler', blurb: 'Boomerang Line · Double Cut · Tempo', hue: '#a478ff',
+      pitch: 'Flings a massive crescent out and back, slicing every foe twice. Build into long-arc wide cuts or rapid boomerang shredding.',
+      t1: [
+        K.cRange('Seeking Edge', .35),
+        K.cTempo('Keen Crescent', .05),
+        K.cCost('Brimming Severance', 'cc_shards', .12),
+      ],
+      t2: [
+        K.fExtended('Wide Crescent', 'cc_shards', 'wide', .35, n => `Crescent cuts +${(.35 * n).toFixed(2)} cells wider both ways`),
+        K.fQuickLight('Fast Return', 'cc_shards'),
+      ],
+      t3: [
+        K.pAir('Sky-Crescent', 'cc_shards'),
+        K.pBleed('Splintering', 'cc_shards'),
+        K.pChill('Void Chill', 'cc_shards'),
+      ],
+      t4: [
+        K.lOvercharge('Double Edge', 'cc_shards'),
+        K.lCadence4('Returning Rhythm', 'cc_shards', .55),
+      ],
+      t5: [
+        K.capKeep('Long Arc', 'cc_shards', 'sevArc', () => ({ ab: 'cc_shards', reach: .6 }), () => `Returning Crescent flies along a Long Arc (+0.60 reach).`),
+        K.capReset('Rend the Veil', 'cc_shards', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'cc_nullfield', arch: 'Rift-Slasher', blurb: 'Road Seam · Crossing Cuts · Denial', hue: '#9060e8',
+      pitch: 'Carves a glowing seam across the road that slashes every foe crossing it. Build into wide, lasting rifts or punishing chokepoint traps.',
+      t1: [
+        K.cPen('Void Ground', .16),
+        K.cRamp('Lasting Undoing', .06),
+        K.cKillMana('Seam Reclaim', 'cc_nullfield', 14),
+      ],
+      t2: [
+        K.fExtended('Long Seam', 'cc_nullfield', 'len', .5, n => `Rift Line stretches +${(.5 * n).toFixed(1)} cells longer`),
+        K.fQuickTrim('Brief Seam', 'cc_nullfield', 'dur', 'Seam lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Binding Seam', 'cc_nullfield'),
+        K.pExpose('Exposed Crossing', 'cc_nullfield'),
+        K.pBurn('Seam Flare', 'cc_nullfield'),
+      ],
+      t4: [
+        K.lVentCond('Marked Crossing', 'cc_nullfield', 'elmarked', 'Elementally Marked'),
+        K.lCadenceCond('Seam Cadence', 'cc_nullfield', isEl, 'Elementally Marked', .5),
+      ],
+      t5: [
+        K.capKeep('Wide Rift', 'cc_nullfield', 'sevWide', () => ({ ab: 'cc_nullfield', by: { len: .8 } }), () => `Rift Line tears open into a Wide Rift across the road.`),
+        K.capKeep('Lasting Rift', 'cc_nullfield', 'sevLast', () => ({ ab: 'cc_nullfield', by: { dur: 1.5 } }), () => `Rift Line stays open +1.5s longer as a Lasting Rift.`),
+      ],
+    },
+  ]);
+
+  // 9. HERO: MAELIS, THE SPELLWEAVER (cc_arch · The Elements)
+  const P_MAELIS = [
+    'Deep Ley','Wellspring','Wide Lines','Quickening Ley','Focused Ley','Overflow',
+    'Confluence','Ley Battery','Runic Amplifier','Ley Tap','Ley Moorings','Archmage',
+    'Endless Mana','Ley Storm','Quick Quill','Open Book','Marginalia','Read the Marks',
+    'Loose Threads','Threads Pulled','Shared Lesson','Deeper Loom','Woven Edge','Snapping Threads',
+    'Spellweaver','Rewoven Threads','Flicked Pages','Deep Inkwell',
+  ];
+  K.applyHero('cc_arch', P_MAELIS, [
+    {
+      spell: 'ch_thousandfold', arch: 'Barrage-Archmage', blurb: '24 Missiles · Area Swarm · Tempo', hue: '#a4b8ff',
+      pitch: 'Looses 24 seeking missiles across an area with every 6th striking twice. Build into mana-flooding ley storms or relentless focused salvos.',
+      t1: [
+        K.cKeep('Quick Quill', 'Damage', 'ccfQuill', () => `Quill strokes hasten basic weaving attacks.`),
+        K.cKeep('Open Book', 'Spell', 'ccfBook', () => `Keeps elemental notes ready for broader combos.`),
+        K.cKillMana('Wellspring', 'ch_thousandfold', 16),
+      ],
+      t2: [
+        K.fExtended('Wide Lines', 'ch_thousandfold', 'area', .3, n => `Covers +${(.3 * n).toFixed(2)} cells wider area`),
+        K.fQuickLight('Flicked Pages', 'ch_thousandfold'),
+      ],
+      t3: [
+        K.pAir('Sky-Seekers', 'ch_thousandfold'),
+        K.pElement('Read the Marks', 'ch_thousandfold', 'arcane'),
+        K.pAlly('Ley Battery', 'ch_thousandfold'),
+      ],
+      t4: [
+        K.lOvercharge('Focused Ley', 'ch_thousandfold'),
+        K.lCadence4('Quickening Ley', 'ch_thousandfold', .55),
+      ],
+      t5: [
+        K.capKeep('Ley Storm', 'ch_thousandfold', 'ccfThreads', () => ({ ab: 'ch_thousandfold', pen: .55 }), () => `Thousandfold Barrage ignores 55% armour and pulls every Thread loose.`),
+        K.capReset('Endless Mana', 'ch_thousandfold', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'ch_unravel', arch: 'Reaction-Detonator', blurb: 'Status Multiplier · Burst · Combo', hue: '#d498ff',
+      pitch: 'Detonates Burning, Slowed, and Stunned foes for +50% per status. Build into devastating elemental unravelling or team-buffing shared lessons.',
+      t1: [
+        K.cKeep('Marginalia', 'Spell', 'ccfMargin', () => `Basic spells note weak seams on marked foes.`),
+        K.cKeep('Loose Threads', 'Damage', 'ccnLoose', () => `Attacks tug loose elemental threads for bonus setup.`),
+        K.cCost('Deep Inkwell', 'ch_unravel', .12),
+      ],
+      t2: [
+        K.fHeavyBoss('Snapping Threads', 'ch_unravel'),
+        K.fQuickShort('Quick Unwind', 'ch_unravel', { r: .35 }),
+      ],
+      t3: [
+        K.pBurn('Kindled Seam', 'ch_unravel'),
+        K.pChill('Frosted Seam', 'ch_unravel'),
+        K.pExpose('Runic Amplifier', 'ch_unravel'),
+      ],
+      t4: [
+        K.lVentCond('Elemental Rupture', 'ch_unravel', 'elmarked', 'Elementally Marked'),
+        K.lCadenceCond('Woven Edge', 'ch_unravel', isEl, 'Elementally Marked', .5),
+      ],
+      t5: [
+        K.capKeep('Shared Lesson', 'ch_unravel', 'ccfLesson', () => ({ ab: 'ch_unravel', ally: 22 }), () => `Unravel teaches a Shared Lesson, surging +22 mana to nearby allies.`),
+        K.capDelay('Confluence', 'ch_unravel', '#d498ff', { shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'ch_mirrorweave', arch: 'Sixfold-Weaver', blurb: '14 Elemental Bolts · All-Element · Loom', hue: '#88e0ff',
+      pitch: 'Streams 14 bolts cycling all six elements across a zone. Build into a deeper multi-element loom or rapid rewoven volleys.',
+      t1: [
+        K.cRange('Deep Ley', .35),
+        K.cRamp('Ley Tap', .06),
+        K.cAllyMana('Ley Moorings', 'ch_mirrorweave', 12),
+      ],
+      t2: [
+        K.fExtended('Deeper Loom', 'ch_mirrorweave', 'n', 3, n => `Weaves +${3 * n} extra elemental bolts`),
+        K.fQuickLight('Rewoven Threads', 'ch_mirrorweave'),
+      ],
+      t3: [
+        K.pElement('Sixfold Mark', 'ch_mirrorweave', 'arcane'),
+        K.pSplash('Overflow', 'ch_mirrorweave', '#88e0ff', { shred: 2 }),
+        K.pBounce('Arcing Thread', 'ch_mirrorweave', '#88e0ff'),
+      ],
+      t4: [
+        K.lOvercharge('Archmage Focus', 'ch_mirrorweave'),
+        K.lCadence4('Loom Rhythm', 'ch_mirrorweave', .55),
+      ],
+      t5: [
+        K.capBoss('Spellweaver', 'ch_mirrorweave'),
+        K.capRelay('Grand Conduit', 'ch_mirrorweave'),
+      ],
+    },
+  ]);
+
+  // 10. HERO: AUREL, THE TIMEKEEPER (cc_chrono · Clockwork)
+  const P_AUREL = [
+    'Patient Hands','Long Pendulum','Weighted Hour','Gathered Ghosts','Long Way Back','Leaden Minutes',
+    'Lent Time','Endless Hour','Late Arrival','Second Hand','Timekeeper','Twelve Strokes',
+    'Ticking Hand','Saved Seconds','Leaden Pull',
+    'conclave:arcane:Hourglass Heart','conclave:arcane:Causality Loop','conclave:arcane:Stopped Clock',
+  ];
+  K.applyHero('cc_chrono', P_AUREL, [
+    {
+      spell: 'ch_stoppedhour', arch: 'Time-Freezer', blurb: '2.5s Zone Stun · +25% Amp · Lock', hue: '#a0c8ff',
+      pitch: 'Stops time over an area, stunning foes and making them take 25% more damage. Build into endless-hour locks or team-wide mana lending.',
+      t1: [
+        K.cKeep('Patient Hands', 'Control', 'ccfHands', () => `Basic strikes wait for openings and slow foes cleanly.`),
+        K.cKeep('Long Pendulum', 'Range', 'ccfPend', () => `Extends clockwork reach across the road.`),
+        K.cCost('Saved Seconds', 'ch_stoppedhour', .12),
+      ],
+      t2: [
+        K.fExtended('Endless Hour', 'ch_stoppedhour', 'area', .3, n => `Stops time over +${(.3 * n).toFixed(2)} cells wider area`),
+        K.fQuickLight('Ticking Hand', 'ch_stoppedhour'),
+      ],
+      t3: [
+        K.pExpose('Weighted Hour', 'ch_stoppedhour'),
+        K.pAir('Stopped Wings', 'ch_stoppedhour'),
+        K.pAlly('Lent Time', 'ch_stoppedhour'),
+      ],
+      t4: [
+        K.lVentCond('Frozen Execution', 'ch_stoppedhour', 'stunned', 'stunned'),
+        K.lCadenceCond('Second Hand', 'ch_stoppedhour', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capKeep('Timekeeper', 'ch_stoppedhour', 'ccfWeighted', () => ({ ab: 'ch_stoppedhour', pen: .55 }), () => `Stopped Hour ignores 55% armour with Weighted Hour precision.`),
+        K.capDelay('Late Arrival', 'ch_stoppedhour', '#a0c8ff', { shred: 4, stun: .85 }),
+      ],
+    },
+    {
+      spell: 'ch_rewind', arch: 'Ghost-Recaller', blurb: '3-Cell Snapback · Slow · Multi-Pull', hue: '#c8b4ff',
+      pitch: 'Marks up to 3 ground foes and snaps them up to 3 cells backward after 2s. Build into gathered ghost pulls or rapid road resets.',
+      t1: [
+        K.cKeep('Leaden Minutes', 'Control', 'ccfLeaden', () => `Slowed foes drag heavier feet down the lane.`),
+        K.cRamp('Leaden Pull', .06),
+        K.cKillMana('Reclaimed Sand', 'ch_rewind', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Long Way Back', 'ch_rewind'),
+        K.fQuickShort('Short Snap', 'ch_rewind', { r: .35 }),
+      ],
+      t3: [
+        K.pPush('Temporal Shove', 'ch_rewind'),
+        K.pChill('Frozen Trace', 'ch_rewind'),
+        K.pExpose('Marked Past', 'ch_rewind'),
+      ],
+      t4: [
+        K.lVentCond('Slowed Snapback', 'ch_rewind', 'slowed', 'slowed'),
+        K.lCadenceCond('Pendulum Beat', 'ch_rewind', isChill, 'slowed', .5),
+      ],
+      t5: [
+        K.capKeep('Gathered Ghosts', 'ch_rewind', 'ccxGhosts', () => ({ ab: 'ch_rewind', vs: ['slowed', .6] }), () => `Recall pulls Gathered Ghosts and deals 60% more to slowed foes.`),
+        K.capReset('Chrono Loop', 'ch_rewind', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'ch_hourlead', arch: 'Clock-Sweeper', blurb: 'Sweeping Hand · Full-Reach Stun · Arc', hue: '#ffe090',
+      pitch: 'Sweeps a giant clock hand around his full reach, damaging and stunning every foe it passes. Build into twelve-stroke boss crushers or mana relays.',
+      t1: [
+        K.cRange('Broad Dial', .35),
+        K.cTempo('Swift Gears', .05),
+        K.cAllyMana('Borrowed Minutes', 'ch_hourlead', 12),
+      ],
+      t2: [
+        K.fExtended('Twelve Strokes', 'ch_hourlead', 'stop', .35, n => `Clock hand stuns +${(.35 * n).toFixed(2)}s longer`),
+        K.fQuickLight('Half-Hour Sweep', 'ch_hourlead'),
+      ],
+      t3: [
+        K.pSplash('Bell Tolls', 'ch_hourlead', '#ffe090', { shred: 3 }),
+        K.pElement('Arcane Chime', 'ch_hourlead', 'arcane'),
+        K.pAlly('Shared Seconds', 'ch_hourlead'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Chime', 'ch_hourlead'),
+        K.lCadence4('Clockwork Beat', 'ch_hourlead', .55),
+      ],
+      t5: [
+        K.capKeep('Lending Hand', 'ch_hourlead', 'ccfLent', () => ({ ab: 'ch_hourlead', ally: 22 }), () => `The Hour Strikes grants Lent Time and pulses +22 mana to nearby allies.`),
+        K.capBoss('Final Stroke', 'ch_hourlead'),
+      ],
+    },
+  ]);
+
+  // 11. HERO: MAREN VEY, BLADE OF THE CONCLAVE (cc_maren · Bladework)
+  const P_MAREN = [
+    'Quick Draw','Passing Cut','Follow-Through','Practice Yard','Long Chain','Opened Guard',
+    'Shared Edge','Bursting Seams','Cut the Fallen','Flourish','Blade of the Conclave','Duelling Ground',
+    'Flowing Cuts','Steady Breath','Chain to Blade',
+    'conclave:glaive:Starsteel','conclave:glaive:Fifth Form','conclave:glaive:Thousand Edges',
+  ];
+  K.applyHero('cc_maren', P_MAREN, [
+    {
+      spell: 'ch_severing', arch: 'Arc-Master', blurb: 'Wide Arc · 2 Slow Stacks · Cleave', hue: '#b0d8ff',
+      pitch: 'Carves a wide severing arc that stacks heavy slows on every foe in the sweep. Build into bursting seams or crisp guard-breaking cleaves.',
+      t1: [
+        K.cKeep('Quick Draw', 'Damage', 'ccfDraw', () => `Opens engagements with rapid blade strikes.`),
+        K.cKeep('Passing Cut', 'Damage', 'ccfPass', () => `Each cut carries momentum into the next target.`),
+        K.cKillMana('Steady Breath', 'ch_severing', 16),
+      ],
+      t2: [
+        K.fExtended('Wide Flourish', 'ch_severing', 'area', .3, n => `Severing Arc sweeps +${(.3 * n).toFixed(2)} cells wider`),
+        K.fQuickLight('Short Draw', 'ch_severing'),
+      ],
+      t3: [
+        K.pBleed('Deep Seam', 'ch_severing'),
+        K.pExpose('Opened Guard', 'ch_severing'),
+        K.pChill('Rime-Arc', 'ch_severing'),
+      ],
+      t4: [
+        K.lVentCond('Cut the Fallen', 'ch_severing', 'slowed', 'slowed'),
+        K.lCadenceCond('Flowing Cuts', 'ch_severing', isChill, 'slowed', .5),
+      ],
+      t5: [
+        K.capKeep('Bursting Seams', 'ch_severing', 'ccxBurst', () => ({ ab: 'ch_severing', pen: .6 }), () => `Severing Arc ignores 60% armour and detonates Bursting Seams.`),
+        K.capBoss('Blade of the Conclave', 'ch_severing'),
+      ],
+    },
+    {
+      spell: 'ch_riftchain', arch: 'Chain-Duelist', blurb: 'Multi-Blink Hop · Gate Guard · Chain', hue: '#c8a8ff',
+      pitch: 'Blinks to the ground foe nearest the gate and chains across up to 3 foes. Build into longer blink chains or kill-resetting duelist flurries.',
+      t1: [
+        K.cKeep('Follow-Through', 'Damage', 'ccfFollow', () => `Follow-up strikes land sharper after every blink.`),
+        K.cShred('Practice Yard', 8),
+        K.cCost('Chain to Blade', 'ch_riftchain', .12),
+      ],
+      t2: [
+        K.fExtended('Long Chain', 'ch_riftchain', 'n', 1, n => `Hops to +${n} extra ground foe per cast`),
+        K.fQuickShort('Quick Hop', 'ch_riftchain', { r: .35 }),
+      ],
+      t3: [
+        K.pBounce('Ghost Hop', 'ch_riftchain', '#c8a8ff'),
+        K.pElement('Rift Mark', 'ch_riftchain', 'arcane'),
+        K.pPush('Checking Cut', 'ch_riftchain'),
+      ],
+      t4: [
+        K.lBareBurst('Shattered Guard', 'ch_riftchain', '#c8a8ff'),
+        K.lCadence4('Duelling Rhythm', 'ch_riftchain', .55),
+      ],
+      t5: [
+        K.capKeep('Shared Edge', 'ch_riftchain', 'ccfShared', () => ({ ab: 'ch_riftchain', by: { n: 2 } }), () => `Rift Chain hops +2 extra times and lends allies a Shared Edge.`),
+        K.capReset('Unbroken Chain', 'ch_riftchain', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'ch_unbound', arch: 'Unbound-Blademaster', blurb: 'Full-Reach Cut · 5s Blade Fury · Tempo', hue: '#90c8ff',
+      pitch: 'Cuts every ground foe in reach and enters a 5s unbound stance where every attack cleaves. Build into endless duelling ground flurries or heavy finisher waves.',
+      t1: [
+        K.cRange('Duelling Ground', .35),
+        K.cTempo('Bladestorm Tempo', .05),
+        K.cKillMana('Duelist Poise', 'ch_unbound', 16),
+      ],
+      t2: [
+        K.fExtended('Enduring Stance', 'ch_unbound', 'dur', 1.2, n => `Unbound stance lasts +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Flurry', 'ch_unbound', 'dur', 'Stance lasts 1s shorter'),
+      ],
+      t3: [
+        K.pSplash('Blade Wake', 'ch_unbound', '#90c8ff', { ground: true, shred: 3 }),
+        K.pBleed('Rending Flurry', 'ch_unbound'),
+        K.pExpose('Pressed Guard', 'ch_unbound'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Stance', 'ch_unbound'),
+        K.lCadence4('Flourish Cadence', 'ch_unbound', .55),
+      ],
+      t5: [
+        K.capDelay('Final Flourish', 'ch_unbound', '#90c8ff', { ground: true, shred: 4, stun: .8 }),
+        K.capReset('Endless Duel', 'ch_unbound', 'low', 'foes below half health'),
+      ],
+    },
+  ]);
+
+  if (typeof FORCES !== 'undefined' && FORCES.conclave && typeof CHAMPS !== 'undefined' && CHAMPS.cc_arch) {
+    FORCES.conclave.talents.holy = CHAMPS.cc_arch.tree;
+  }
+})();
+
+/* ================= THE STORMBORN: 33 BESPOKE TRADEOFF FORGE TRACKS (8 UNITS + 3 HEROES) ================= */
+(function () {
+  if (typeof window === 'undefined' || !window.BESPOKE_KIT) return;
+  const K = window.BESPOKE_KIT;
+  const isWet = c => c.wetT > 0;
+  const isHex = c => c.hexT > 0;
+  const isStun = c => c.stunT > 0;
+  const isChill = c => c.chillT > 0 || c.slowT > 0;
+  const isFly = c => !!c.fly || c.lowT > G.time;
+
+  // 1. WOLFGUARD (glaive · Packbond)
+  K.applyForceSlot('stormborn', 'glaive', 'sb_wolfguard', [
+    'Long Ash Spear','Hunting Bond','Storm-Iron Tips','Guard the Pass','Hock Bite','Grounding Spear',
+    'Pack Tactics','Wolf and Spear','Gathered Charge','Spirit Pack','Moonfang Pounce','Stormspear',
+    'Wolf at the Throat','Hunter','Restless Spear','Thunder-Called Spear','Blood on the Fur','Hunting Cry',
+  ], [
+    {
+      spell: 'sb_pounce', arch: 'Moonfang-Leaper', blurb: 'Leap · Stun · Pack-Finish', hue: '#90c8ff',
+      pitch: 'Leaps onto a ground foe for a stunning takedown. Build into Spirit Pack follow-ups or relentless moonfang resets.',
+      t1: [
+        K.cKeep('Hunting Bond', 'Damage', 'sbBond', () => `Wolf and spearman fight in tight tandem.`),
+        K.cKeep('Hock Bite', 'Control', 'sbHam', () => `Wolf bites slow fleeing ground foes.`),
+        K.cKillMana('Blood on the Fur', 'sb_pounce', 14),
+      ],
+      t2: [
+        K.fExtended('Heavy Takedown', 'sb_pounce', 'stun', .35, n => `Pounce stuns +${(.35 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Restless Spear', 'sb_pounce', { r: .35 }),
+      ],
+      t3: [
+        K.pSoak('Rain-Pounce', 'sb_pounce'),
+        K.pBleed('Wolf at the Throat', 'sb_pounce'),
+        K.pPush('Guard the Pass', 'sb_pounce'),
+      ],
+      t4: [
+        K.lVentCond('Pinned Prey', 'sb_pounce', 'stunned', 'stunned'),
+        K.lCadenceCond('Pack Tactics', 'sb_pounce', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capKeep('Spirit Pack', 'sb_pounce', 'sbTwinWolf', () => ({ ab: 'sb_pounce', pen: .55 }), () => `Pounce ignores 55% armour and summons a Spirit Pack twin wolf.`),
+        K.capReset('Moonfang Pounce', 'sb_pounce', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'sb_packhowl', arch: 'Rain-Tracker', blurb: '5s Wolf Hunt · Wet Priority · Stun', hue: '#70b8e8',
+      pitch: 'Sends the wolf dragging down wet ground foes every 0.6s for 5s. Build into feeding frenzies or soaking rain hunts.',
+      t1: [
+        K.cKeep('Feeding Frenzy', 'Damage', 'ap_stormborn.glaive.Feeding Frenzy', () => `Takedowns drive wolf and spear faster.`),
+        K.cShred('Storm-Iron Tips', 8),
+        K.cCost('Hunting Cry', 'sb_packhowl', .12),
+      ],
+      t2: [
+        K.fExtended('Long Scent', 'sb_packhowl', 'dur', 1.2, n => `Scent of Rain hunts +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Short Chase', 'sb_packhowl', 'dur', 'Hunt lasts 1s shorter'),
+      ],
+      t3: [
+        K.pSoak('Drenched Hunt', 'sb_packhowl'),
+        K.pExpose('Marked Scent', 'sb_packhowl'),
+        K.pSplash('Pack Swarm', 'sb_packhowl', '#70b8e8', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lVentCond('Wet Takedown', 'sb_packhowl', 'wet', 'wet'),
+        K.lCadenceCond('Wolf and Spear', 'sb_packhowl', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capKeep('Braced Spear', 'sb_packhowl', 'sboBrace', () => ({ ab: 'sb_packhowl', vs: ['wet', .6] }), () => `Scent of Rain strikes wet foes 60% harder with a Braced Spear.`),
+        K.capDelay('Gathered Charge', 'sb_packhowl', '#70b8e8', { ground: true, shred: 3, stun: .75 }),
+      ],
+    },
+    {
+      spell: 'sb_stormspear', arch: 'Storm-Pinner', blurb: 'Boss Pin · 1.7s Stun · Spear Volley', hue: '#a4d8ff',
+      pitch: 'Pins the toughest ground foe with a heavy stun and follows with storm spears. Build into through-and-through spear skewering or boss lockdown.',
+      t1: [
+        K.cRange('Long Ash Spear', .35),
+        K.cPen('Grounding Spear', .16),
+        K.cKillMana('Spear Reclaim', 'sb_stormspear', 15),
+      ],
+      t2: [
+        K.fExtended('Deep Pin', 'sb_stormspear', 'pin', .4, n => `Pins the target +${(.4 * n).toFixed(1)}s longer`),
+        K.fQuickLight('Quick Thrust', 'sb_stormspear'),
+      ],
+      t3: [
+        K.pBounce('Thunder-Called Spear', 'sb_stormspear', '#a4d8ff'),
+        K.pSoak('Storm-Wet', 'sb_stormspear'),
+        K.pBleed('Barbed Ash', 'sb_stormspear'),
+      ],
+      t4: [
+        K.lOvercharge('Stormspear Thrust', 'sb_stormspear'),
+        K.lCadence4('Hunter Cadence', 'sb_stormspear', .55),
+      ],
+      t5: [
+        K.capKeep('Run Them Through', 'sb_stormspear', 'ap_stormborn.glaive.Run Them Through', () => ({ ab: 'sb_stormspear', pen: .65 }), () => `Stormpin ignores 65% armour and Runs Them Through.`),
+        K.capBoss('Alpha Pin', 'sb_stormspear'),
+      ],
+    },
+  ]);
+
+  // 2. WINDRUNNER (arrow · Windlore)
+  K.applyForceSlot('stormborn', 'arrow', 'sb_windrunner', [
+    'Long Draw','Through and Through','Sky-Eyes','Quick Wind','Gust Fletching','Featherfall',
+    'Twin Gale','Driving Wind','Rain Arrows','Hurricane Volley','Skyrend','Lightning Fletch',
+    'Riding the Gale','Walking Wind','Updraft Reader','Breath of the Gust','Eddying Wake',
+  ], [
+    {
+      spell: 'sb_galearrow', arch: 'Gale-Archer', blurb: 'Line Push · 2× Air Push · Pierce', hue: '#90e0e8',
+      pitch: 'Drives a gale arrow down a line, pushing ground foes back and flyers twice as far. Build into Hurricane Volleys or rapid driving gusts.',
+      t1: [
+        K.cKeep('Two on the String', 'Damage', 'ap_stormborn.arrow.Two on the String', () => `Draws twin shafts cleanly on steady shots.`),
+        K.cKeep('Through and Through', 'Damage', 'sbThrough', () => `Basic arrows pierce past the first target.`),
+        K.cKillMana('Breath of the Gust', 'sb_galearrow', 14),
+      ],
+      t2: [
+        K.fExtended('Driving Wind', 'sb_galearrow', 'push', .25, n => `Pushes foes +${(.25 * n).toFixed(2)} cells farther back`),
+        K.fQuickShort('Quick Wind', 'sb_galearrow', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Sky-Eyes', 'sb_galearrow'),
+        K.pSoak('Rain Arrows', 'sb_galearrow'),
+        K.pBounce('Twin Gale', 'sb_galearrow', '#90e0e8'),
+      ],
+      t4: [
+        K.lVentCond('Skyrend Shot', 'sb_galearrow', 'flyer', 'flying'),
+        K.lCadenceCond('Gust Fletching', 'sb_galearrow', isFly, 'flying or grounded', .5),
+      ],
+      t5: [
+        K.capKeep('Hurricane Volley', 'sb_galearrow', 'sbHurricane', () => ({ ab: 'sb_galearrow', pen: .55 }), () => `Gale Arrow ignores 55% armour and unleashes a Hurricane Volley.`),
+        K.capKeep('Skyrend', 'sb_galearrow', 'sbSkyrend', () => ({ ab: 'sb_galearrow', vs: ['flyer', .8] }), () => `Gale Arrow tears flyers apart with Skyrend (+80% vs flyers).`),
+      ],
+    },
+    {
+      spell: 'sb_crosswind', arch: 'Headwind-Keeper', blurb: 'Gale Slow · Grounds Flyers · Buffed Shots', hue: '#78d4c8',
+      pitch: 'Blows a 4s headwind that slows foes, grounds flyers for all allies, and empowers shots into it. Build into prolonged gale volleys or swift crosswind zones.',
+      t1: [
+        K.cKeep('Gale Volley', 'Damage', 'gbGale', () => `Shots into the gale accelerate cleanly.`),
+        K.cRange('Long Draw', .35),
+        K.cCost('Walking Wind', 'sb_crosswind', .12),
+      ],
+      t2: [
+        K.fExtended('Steady Headwind', 'sb_crosswind', 'dur', 1, n => `Headwind blows +${n}s longer`),
+        K.fQuickTrim('Brief Gust', 'sb_crosswind', 'dur', 'Headwind lasts 1s shorter'),
+      ],
+      t3: [
+        K.pAir('Featherfall', 'sb_crosswind'),
+        K.pExpose('Updraft Reader', 'sb_crosswind'),
+        K.pChill('Cold Gust', 'sb_crosswind'),
+      ],
+      t4: [
+        K.lVentCond('Slowed Prey', 'sb_crosswind', 'slowed', 'slowed'),
+        K.lCadenceCond('Riding the Gale', 'sb_crosswind', isChill, 'slowed', .5),
+      ],
+      t5: [
+        K.capKeep('Run It Down', 'sb_crosswind', 'ap_stormborn.arrow.Run It Down', () => ({ ab: 'sb_crosswind', by: { dur: 1.2 } }), () => `Headwind blows longer and lets shots Run It Down.`),
+        K.capRelay('Tailwind Conduit', 'sb_crosswind'),
+      ],
+    },
+    {
+      spell: 'sb_skyshot', arch: 'Updraft-Trapper', blurb: 'Launch Zone · Wet · Fall Slam', hue: '#b0f0ff',
+      pitch: 'Calls an updraft over the road that flings entering foes skyward, soaking and slamming them down. Build into lightning-fletched storms or rapid gusts.',
+      t1: [
+        K.cRamp('Lightning Fletch', .06),
+        K.cShred('Eddying Wake', 8),
+        K.cKillMana('Updraft Reclaim', 'sb_skyshot', 14),
+      ],
+      t2: [
+        K.fExtended('Long Updraft', 'sb_skyshot', 'dur', 1, n => `Skyward Gust holds +${n}s longer`),
+        K.fQuickTrim('Sharp Gust', 'sb_skyshot', 'dur', 'Updraft lasts 1s shorter'),
+      ],
+      t3: [
+        K.pSoak('Squall Lift', 'sb_skyshot'),
+        K.pSplash('Hard Fall', 'sb_skyshot', '#b0f0ff', { shred: 2 }),
+        K.pPush('Wind Shove', 'sb_skyshot'),
+      ],
+      t4: [
+        K.lVentCond('Soaked Drop', 'sb_skyshot', 'wet', 'wet'),
+        K.lCadenceCond('Storm-Bow Rhythm', 'sb_skyshot', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capDelay('Tempest Crash', 'sb_skyshot', '#b0f0ff', { shred: 4, stun: .8 }),
+        K.capReset('Relentless Gale', 'sb_skyshot', 'wet', 'wet foes'),
+      ],
+    },
+  ]);
+
+  // 3. HAILSHAMAN (frost · Hailcraft)
+  K.applyForceSlot('stormborn', 'frost', 'sb_hailshaman', [
+    'Heavy Hail','Bitter Rain','Cold Snap','Brittle Cold','Sleet','Ice Crust',
+    'Squall Line','Frost Lightning','Glacial Totems','White Squall','Frozen Through','Hail Shatter',
+    'Water Turns to Ice','Hail Cairn','Frostbound Totem','First Clouds','Meltwater','Shattering Hail',
+    'Brittle Fall',
+  ], [
+    {
+      spell: 'sb_freezingrain', arch: 'Squall-Binder', blurb: 'Wet+Slow Zone · Continuous · Setup', hue: '#78c8f8',
+      pitch: 'Pours freezing rain that soaks, slows, and damages every foe beneath it. Build into endless storms or brittle-cold shatter setups.',
+      t1: [
+        K.cKeep('Heavy Hail', 'Damage', 'tchHeavy', () => `Basic hailstones strike heavier and colder.`),
+        K.cKeep('Hard Frost', 'Control', 'sboThaw', () => `Frost lingers longer on wet foes.`),
+        K.cCost('First Clouds', 'sb_freezingrain', .12),
+      ],
+      t2: [
+        K.fExtended('White Squall', 'sb_freezingrain', 'dur', 1, n => `Freezing Rain pours +${n}s longer`),
+        K.fQuickTrim('Cold Snap', 'sb_freezingrain', 'dur', 'Rain lasts 1s shorter'),
+      ],
+      t3: [
+        K.pSoak('Bitter Rain', 'sb_freezingrain'),
+        K.pChill('Sleet', 'sb_freezingrain'),
+        K.pExpose('Water Turns to Ice', 'sb_freezingrain'),
+      ],
+      t4: [
+        K.lVentCond('Frozen Through', 'sb_freezingrain', 'wet', 'wet'),
+        K.lCadenceCond('Meltwater Rhythm', 'sb_freezingrain', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capKeep('Endless Storm', 'sb_freezingrain', 'ap_stormborn.frost.Endless Storm', () => ({ ab: 'sb_freezingrain', by: { dur: 1.5 } }), () => `Freezing Rain lasts +1.5s longer in an Endless Storm.`),
+        K.capKeep('Brittle Cold', 'sb_freezingrain', 'shatter', () => ({ ab: 'sb_freezingrain', pen: .55 }), () => `Freezing Rain ignores 55% armour and shatters foes with Brittle Cold.`),
+      ],
+    },
+    {
+      spell: 'sb_hailstorm', arch: 'Black-Ice-Trapper', blurb: 'Slip & Stun Zone · Wet Boost · Road Lock', hue: '#90d0ff',
+      pitch: 'Coats the road in black ice that trips and stuns ground foes — nearly twice as often while wet. Build into hail barrages or brittle-fall shatters.',
+      t1: [
+        K.cKeep('Hail Barrage', 'Damage', 'ap_stormborn.frost.Hail Barrage', () => `Basic attacks rain extra hail on chilled targets.`),
+        K.cRange('Squall Line', .35),
+        K.cKillMana('Hail Cairn', 'sb_hailstorm', 14),
+      ],
+      t2: [
+        K.fExtended('Ice Crust', 'sb_hailstorm', 'dur', 1, n => `Black Ice holds +${n}s longer`),
+        K.fQuickTrim('Thin Ice', 'sb_hailstorm', 'dur', 'Black Ice lasts 1s shorter'),
+      ],
+      t3: [
+        K.pChill('Brittle Fall', 'sb_hailstorm'),
+        K.pRoot('Frozen Footing', 'sb_hailstorm'),
+        K.pSplash('Shattering Hail', 'sb_hailstorm', '#90d0ff', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lVentCond('Stunned Shatter', 'sb_hailstorm', 'stunned', 'stunned'),
+        K.lCadenceCond('Glacial Cadence', 'sb_hailstorm', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capKeep('Double Hail', 'sb_hailstorm', 'ap_stormborn.frost.Double Hail', () => ({ ab: 'sb_hailstorm', by: { dur: 1 } }), () => `Black Ice lasts longer and batters foes with Double Hail.`),
+        K.capDelay('Hail Shatter', 'sb_hailstorm', '#90d0ff', { ground: true, shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'sb_rimetotem', arch: 'Skystone-Dropper', blurb: 'Delayed Hailstone · Wet Stun · Nuke', hue: '#b8e8ff',
+      pitch: 'Calls a massive hailstone after 1s that slows all foes and stuns wet ones. Build into frost-lightning impacts or rapid skystone drops.',
+      t1: [
+        K.cRamp('Frostbound Totem', .06),
+        K.cShred('Frost Lightning', 8),
+        K.cKillMana('Ice Reclaim', 'sb_rimetotem', 15),
+      ],
+      t2: [
+        K.fHeavyBoss('Glacial Stone', 'sb_rimetotem'),
+        K.fQuickLight('Quick Hailstone', 'sb_rimetotem'),
+      ],
+      t3: [
+        K.pAir('Sky-Hail', 'sb_rimetotem'),
+        K.pSoak('Wet Impact', 'sb_rimetotem'),
+        K.pSplash('Crushed Ice', 'sb_rimetotem', '#b8e8ff', { shred: 3 }),
+      ],
+      t4: [
+        K.lVentCond('Chilled Crush', 'sb_rimetotem', 'chilled', 'chilled'),
+        K.lCadenceCond('Hail Rhythm', 'sb_rimetotem', isChill, 'chilled or slowed', .5),
+      ],
+      t5: [
+        K.capBoss('Glacial Impact', 'sb_rimetotem'),
+        K.capReset('Stormfall Stone', 'sb_rimetotem', 'wet', 'wet foes'),
+      ],
+    },
+  ]);
+
+  // 4. SPIRITWALKER (arcane · Ancestry)
+  K.applyForceSlot('stormborn', 'arcane', 'sb_spiritwalker', [
+    'Long Gaze','Deep Hex','Lingering Spirits','Judgment','Spirit Echo','Ancestral Patience',
+    'Twin Spirits','Storm Ancestors','Spirit Weight','The Long Memory','Spirit Host','Ancestral Wrath',
+    'Restless Dead','Ancestors','Walk On','Renewed Hex','The Final Tally','Spirit Draw',
+    'Debts Repaid','Kindred Chains','Final Reckoning',
+  ], [
+    {
+      spell: 'sb_spiritchains', arch: 'Chain-Binder', blurb: 'Damage Link · 3 Foes · Anti-Caster', hue: '#a8e0c8',
+      pitch: 'Links up to 3 foes so damage to one tears through the others and hampers bound casters. Build into massive spirit hosts or rapid kindred chains.',
+      t1: [
+        K.cKeep('Deep Hex', 'Damage', 'sbHexK', () => `Hexes bite deeper on basic spirit hits.`),
+        K.cKeep('Lingering Spirits', 'Control', 'sbHexT', () => `Hexes linger longer across linked prey.`),
+        K.cKillMana('Spirit Draw', 'sb_spiritchains', 14),
+      ],
+      t2: [
+        K.fExtended('Kindred Chains', 'sb_spiritchains', 'n', 1, n => `Binds +${n} extra foe into the damage link`),
+        K.fQuickShort('Quick Bind', 'sb_spiritchains', { r: .35 }),
+      ],
+      t3: [
+        K.pHex('Spirit Weight', 'sb_spiritchains'),
+        K.pExpose('The Long Memory', 'sb_spiritchains'),
+        K.pAlly('Storm Ancestors', 'sb_spiritchains'),
+      ],
+      t4: [
+        K.lVentCond('Hexed Link', 'sb_spiritchains', 'hexed', 'hexed'),
+        K.lCadenceCond('Spirit Echo', 'sb_spiritchains', isHex, 'hexed', .5),
+      ],
+      t5: [
+        K.capKeep('Spirit Host', 'sb_spiritchains', 'sbHost', () => ({ ab: 'sb_spiritchains', by: { n: 2 } }), () => `Spirit Chains binds +2 extra foes with a Spirit Host.`),
+        K.capKeep('Twin Spirits', 'sb_spiritchains', 'ap_stormborn.arcane.Twin Spirits', () => ({ ab: 'sb_spiritchains', by: { k: .1 } }), () => `Spirit Chains shares +10% more linked damage via Twin Spirits.`),
+      ],
+    },
+    {
+      spell: 'sb_reckoning', arch: 'Hex-Detonator', blurb: 'End All Hexes · ×1.5 Burst · Slow', hue: '#88d8a8',
+      pitch: 'Collects every active hex in reach at 1.5× stored damage and slows hexed foes. Build into ancestral wrath detonations or rapid debt collection.',
+      t1: [
+        K.cKeep("Ancestors' Blessing", 'Support', "ap_stormborn.arcane.Ancestors' Blessing", () => `Spirits bless nearby Stormborn allies cleanly.`),
+        K.cRange('Long Gaze', .35),
+        K.cCost('Ancestral Patience', 'sb_reckoning', .12),
+      ],
+      t2: [
+        K.fHeavyBoss('Final Reckoning', 'sb_reckoning'),
+        K.fQuickLight('Debts Repaid', 'sb_reckoning'),
+      ],
+      t3: [
+        K.pHex('Renewed Hex', 'sb_reckoning'),
+        K.pSplash('Ancestral Wrath', 'sb_reckoning', '#88d8a8', { shred: 2 }),
+        K.pSoak('Spirit Rain', 'sb_reckoning'),
+      ],
+      t4: [
+        K.lVentCond('The Final Tally', 'sb_reckoning', 'hexed', 'hexed'),
+        K.lCadenceCond('Ancestral Cadence', 'sb_reckoning', isHex, 'hexed', .5),
+      ],
+      t5: [
+        K.capKeep('Judgment', 'sb_reckoning', 'sbJudg', () => ({ ab: 'sb_reckoning', pen: .6 }), () => `Ancestors' Toll ignores 60% armour with ancestral Judgment.`),
+        K.capReset('Restless Dead', 'sb_reckoning', 'hexed', 'hexed foes'),
+      ],
+    },
+    {
+      spell: 'sb_spiritbear', arch: 'Spirit-Possessor', blurb: '2s Hold · 6 Spirit Claws · Lock', hue: '#68c8b0',
+      pitch: 'Possesses a foe so it stands helpless while spirit claws tear it 6 times. Build into boss-crushing holds or rapid spirit walks.',
+      t1: [
+        K.cRamp('Ancestors', .06),
+        K.cShred('Spirit Claws', 8),
+        K.cKillMana('Walk On', 'sb_spiritbear', 15),
+      ],
+      t2: [
+        K.fExtended('Long Possession', 'sb_spiritbear', 'hold', .4, n => `Possesses the target +${(.4 * n).toFixed(1)}s longer`),
+        K.fQuickLight('Brief Walk', 'sb_spiritbear'),
+      ],
+      t3: [
+        K.pHex('Cursed Host', 'sb_spiritbear'),
+        K.pBleed('Rending Claws', 'sb_spiritbear'),
+        K.pExpose('Spirit Mark', 'sb_spiritbear'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Spirit', 'sb_spiritbear'),
+        K.lCadence4('Spirit Rhythm', 'sb_spiritbear', .55),
+      ],
+      t5: [
+        K.capBoss('Elder Possession', 'sb_spiritbear'),
+        K.capDelay('Spirit Burst', 'sb_spiritbear', '#68c8b0', { shred: 4, stun: .8 }),
+      ],
+    },
+  ]);
+
+  // 5. THUNDERCALLER (storm · Thundercraft)
+  K.applyForceSlot('stormborn', 'storm', 'sb_thundercaller', [
+    'Long Leap','Rolling Thunder','Static Field','Ground Current','Conductor','Overcharge',
+    'Skybolt','Split Sky','Stormcaller','Living Storm','Last Spark','Tempest Caller',
+    'Copper Kin','Stormseed','Copper Crown','Ground Strike','Drinking the Storm','Wardsplitter Bolts',
+    'Thunder Wings',
+  ], [
+    {
+      spell: 'sb_calllightning', arch: 'Skybolt-Caller', blurb: 'Stun Bolt · Wet/Chill Fork · Chain', hue: '#78d4ff',
+      pitch: 'Drops a stunning thunderbolt that forks to every wet or frost-slowed foe within 2 cells. Build into Split Sky chains or rapid ward-splitting bolts.',
+      t1: [
+        K.cKeep('Building Charge', 'Damage', 'sboCharge', () => `Basic arcs build static charge cleanly.`),
+        K.cKeep('Backlash', 'Damage', 'ap_stormborn.storm.Backlash', () => `Lightning snaps back into nearby foes on impact.`),
+        K.cKillMana('Drinking the Storm', 'sb_calllightning', 14),
+      ],
+      t2: [
+        K.fHeavyBoss('Skybolt', 'sb_calllightning'),
+        K.fQuickShort('Static Field', 'sb_calllightning', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Thunder Wings', 'sb_calllightning'),
+        K.pSoak('Storm-Wet', 'sb_calllightning'),
+        K.pBounce('Long Leap', 'sb_calllightning', '#78d4ff'),
+      ],
+      t4: [
+        K.lVentCond('Wet Discharge', 'sb_calllightning', 'wet', 'wet'),
+        K.lCadenceCond('Conductor', 'sb_calllightning', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capKeep('Split Sky', 'sb_calllightning', 'sbFork', () => ({ ab: 'sb_calllightning', pen: .55 }), () => `Call Lightning ignores 55% armour and forks wide via Split Sky.`),
+        K.capKeep('Last Spark', 'sb_calllightning', 'sbChainR', () => ({ ab: 'sb_calllightning', kill: { cd: 3 } }), () => `Call Lightning arcs further with Last Spark; kills trim 3s off cooldown.`),
+      ],
+    },
+    {
+      spell: 'sb_thunderbird', arch: 'Arc-Weaver', blurb: 'Ally Lightning Link · Crossing Zap · Zone', hue: '#a0e0ff',
+      pitch: 'Links lightning to a Stormborn ally or Standing Stone for 5s, zapping every foe crossing the arc. Build into rolling thunder fences or mana relays.',
+      t1: [
+        K.cKeep('Thunderclap', 'Control', 'gbClap', () => `Lightning bursts rattle nearby foes cleanly.`),
+        K.cRange('Copper Kin', .35),
+        K.cAllyMana('Grounded Surge', 'sb_thunderbird', 10),
+      ],
+      t2: [
+        K.fExtended('Sustained Bridge', 'sb_thunderbird', 'dur', 1.2, n => `Arc Bridge holds +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Link', 'sb_thunderbird', 'dur', 'Bridge lasts 1s shorter'),
+      ],
+      t3: [
+        K.pExpose('Static Mark', 'sb_thunderbird'),
+        K.pPush('Rolling Thunder', 'sb_thunderbird'),
+        K.pSoak('Storm-Link', 'sb_thunderbird'),
+      ],
+      t4: [
+        K.lOvercharge('Overcharge', 'sb_thunderbird'),
+        K.lCadence4('Living Storm', 'sb_thunderbird', .55),
+      ],
+      t5: [
+        K.capKeep('Stormseed', 'sb_thunderbird', 'sbcSeed', () => ({ ab: 'sb_thunderbird', by: { dur: 1.5 } }), () => `Arc Bridge lasts +1.5s longer and plants a crackling Stormseed.`),
+        K.capRelay('Tempest Caller', 'sb_thunderbird'),
+      ],
+    },
+    {
+      spell: 'sb_stormtotem', arch: 'Copper-Rodder', blurb: 'Spiked Foe · 4s Arcs · Single-Anchor', hue: '#ffd870',
+      pitch: 'Drives a copper rod into a foe that calls lightning onto it every second for 4s, arcing out. Build into boss-melting spikes or relentless stormchains.',
+      t1: [
+        K.cShred('Wardsplitter Bolts', 8),
+        K.cTempo('Ground Current', .05),
+        K.cCost('Copper Crown', 'sb_stormtotem', .12),
+      ],
+      t2: [
+        K.fExtended('Long Rod', 'sb_stormtotem', 'dur', 1, n => `Lightning Rod strikes +${n}s longer`),
+        K.fQuickTrim('Short Spike', 'sb_stormtotem', 'dur', 'Rod lasts 1s shorter'),
+      ],
+      t3: [
+        K.pSplash('Ground Strike', 'sb_stormtotem', '#ffd870', { shred: 2 }),
+        K.pSoak('Storm-Conductor', 'sb_stormtotem'),
+        K.pBurn('Searing Copper', 'sb_stormtotem'),
+      ],
+      t4: [
+        K.lVentCond('Wet Rod', 'sb_stormtotem', 'wet', 'wet'),
+        K.lCadenceCond('Stormcaller Beat', 'sb_stormtotem', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capBoss('Thunder Spike', 'sb_stormtotem'),
+        K.capDelay('Copper Shatter', 'sb_stormtotem', '#ffd870', { shred: 4, stun: .8 }),
+      ],
+    },
+  ]);
+
+  // 6. EARTHBINDER (earth · Earthsong)
+  K.applyForceSlot('stormborn', 'earth', 'sb_earthbinder', [
+    'Heavy Tread','Deep Fissures','Second Tremor','Earthen Totems','Shake Loose','Rattled',
+    'Tremor','Mud and Rain','Rolling Earth','Mountain','Riftmaker','Thunderstomp',
+    'Ground Gives Way','Widening Earth','Rift Rhythm','Storm Mire','Stone Remembers','Drumming Feet',
+    'Deep Rift',
+  ], [
+    {
+      spell: 'sb_stonetotem', arch: 'Totem-Shaper', blurb: '6s Stone Totem · 40% Slow · Pulse', hue: '#d0b080',
+      pitch: 'Plants a stone totem for 6s that batters and slows nearby ground foes every second. Build into echoing mountains or soaking storm-mire locks.',
+      t1: [
+        K.cKeep('Deep Fissures', 'Control', 'sbFissT', () => `Earth fissures hold ground foes longer.`),
+        K.cKeep('Loose Earth', 'Control', 'sboLoose', () => `Basic slams churn the road underfoot.`),
+        K.cCost('Stone Remembers', 'sb_stonetotem', .12),
+      ],
+      t2: [
+        K.fExtended('Earthen Totems', 'sb_stonetotem', 'dur', 1.2, n => `Stone Totem stands +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Cairn', 'sb_stonetotem', 'dur', 'Totem lasts 1s shorter'),
+      ],
+      t3: [
+        K.pSoak('Mud and Rain', 'sb_stonetotem'),
+        K.pRoot('Storm Mire', 'sb_stonetotem'),
+        K.pExpose('Rattled', 'sb_stonetotem'),
+      ],
+      t4: [
+        K.lVentCond('Mired Crush', 'sb_stonetotem', 'slowed', 'slowed'),
+        K.lCadenceCond('Drumming Feet', 'sb_stonetotem', isChill, 'slowed', .5),
+      ],
+      t5: [
+        K.capKeep("Mountain's Echo", 'sb_stonetotem', 'sbcEcho', () => ({ ab: 'sb_stonetotem', by: { dur: 1.5 } }), () => `Stone Totem lasts +1.5s longer with Mountain's Echo.`),
+        K.capDelay('Rolling Earth', 'sb_stonetotem', '#d0b080', { ground: true, shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'sb_fissure', arch: 'Wall-Quaker', blurb: 'Wall & Stone Burst · Stun · Combo', hue: '#c09868',
+      pitch: 'Detonates every wall and standing stone within 2.2 cells to stun nearby ground foes. Build into Great Stomp chains or rapid tremor shakes.',
+      t1: [
+        K.cKeep('Heavy Stomp', 'Control', 'sboHeavy', () => `Heavy stomps shake ground armour loose.`),
+        K.cSplash('Widening Earth', .18),
+        K.cKillMana('Quake Reclaim', 'sb_fissure', 14),
+      ],
+      t2: [
+        K.fExtended('Thunderstomp', 'sb_fissure', 'stun', .35, n => `Stonewake stuns +${(.35 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Tremor', 'sb_fissure', { r: .35 }),
+      ],
+      t3: [
+        K.pSplash('Second Tremor', 'sb_fissure', '#c09868', { ground: true, shred: 3 }),
+        K.pPush('Shake Loose', 'sb_fissure'),
+        K.pSoak('Wet Fault', 'sb_fissure'),
+      ],
+      t4: [
+        K.lVentCond('Stunned Fault', 'sb_fissure', 'stunned', 'stunned'),
+        K.lCadenceCond('Rift Rhythm', 'sb_fissure', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capKeep('Great Stomp', 'sb_fissure', 'ap_stormborn.earth.Great Stomp', () => ({ ab: 'sb_fissure', pen: .55 }), () => `Stonewake ignores 55% armour with a Great Stomp.`),
+        K.capKeep('Riftmaker', 'sb_fissure', 'sbRift', () => ({ ab: 'sb_fissure', vs: ['big', .55] }), () => `Stonewake tears the road as Riftmaker, crushing bosses.`),
+      ],
+    },
+    {
+      spell: 'sb_herd', arch: 'Sinkhole-Mire', blurb: 'Pit Trap · 1.2s Stun + Wet · Chokepoint', hue: '#989078',
+      pitch: 'Opens a 3s pit in the road that drops stepping ground foes for a 1.2s stun and soak. Build into deep rifts or relentless trap cycling.',
+      t1: [
+        K.cShred('Heavy Tread', 8),
+        K.cRamp('Mountain', .06),
+        K.cKillMana('Mire Reclaim', 'sb_herd', 15),
+      ],
+      t2: [
+        K.fExtended('Deep Rift', 'sb_herd', 'dur', .9, n => `Sinkhole stays open +${(.9 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Shallow Pit', 'sb_herd', 'dur', 'Pit lasts 1s shorter'),
+      ],
+      t3: [
+        K.pSoak('Flooded Pit', 'sb_herd'),
+        K.pRoot('Ground Gives Way', 'sb_herd'),
+        K.pExpose('Trapped Prey', 'sb_herd'),
+      ],
+      t4: [
+        K.lBareBurst('Cracked Rim', 'sb_herd', '#989078'),
+        K.lCadence4('Earthsong Beat', 'sb_herd', .55),
+      ],
+      t5: [
+        K.capBoss('Abyssal Mire', 'sb_herd'),
+        K.capDelay('Pit Collapse', 'sb_herd', '#989078', { ground: true, shred: 4, stun: .85 }),
+      ],
+    },
+  ]);
+
+  // 7. CLOUDDANCER (cannon · Skydance)
+  K.applyForceSlot('stormborn', 'cannon', 'sb_clouddancer', [
+    'Wide Clouds','Long Clouds','Far Dance','Sky Strike','Gathering Cloud','Heavy Rain',
+    'Rolling Clouds','Static Clouds','Storm Dance','Cloudburst','Sky Lattice','Hail of Lightning',
+    'Brooding Sky','Many Skies','Breaking Sky','Landing Thunder','Thunder Answers','Rain Returns',
+    'Drenching Pour','Rainmaker',
+  ], [
+    {
+      spell: 'sb_thunderhead', arch: 'Cloud-Herder', blurb: '5s Storm Cloud · Wet · 0.5s Bolts', hue: '#88c8ff',
+      pitch: 'Hangs a 5s storm cloud that wets foes beneath it and strikes one every 0.5s. Build into Storm Front coverage or brooding wet combos.',
+      t1: [
+        K.cKeep('Long Clouds', 'Spell', 'sbCloudT', () => `Storm clouds linger longer overhead.`),
+        K.cKeep('Brooding Sky', 'Damage', 'sbfBrood', () => `Basic arcs build harder under storm clouds.`),
+        K.cCost('Gathering Cloud', 'sb_thunderhead', .12),
+      ],
+      t2: [
+        K.fExtended('Rolling Clouds', 'sb_thunderhead', 'dur', 1.2, n => `Thunderhead hovers +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Passing Cloud', 'sb_thunderhead', 'dur', 'Cloud lasts 1s shorter'),
+      ],
+      t3: [
+        K.pAir('Sky Strike', 'sb_thunderhead'),
+        K.pSoak('Heavy Rain', 'sb_thunderhead'),
+        K.pBounce('Sky Lattice', 'sb_thunderhead', '#88c8ff'),
+      ],
+      t4: [
+        K.lVentCond('Static Clouds', 'sb_thunderhead', 'wet', 'wet'),
+        K.lCadenceCond('Rain Returns', 'sb_thunderhead', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capKeep('Storm Front', 'sb_thunderhead', 'ap_stormborn.cannon.Storm Front', () => ({ ab: 'sb_thunderhead', by: { dur: 1.5 } }), () => `Thunderhead expands into a Storm Front lasting +1.5s longer.`),
+        K.capKeep('Forked Strike', 'sb_thunderhead', 'ap_stormborn.cannon.Forked Strike', () => ({ ab: 'sb_thunderhead', pen: .55 }), () => `Thunderhead ignores 55% armour with Forked Strikes.`),
+      ],
+    },
+    {
+      spell: 'sb_downpour', arch: 'Rain-Dancer', blurb: 'Full-Reach Soak · Slow · Lightning Beats', hue: '#70b4f0',
+      pitch: 'Performs 4 full-reach rain-dance beats that soak, slow, zap, and build Storm across every foe in reach. Build into lifted dances or mana-feeding rainmakers.',
+      t1: [
+        K.cKeep('Lifted Dance', 'Range', 'ap_stormborn.cannon.Lifted Dance', () => `Extends dance reach across wider skies.`),
+        K.cRange('Far Dance', .35),
+        K.cAllyMana('Rainmaker', 'sb_downpour', 10),
+      ],
+      t2: [
+        K.fExtended('Many Skies', 'sb_downpour', 'n', 1, n => `Adds +${n} extra rain-dance beat per cast`),
+        K.fQuickLight('Short Beat', 'sb_downpour'),
+      ],
+      t3: [
+        K.pSoak('Drenching Pour', 'sb_downpour'),
+        K.pChill('Hail of Lightning', 'sb_downpour'),
+        K.pExpose('Wide Clouds', 'sb_downpour'),
+      ],
+      t4: [
+        K.lOvercharge('Cloudburst', 'sb_downpour'),
+        K.lCadence4('Storm Dance', 'sb_downpour', .55),
+      ],
+      t5: [
+        K.capKeep('Thunder Dance', 'sb_downpour', 'sboTDance', () => ({ ab: 'sb_downpour', by: { n: 2 } }), () => `Rain Dance adds +2 beats and strikes in a Thunder Dance.`),
+        K.capRelay('Monsoon Rhythm', 'sb_downpour'),
+      ],
+    },
+    {
+      spell: 'sb_stormdance', arch: 'Skyleap-Striker', blurb: 'Heavy Bolt · 1.4-Cell Blast · Wet+Stun', hue: '#ffe078',
+      pitch: 'Drops a massive lightning impact that stuns, splashes 1.4 cells, and soaks all foes. Build into thunder-answering kills or boss-melting strikes.',
+      t1: [
+        K.cRamp('Breaking Sky', .06),
+        K.cShred('Landing Thunder', 8),
+        K.cKillMana('Sky Reclaim', 'sb_stormdance', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Thunder Answers', 'sb_stormdance'),
+        K.fQuickShort('Quick Leap', 'sb_stormdance', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Sky-Drop', 'sb_stormdance'),
+        K.pSplash('Bolt Shockwave', 'sb_stormdance', '#ffe078', { shred: 3 }),
+        K.pSoak('Storm-Soak', 'sb_stormdance'),
+      ],
+      t4: [
+        K.lVentCond('Soaked Impact', 'sb_stormdance', 'wet', 'wet'),
+        K.lCadenceCond('Skydance Rhythm', 'sb_stormdance', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capBoss('Bolt of Heaven', 'sb_stormdance'),
+        K.capReset('Stormfall Reset', 'sb_stormdance', 'low', 'foes below half health'),
+      ],
+    },
+  ]);
+
+  // 8. SKYHUNTER (venom · Skyhunting)
+  K.applyForceSlot('stormborn', 'venom', 'sb_skyhunter', [
+    'Downwind Haul','Long Cord','Quick Cast','Sky Lore','Charged Harpoons','Drenching Barbs',
+    'Heavy Air','Many Cords','Pinned to Earth','Storm-Cord','Fallen Sky','Twin Harpoon',
+    'Master of the Sky',
+    'stormborn:arrow:Sky-Eyes','stormborn:arrow:Featherfall','stormborn:arrow:Skyrend',
+  ], [
+    {
+      spell: 'sb_tether', arch: 'Flock-Tetherer', blurb: 'Pull 3 Flyers · Wet · Grounded', hue: '#88d8e8',
+      pitch: 'Hauls up to 3 flyers down to earth, soaking them so every ground unit can shred them. Build into Harpoon Volleys or rapid flock tethering.',
+      t1: [
+        K.cKeep('Long Cord', 'Range', 'sbs_long', () => `Tether cords reach farther across the sky.`),
+        K.cKeep('Charged Harpoons', 'Damage', 'sbs_static', () => `Basic harpoons crackle with static charge.`),
+        K.cKillMana('Downwind Haul', 'sb_tether', 14),
+      ],
+      t2: [
+        K.fExtended('Many Cords', 'sb_tether', 'n', 1, n => `Pulls down +${n} extra flyer per cast`),
+        K.fQuickShort('Quick Cast', 'sb_tether', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Sky Lore', 'sb_tether'),
+        K.pSoak('Drenching Barbs', 'sb_tether'),
+        K.pExpose('Heavy Air', 'sb_tether'),
+      ],
+      t4: [
+        K.lVentCond('Grounded Prey', 'sb_tether', 'flyer', 'flying'),
+        K.lCadenceCond('Storm-Cord Beat', 'sb_tether', isFly, 'flying or grounded', .5),
+      ],
+      t5: [
+        K.capKeep('Harpoon Volley', 'sb_tether', 'ap_stormborn.venom.Harpoon Volley', () => ({ ab: 'sb_tether', by: { n: 2 } }), () => `Storm Tether fires a Harpoon Volley catching +2 extra flyers.`),
+        K.capReset('Fallen Sky', 'sb_tether', 'flyer', 'flying foes'),
+      ],
+    },
+    {
+      spell: 'sb_downdraft', arch: 'Stake-Trapper', blurb: '4s Ground Stake · Leash · Low Cost', hue: '#a0c8d8',
+      pitch: 'Harpoons a flyer and stakes it to the earth for 4s so it cannot escape. Build into barbed attrition or rapid solo sky-hunting.',
+      t1: [
+        K.cKeep('Barbed Heads', 'Damage', 'sboBarb', () => `Barbed harpoons tear into fleeing targets.`),
+        K.cKeep('First Harpoon', 'Damage', 'ap_stormborn.venom.First Harpoon', () => `Opening harpoon lands with savage precision.`),
+        K.cCost('Slack Cord', 'sb_downdraft', .12),
+      ],
+      t2: [
+        K.fExtended('Pinned to Earth', 'sb_downdraft', 'dur', 1.1, n => `Stakes the flyer +${(1.1 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Short Stake', 'sb_downdraft', 'dur', 'Stake lasts 1s shorter'),
+      ],
+      t3: [
+        K.pBleed('Tearing Barbs', 'sb_downdraft'),
+        K.pSoak('Wet Stake', 'sb_downdraft'),
+        K.pBounce('Twin Harpoon', 'sb_downdraft', '#a0c8d8'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Stake', 'sb_downdraft'),
+        K.lCadence4('Hunter Cadence', 'sb_downdraft', .55),
+      ],
+      t5: [
+        K.capKeep('Lone Wolf', 'sb_downdraft', 'ap_stormborn.venom.Lone Wolf', () => ({ ab: 'sb_downdraft', pen: .6 }), () => `Ground Stake ignores 60% armour with Lone Wolf focus.`),
+        K.capBoss('Iron Stake', 'sb_downdraft'),
+      ],
+    },
+    {
+      spell: 'sb_skyfall', arch: 'Skyfall-Slammer', blurb: 'Flyer Slam · 1s Stun · Chain Drop', hue: '#70e0ff',
+      pitch: 'Harpoons a flyer and slams it hard into the road, stunning and grounding it. Build into master-of-the-sky shocks or boss-air slaying.',
+      t1: [
+        K.cRange('Sky-Watch', .35),
+        K.cShred('Storm-Barbs', 8),
+        K.cKillMana('Skyfall Reclaim', 'sb_skyfall', 15),
+      ],
+      t2: [
+        K.fExtended('Chain Drop', 'sb_skyfall', 'jumps', 1, n => `Harpoon jumps to +${n} extra flyer`),
+        K.fQuickLight('Quick Slam', 'sb_skyfall'),
+      ],
+      t3: [
+        K.pAir('Master of the Sky', 'sb_skyfall'),
+        K.pSplash('Crater Slam', 'sb_skyfall', '#70e0ff', { shred: 3 }),
+        K.pSoak('Squall Slam', 'sb_skyfall'),
+      ],
+      t4: [
+        K.lVentCond('Stunned Slam', 'sb_skyfall', 'stunned', 'stunned'),
+        K.lCadenceCond('Cord Cadence', 'sb_skyfall', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capDelay('Sky-Crash', 'sb_skyfall', '#70e0ff', { shred: 4, stun: .8 }),
+        K.capBoss('Wyrm-Slayer', 'sb_skyfall'),
+      ],
+    },
+  ]);
+
+  // 9. HERO: TARKA STORMBROW, THE STORM CALLER (sb_caller · The Gathering Sky)
+  const P_TARKA = [
+    'Fierce Spirits','Swift Spirits','Tall Totem','Spirit Spring','Mark of the Ancestors','Howling Wind',
+    'Ancestral Sight','Storm Feathers','Sky-Piercer','Mending Howl','Offering Bowl','Elder Spirits',
+    'One Voice','Thunder Totem','Heavy Clouds','Crown of Rain','Rain on Rain','Drum Circle',
+    'Long Roll','Drenching Storm','Drum of the Host','Two Tomorrows','Eye of the Gathering','Storm Caller',
+    'Tomorrow','Drum in the Rain','Gusting Staff','Rainwell',
+  ];
+  K.applyHero('sb_caller', P_TARKA, [
+    {
+      spell: 'ch_gather', arch: 'Tempest-Caller', blurb: 'Double-Strike Zone · 6s Wet · Storm Jump', hue: '#80c8ff',
+      pitch: 'Calls twin lightning strikes across a zone, soaking every foe for 6s and surging The Storm. Build into Crown of Thunder or endless Rainwell tempo.',
+      t1: [
+        K.cKeep('Heavy Clouds', 'Damage', 'sbfCloud', () => `Storm clouds gather thicker on every cast.`),
+        K.cKeep('Gusting Staff', 'Control', 'sbfGust', () => `Staff strikes carry gale force cleanly.`),
+        K.cKillMana('Rainwell', 'ch_gather', 16),
+      ],
+      t2: [
+        K.fExtended('Drenching Storm', 'ch_gather', 'area', .3, n => `Strikes +${(.3 * n).toFixed(2)} cells wider area`),
+        K.fQuickLight('Swift Spirits', 'ch_gather'),
+      ],
+      t3: [
+        K.pAir('Sky-Piercer', 'ch_gather'),
+        K.pSoak('Rain on Rain', 'ch_gather'),
+        K.pAlly('Spirit Spring', 'ch_gather'),
+      ],
+      t4: [
+        K.lVentCond('Wet Strike', 'ch_gather', 'wet', 'wet'),
+        K.lCadenceCond('Crown of Rain', 'ch_gather', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capKeep('Crown of Thunder', 'ch_gather', 'sboCrown', () => ({ ab: 'ch_gather', pen: .6 }), () => `Gather the Storm ignores 60% armour beneath the Crown of Thunder.`),
+        K.capKeep("Crown's Due", 'ch_gather', 'sboWell', () => ({ ab: 'ch_gather', ally: 22 }), () => `Gather the Storm claims Crown's Due, surging +22 mana to nearby allies.`),
+      ],
+    },
+    {
+      spell: 'ch_eyestorm', arch: 'Storm-Drummer', blurb: '6 Forking Beats · Gate Guard · Storm Build', hue: '#ffd878',
+      pitch: 'Beats 6 forking thunderbolts onto the foe nearest the gate, building Storm power each beat. Build into rolling drum chains or mana-rich drum circles.',
+      t1: [
+        K.cKeep('Rolling Drums', 'Damage', 'sboDrums', () => `Each drumbeat builds heavier tempo.`),
+        K.cRange('Tall Totem', .35),
+        K.cCost('Offering Bowl', 'ch_eyestorm', .12),
+      ],
+      t2: [
+        K.fExtended('Long Roll', 'ch_eyestorm', 'n', 2, n => `Strikes +${2 * n} extra forking drumbeats`),
+        K.fQuickShort('Quick Beat', 'ch_eyestorm', { r: .35 }),
+      ],
+      t3: [
+        K.pBounce('Drum of the Host', 'ch_eyestorm', '#ffd878'),
+        K.pSoak('Drum in the Rain', 'ch_eyestorm'),
+        K.pExpose('Mark of the Ancestors', 'ch_eyestorm'),
+      ],
+      t4: [
+        K.lOvercharge('Thunder Totem', 'ch_eyestorm'),
+        K.lCadence4('Drum Circle', 'ch_eyestorm', .55),
+      ],
+      t5: [
+        K.capDelay('Eye of the Gathering', 'ch_eyestorm', '#ffd878', { shred: 4, stun: .8 }),
+        K.capReset('Fierce Spirits', 'ch_eyestorm', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'ch_stormcall', arch: 'Gale-Sovereign', blurb: '4s Full-Reach Wind · Pushback · Wave Hold', hue: '#a0e8ff',
+      pitch: 'Unleashes 4s of storm-wind across Tarka’s full reach, battering and pushing every foe back. Build into Two Tomorrows or relentless storm calls.',
+      t1: [
+        K.cRamp('Elder Spirits', .06),
+        K.cShred('Storm Feathers', 8),
+        K.cAllyMana('One Voice', 'ch_stormcall', 12),
+      ],
+      t2: [
+        K.fExtended('Tomorrow', 'ch_stormcall', 'dur', 1, n => `Tomorrow's Storm blows +${n}s longer`),
+        K.fQuickTrim('Passing Gale', 'ch_stormcall', 'dur', 'Storm lasts 1s shorter'),
+      ],
+      t3: [
+        K.pPush('Howling Wind', 'ch_stormcall'),
+        K.pAir('Grounded Skies', 'ch_stormcall'),
+        K.pSoak('Storm-Pour', 'ch_stormcall'),
+      ],
+      t4: [
+        K.lVentCond('Soaked Gale', 'ch_stormcall', 'wet', 'wet'),
+        K.lCadenceCond('Ancestral Sight', 'ch_stormcall', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capKeep('Two Tomorrows', 'ch_stormcall', 'sbcTwoDays', () => ({ ab: 'ch_stormcall', by: { dur: 1.4 } }), () => `Tomorrow's Storm echoes into Two Tomorrows (+1.4s duration).`),
+        K.capBoss('Storm Caller', 'ch_stormcall'),
+      ],
+    },
+  ]);
+
+  // 10. HERO: ELDER OSHANA, THE WINDSPEAKER (sb_wind · The Four Winds)
+  const P_OSHANA = [
+    'Rain in the Wind','Feather-Cut','Wide Funnel','Road','Wide Gale','Biting Gale',
+    'Feather Gift','Long Road Back','Hard Landing','Wind at Her Back','Twin Gale','Whirling Steps',
+    'Returning Breath','Rising Air',
+    'stormborn:arrow:Driving Wind','stormborn:arrow:Hurricane Volley','stormborn:arrow:Riding the Gale',
+  ];
+  K.applyHero('sb_wind', P_OSHANA, [
+    {
+      spell: 'ch_cyclone', arch: 'Cyclone-Weaver', blurb: 'Drifting Funnel · Carries Foes · 4s Sweeper', hue: '#88e8e0',
+      pitch: 'Sends a drifting cyclone up the road for 4s that lifts and carries ground foes backward. Build into Twin Gales or rain-soaked windstorms.',
+      t1: [
+        K.cKeep('Rain in the Wind', 'Control', 'sbfRainWind', () => `Wind casts soak foes along the funnel.`),
+        K.cKeep('Feather-Cut', 'Damage', 'sbfFeather', () => `Basic wind blades slice sharper on moving foes.`),
+        K.cKillMana('Returning Breath', 'ch_cyclone', 16),
+      ],
+      t2: [
+        K.fExtended('Wide Funnel', 'ch_cyclone', 'area', .3, n => `Cyclone sweeps +${(.3 * n).toFixed(2)} cells wider`),
+        K.fQuickLight('Whirling Steps', 'ch_cyclone'),
+      ],
+      t3: [
+        K.pAir('Rising Air', 'ch_cyclone'),
+        K.pSoak('Wet Funnel', 'ch_cyclone'),
+        K.pChill('Biting Gale', 'ch_cyclone'),
+      ],
+      t4: [
+        K.lVentCond('Wet Cyclone', 'ch_cyclone', 'wet', 'wet'),
+        K.lCadenceCond('Wind Rhythm', 'ch_cyclone', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capKeep('Twin Gale', 'ch_cyclone', 'sbcTwinGale', () => ({ ab: 'ch_cyclone', pen: .55 }), () => `Cyclone ignores 55% armour and splits into a Twin Gale.`),
+        K.capDelay('Hard Landing', 'ch_cyclone', '#88e8e0', { ground: true, shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'ch_galewall', arch: 'Wall-Slammer', blurb: '92° Gale Cone · Wall Slam · Stun', hue: '#70d8f0',
+      pitch: 'Blasts a wide gale cone that slams ground foes into walls, units, or the road edge. Build into Road’s End slams or ally-speeding feather gifts.',
+      t1: [
+        K.cKeep('Feather Gift', 'Support', 'sbfGift', () => `Winds uplift nearby Stormborn allies.`),
+        K.cShred('Shearing Wind', 8),
+        K.cCost('Light Gust', 'ch_galewall', .12),
+      ],
+      t2: [
+        K.fExtended('Wide Gale', 'ch_galewall', 'half', .15, n => `Gale cone widens to sweep more foes into walls`),
+        K.fQuickShort('Sharp Cone', 'ch_galewall', { r: .35 }),
+      ],
+      t3: [
+        K.pPush('Wall-Breaker', 'ch_galewall'),
+        K.pSplash('Stoneward Impact', 'ch_galewall', '#70d8f0', { ground: true, shred: 3 }),
+        K.pExpose('Wind-Pinned', 'ch_galewall'),
+      ],
+      t4: [
+        K.lBareBurst('Shattered Guard', 'ch_galewall', '#70d8f0'),
+        K.lCadence4('Gale Cadence', 'ch_galewall', .55),
+      ],
+      t5: [
+        K.capKeep("Road's End", 'ch_galewall', 'sbcRoadEnd', () => ({ ab: 'ch_galewall', vs: ['big', .55] }), () => `Stoneward Gale crushes foes at Road's End (+55% vs bosses).`),
+        K.capBoss('Crushing Gust', 'ch_galewall'),
+      ],
+    },
+    {
+      spell: 'ch_updraft', arch: 'Road-Turner', blurb: '2.5s Reverse March · Detonation · Control', hue: '#b0f0ff',
+      pitch: 'Forces foes in reach to march backward for 2.5s before slamming them with gale damage. Build into long-road reversals or ally haste relays.',
+      t1: [
+        K.cKeep('Wind at Her Back', 'Damage', 'sbfTail', () => `Tailwinds speed Oshana's basic strikes.`),
+        K.cRange('Long Horizon', .35),
+        K.cAllyMana('Four Winds Gift', 'ch_updraft', 12),
+      ],
+      t2: [
+        K.fExtended('Long Road Back', 'ch_updraft', 'dur', .6, n => `Foes march backward +${(.6 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Short Turn', 'ch_updraft', 'dur', 'Reverse lasts 0.6s shorter'),
+      ],
+      t3: [
+        K.pSoak('Storm-Turn', 'ch_updraft'),
+        K.pChill('Cold Headwind', 'ch_updraft'),
+        K.pExpose('Exposed Retreat', 'ch_updraft'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Reversal', 'ch_updraft'),
+        K.lCadence4('Four Winds Rhythm', 'ch_updraft', .55),
+      ],
+      t5: [
+        K.capDelay('Road Collapse', 'ch_updraft', '#b0f0ff', { shred: 4, stun: .85 }),
+        K.capRelay('Breath of Four Winds', 'ch_updraft'),
+      ],
+    },
+  ]);
+
+  // 11. HERO: HURI WOLFSONG, THE BEASTCALLER (sb_beast · Pack and Sky)
+  const P_HURI = [
+    'Old Calls','Keen Nose','Long Hunt','Wolf Den','Heel Biters','Pack Hunger',
+    'Thunder on the Prey','Stormcarrier','Blood Trail','Spirit Run','Beastcaller','Pack Pace',
+    'stormborn:glaive:Spirit Pack','stormborn:glaive:Moonfang Pounce','stormborn:glaive:Wolf at the Throat',
+    'stormborn:glaive:Stormspear','stormborn:venom:Sky Lore',
+  ];
+  K.applyHero('sb_beast', P_HURI, [
+    {
+      spell: 'ch_spirithunt', arch: 'Pack-Matriarch', blurb: 'Thunderbird + 4 Wolves · 10s Summons', hue: '#a4d8ff',
+      pitch: 'Calls her thunderbird and four spirit wolves for 10s to hunt the toughest foes. Build into Beastcaller pack fury or rapid spirit runs.',
+      t1: [
+        K.cKeep('Old Calls', 'Spell', 'sbfOldCalls', () => `Ancient calls hasten pack summons cleanly.`),
+        K.cKeep('Keen Nose', 'Damage', 'sbfNose', () => `Pack tracks weakened prey harder.`),
+        K.cKillMana('Pack Hunger', 'ch_spirithunt', 16),
+      ],
+      t2: [
+        K.fExtended('Long Hunt', 'ch_spirithunt', 'area', .3, n => `Pack hunts across +${(.3 * n).toFixed(2)} cells wider ground`),
+        K.fQuickLight('Pack Pace', 'ch_spirithunt'),
+      ],
+      t3: [
+        K.pSoak('Storm-Pack', 'ch_spirithunt'),
+        K.pBleed('Heel Biters', 'ch_spirithunt'),
+        K.pExpose('Wolf Den', 'ch_spirithunt'),
+      ],
+      t4: [
+        K.lVentCond('Wet Prey', 'ch_spirithunt', 'wet', 'wet'),
+        K.lCadenceCond('Spirit Run', 'ch_spirithunt', isWet, 'wet', .5),
+      ],
+      t5: [
+        K.capKeep('Beastcaller', 'ch_spirithunt', 'sbcBeast', () => ({ ab: 'ch_spirithunt', pen: .55 }), () => `Spirit Hunt ignores 55% armour with full Beastcaller command.`),
+        K.capKeep('Blood Trail', 'ch_spirithunt', 'sbcTrail', () => ({ ab: 'ch_spirithunt', vs: ['low', .7] }), () => `Spirit Hunt follows the Blood Trail (+70% vs wounded foes).`),
+      ],
+    },
+    {
+      spell: 'ch_runwolves', arch: 'Wolfsong-Alpha', blurb: '1s Stun + Wet · Wolf Rush · Pack Combo', hue: '#88c0f0',
+      pitch: 'Drags down a target with stun and soak, then sends spirit wolves and nearby hounds rushing in. Build into pack-wide takedowns or relentless wolf rushes.',
+      t1: [
+        K.cKeep('Long Stride', 'Control', 'sbfLongHunt', () => `Wolves chase further along the road.`),
+        K.cShred('Fang Shred', 8),
+        K.cCost('Howl Echo', 'ch_runwolves', .12),
+      ],
+      t2: [
+        K.fExtended('Larger Pack', 'ch_runwolves', 'n', 1, n => `Sends +${n} extra spirit wolf into the rush`),
+        K.fQuickShort('Quick Howl', 'ch_runwolves', { r: .35 }),
+      ],
+      t3: [
+        K.pRoot('Pinned Throat', 'ch_runwolves'),
+        K.pSoak('Rain Howl', 'ch_runwolves'),
+        K.pSplash('Pack Maul', 'ch_runwolves', '#88c0f0', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lVentCond('Stunned Maul', 'ch_runwolves', 'stunned', 'stunned'),
+        K.lCadenceCond('Pack Cadence', 'ch_runwolves', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capBoss('Alpha Takedown', 'ch_runwolves'),
+        K.capReset('Endless Howl', 'ch_runwolves', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'ch_thunderdive', arch: 'Sky-Raptor', blurb: '1.5-Cell Carry Back · Stun · Thunder Drop', hue: '#ffe080',
+      pitch: 'Sends the thunderbird to snatch a foe 1.5 cells back up the road and drop it in thunder. Build into Stormcarrier dives or sky-clearing talons.',
+      t1: [
+        K.cRange('Raptor Sight', .35),
+        K.cTempo('Swift Wings', .05),
+        K.cKillMana('Sky Spoils', 'ch_thunderdive', 16),
+      ],
+      t2: [
+        K.fExtended('Far Carry', 'ch_thunderdive', 'carry', .5, n => `Thunderbird carries prey +${(.5 * n).toFixed(1)} cells farther back`),
+        K.fQuickLight('Quick Swoop', 'ch_thunderdive'),
+      ],
+      t3: [
+        K.pAir('Sky-Talons', 'ch_thunderdive'),
+        K.pSplash('Thunder on the Prey', 'ch_thunderdive', '#ffe080', { shred: 3 }),
+        K.pSoak('Storm-Talon', 'ch_thunderdive'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Dive', 'ch_thunderdive'),
+        K.lCadence4('Talon Rhythm', 'ch_thunderdive', .55),
+      ],
+      t5: [
+        K.capKeep('Stormcarrier', 'ch_thunderdive', 'sbcCarry', () => ({ ab: 'ch_thunderdive', by: { stun: .6 } }), () => `Thunderbird's Talons stuns +0.6s longer as Stormcarrier.`),
+        K.capDelay('Thunder Drop', 'ch_thunderdive', '#ffe080', { shred: 4, stun: .8 }),
+      ],
+    },
+  ]);
+
+  if (typeof FORCES !== 'undefined' && FORCES.stormborn && typeof CHAMPS !== 'undefined' && CHAMPS.sb_caller) {
+    FORCES.stormborn.talents.holy = CHAMPS.sb_caller.tree;
+  }
+})();
+
+/* ================= THE WARDBOUND: 33 BESPOKE TRADEOFF FORGE TRACKS (8 UNITS + 3 HEROES) ================= */
+(function () {
+  if (typeof window === 'undefined' || !window.BESPOKE_KIT) return;
+  const K = window.BESPOKE_KIT;
+  const isRoot = c => c.rootT > 0;
+  const isMark = c => (c.wbMarks || 0) > 0 || c.markT > 0;
+  const isBurn = c => c.burnT > 0;
+  const isStun = c => c.stunT > 0;
+  const isSlow = c => c.slowT > 0 || c.chillT > 0;
+
+  // 1. OATHBOUND (glaive · Oathkeeping)
+  K.applyForceSlot('wardbound', 'glaive', 'wb_oathbound', [
+    'Avenging Oath','Deep Carving','Oathbreaker','Oathsworn Cut','Sword and Stone','Oath Kept',
+    'Unbroken Line','Hold Fast','Bright Wards','Oath of Iron','Linebreaker','Oath Fulfilled',
+    'Oathfire','Shared Oath',
+    'wardbound:earth:Broad Shield','wardbound:earth:Wall of Shields',
+  ], [
+    {
+      spell: 'wb_swordplant', arch: 'Oath-Pinner', blurb: '1.3-Cell Ground Root · Heavy Thrust', hue: '#d8c088',
+      pitch: 'Drives the greatsword into the road, damaging and rooting every ground foe nearby. Build into Oath of Iron lockdown or rapid pinning thrusts.',
+      t1: [
+        K.cKeep('Deep Carving', 'Damage', 'wbwCarve', () => `Basic greatsword blows carve deeper rune marks.`),
+        K.cKeep('Oathsworn Cut', 'Control', 'wbwOathSlow', () => `Greatsword strikes slow marked foes cleanly.`),
+        K.cKillMana('Oath Kept', 'wb_swordplant', 14),
+      ],
+      t2: [
+        K.fExtended('Hold the Road', 'wb_swordplant', 'root', .45, n => `Roots ground foes +${(.45 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Quick Plant', 'wb_swordplant', { r: .35 }),
+      ],
+      t3: [
+        K.pRoot('Sword and Stone', 'wb_swordplant'),
+        K.pBurn('Oathfire', 'wb_swordplant'),
+        K.pExpose('Oathbreaker', 'wb_swordplant'),
+      ],
+      t4: [
+        K.lVentCond('Rooted Verdict', 'wb_swordplant', 'rooted', 'rooted'),
+        K.lCadenceCond('Unbroken Line', 'wb_swordplant', isRoot, 'rooted', .5),
+      ],
+      t5: [
+        K.capKeep('Oath of Iron', 'wb_swordplant', 'wbOathIron', () => ({ ab: 'wb_swordplant', pen: .6 }), () => `Oathbreaker Thrust ignores 60% armour with the Oath of Iron.`),
+        K.capDelay('Linebreaker', 'wb_swordplant', '#d8c088', { ground: true, shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'wb_wardflare', arch: 'Rune-Cleaver', blurb: '1.7-Cell Spin · Armour Shred · Root Payoff', hue: '#e8d098',
+      pitch: 'Spins the greatsword through a wide 1.7-cell circle for heavy damage, stripping 4 armour and hitting rooted foes even harder. Build into devastating cleaves.',
+      t1: [
+        K.cKeep('Sweeping Cut', 'Damage', 'wboSweep', () => `Basic swings cleave wider across nearby ground foes.`),
+        K.cKeep('Fresh Steel', 'Damage', 'ap_wardbound.glaive.Fresh Steel', () => `Opening strikes land with sharpened edge.`),
+        K.cCost('Shared Oath', 'wb_wardflare', .12),
+      ],
+      t2: [
+        K.fHeavyBoss('Avenging Oath', 'wb_wardflare'),
+        K.fQuickLight('Swift Spin', 'wb_wardflare'),
+      ],
+      t3: [
+        K.pSplash('Bright Wards', 'wb_wardflare', '#e8d098', { ground: true, shred: 3 }),
+        K.pBleed('Rending Sweep', 'wb_wardflare'),
+        K.pPush('Checking Arc', 'wb_wardflare'),
+      ],
+      t4: [
+        K.lBareBurst('Shattered Plate', 'wb_wardflare', '#e8d098'),
+        K.lCadence4('Greatsword Cadence', 'wb_wardflare', .55),
+      ],
+      t5: [
+        K.capKeep('Hold Fast', 'wb_wardflare', 'wboHold', () => ({ ab: 'wb_wardflare', vs: ['big', .55] }), () => `Rune Cleave Holds the Road and hits elites 55% harder.`),
+        K.capReset('Oath Fulfilled', 'wb_wardflare', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'wb_laststand', arch: 'Living-Anchor', blurb: '7.5s Planted Sword · Wound-Immune · Aura', hue: '#f0e0a8',
+      pitch: 'Plants the greatsword to become immune to Wounds while anchoring the line. Build into extended unbreakable vows or mana-pulsing bastions.',
+      t1: [
+        K.cShred('Iron Edge', 8),
+        K.cRamp('Steadfast Grip', .06),
+        K.cAllyMana('Sworn Rally', 'wb_laststand', 12),
+      ],
+      t2: [
+        K.fExtended('Enduring Vow', 'wb_laststand', 'dur', 1.4, n => `Final Oath holds +${(1.4 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Stand', 'wb_laststand', 'dur', 'Oath lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Anchored Ground', 'wb_laststand'),
+        K.pExpose('Defiant Aura', 'wb_laststand'),
+        K.pAlly('Warden Beacon', 'wb_laststand'),
+      ],
+      t4: [
+        K.lOvercharge('Unbroken Stance', 'wb_laststand'),
+        K.lCadence4('Vigil Rhythm', 'wb_laststand', .55),
+      ],
+      t5: [
+        K.capBoss('Unbreakable Bastion', 'wb_laststand'),
+        K.capRelay('Oath Conduit', 'wb_laststand'),
+      ],
+    },
+  ]);
+
+  // 2. MASKED WARDEN (arrow · Wardensight)
+  K.applyForceSlot('wardbound', 'arrow', 'wb_maskedwarden', [
+    'The Long Watch','Masked Sight','Rune-Etched Edge','Branding Edge','Mask','Mark the Fallen',
+    'Branding Rite','Line Cut','Dragging Edge','Caught Again','Glaive of Judgement','Twin Wards',
+    'Lodestar',
+    'wardbound:glaive:Avenging Oath','wardbound:glaive:Bright Wards','wardbound:glaive:Linebreaker',
+  ], [
+    {
+      spell: 'wb_runevolley', arch: 'Ricochet-Warden', blurb: '5 Full-Power Bounces · Multi-Hit', hue: '#b8d0e8',
+      pitch: 'Hurls the great glaive for 5 full-strength ricochets across nearby foes. Build into Endless Ricochet chains or long-reach bouncing glaives.',
+      t1: [
+        K.cKeep('Masked Sight', 'Control', 'wbfDrag', () => `Basic glaive hits drag foes back in stride.`),
+        K.cKeep('Rune-Etched Edge', 'Damage', 'wbgKindle', () => `Glaive strikes kindle rune brands on impact.`),
+        K.cKillMana('Mark the Fallen', 'wb_runevolley', 14),
+      ],
+      t2: [
+        K.fExtended('Long Ricochet', 'wb_runevolley', 'n', 1, n => `Glaive bounces +${n} extra time at full strength`),
+        K.fQuickShort('Quick Fling', 'wb_runevolley', { r: .35 }),
+      ],
+      t3: [
+        K.pAir('Sky-Glaive', 'wb_runevolley'),
+        K.pBounce('Caught Again', 'wb_runevolley', '#b8d0e8'),
+        K.pBurn('Branding Rite', 'wb_runevolley'),
+      ],
+      t4: [
+        K.lOvercharge('Glaive of Judgement', 'wb_runevolley'),
+        K.lCadence4('Warden Cadence', 'wb_runevolley', .55),
+      ],
+      t5: [
+        K.capKeep('Endless Ricochet', 'wb_runevolley', 'ap_wardbound.arrow.Endless Ricochet', () => ({ ab: 'wb_runevolley', by: { n: 2 } }), () => `Ricochet Rite bounces +2 extra times with Endless Ricochet.`),
+        K.capKeep('Unending Glaive', 'wb_runevolley', 'wbgEndless', () => ({ ab: 'wb_runevolley', kill: { cd: 3.5 } }), () => `Ricochet Rite becomes an Unending Glaive; kills trim 3.5s off cooldown.`),
+      ],
+    },
+    {
+      spell: 'wb_piercingshaft', arch: 'Line-Carver', blurb: 'Boomerang Line · -3 Armour · Shred', hue: '#d0b890',
+      pitch: 'Flings the glaive down a line and back, stripping 3 armour for 5s on every foe hit. Build into Homeward Cuts or bare-armour ruptures.',
+      t1: [
+        K.cKeep('Long Bounce', 'Range', 'wbgBounce', () => `Extends glaive reach cleanly down the road.`),
+        K.cShred('Dragging Edge', 8),
+        K.cCost('The Long Watch', 'wb_piercingshaft', .12),
+      ],
+      t2: [
+        K.fHeavyBoss('Line Cut', 'wb_piercingshaft'),
+        K.fQuickLight('Swift Return', 'wb_piercingshaft'),
+      ],
+      t3: [
+        K.pBleed('Serrated Return', 'wb_piercingshaft'),
+        K.pExpose('Branding Edge', 'wb_piercingshaft'),
+        K.pPush('Driving Blade', 'wb_piercingshaft'),
+      ],
+      t4: [
+        K.lBareBurst('Stripped Steel', 'wb_piercingshaft', '#d0b890'),
+        K.lCadence4('Return Rhythm', 'wb_piercingshaft', .55),
+      ],
+      t5: [
+        K.capKeep('Homeward Cut', 'wb_piercingshaft', 'wbgHome', () => ({ ab: 'wb_piercingshaft', pen: .6 }), () => `Returning Oath ignores 60% armour with a vicious Homeward Cut.`),
+        K.capBoss('Armour-Sunder', 'wb_piercingshaft'),
+      ],
+    },
+    {
+      spell: 'wb_wardarrow', arch: 'Spin-Warder', blurb: '8s Planted Glaive · Sustained Shred · Zone', hue: '#a0c8d8',
+      pitch: 'Plants a spinning glaive in the road for 8s that slices every foe passing beside it. Build into twin-ward chokepoints or scorching rune traps.',
+      t1: [
+        K.cRange('Lodestar', .35),
+        K.cTempo('Mask', .05),
+        K.cKillMana('Ward Reclaim', 'wb_wardarrow', 14),
+      ],
+      t2: [
+        K.fExtended('Enduring Glaive', 'wb_wardarrow', 'dur', 1.5, n => `Spinning glaive holds +${(1.5 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Spin', 'wb_wardarrow', 'dur', 'Glaive lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Pinned Crossing', 'wb_wardarrow'),
+        K.pBurn('Kindled Rim', 'wb_wardarrow'),
+        K.pSplash('Twin Wards', 'wb_wardarrow', '#a0c8d8', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lVentCond('Burning Trap', 'wb_wardarrow', 'burning', 'burning'),
+        K.lCadenceCond('Spinning Beat', 'wb_wardarrow', isBurn, 'burning', .5),
+      ],
+      t5: [
+        K.capDelay('Glaive Shatter', 'wb_wardarrow', '#a0c8d8', { ground: true, shred: 4, stun: .8 }),
+        K.capReset('Relentless Ward', 'wb_wardarrow', 'low', 'foes below half health'),
+      ],
+    },
+  ]);
+
+  // 3. OATHKNIFE (frost · Oathreckoning)
+  K.applyForceSlot('wardbound', 'frost', 'wb_oathknife', [
+    'Brand-Rime','Wide Sweep','Creeping Rime','Bitter Steel','Hard Rime','Meltwater',
+    'Frostbite','Winter Ward','Rimecut','Deep Bite','Long Winter','Shatter Oath',
+    'Cold Vigil','Biting Wind','Winter','Hoarfrost','Rime Crown',
+  ], [
+    {
+      spell: 'wb_quietus', arch: 'Caster-Slayer', blurb: '2.2× Leap Execute · Anti-Caster · Reset', hue: '#90c8e8',
+      pitch: 'Leaps to the weakest caster (or weakest foe) for a lethal 2.2× strike. Build into Finishing Cut kill-chains or lone-wolf mage executions.',
+      t1: [
+        K.cKeep("Oathbreaker's Bane", 'Damage', 'wbaBane', () => `Basic daggers bite harder into casters and branded foes.`),
+        K.cKeep('Finishing Cut', 'Damage', 'wbaFinish', () => `Strikes deal bonus execution damage to hurt prey.`),
+        K.cKillMana('Cold Vigil', 'wb_quietus', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Deep Bite', 'wb_quietus'),
+        K.fQuickShort('Bitter Steel', 'wb_quietus', { r: .35 }),
+      ],
+      t3: [
+        K.pChill('Frostbite', 'wb_quietus'),
+        K.pBleed('Rimecut', 'wb_quietus'),
+        K.pExpose('Brand-Rime', 'wb_quietus'),
+      ],
+      t4: [
+        K.lVentCond('Chilled Throat', 'wb_quietus', 'chilled', 'chilled'),
+        K.lCadenceCond('Meltwater Pace', 'wb_quietus', isSlow, 'chilled or slowed', .5),
+      ],
+      t5: [
+        K.capKeep('No Oath Unanswered', 'wb_quietus', 'wbaAgain', () => ({ ab: 'wb_quietus', kill: { cd: 4, mana: 25 } }), () => `Quietus triggers No Oath Unanswered; kills refund 4s cooldown and 25 mana.`),
+        K.capBoss('Shatter Oath', 'wb_quietus'),
+      ],
+    },
+    {
+      spell: 'wb_sablestep', arch: 'Shadow-Stepper', blurb: 'Multi-Target Blink · Casters First · Tempo', hue: '#a0b8e0',
+      pitch: 'Steps unseen from foe to foe without leaving post, cutting casters first. Build into Unseen Hand chains or wider shadow sweeps.',
+      t1: [
+        K.cKeep('Lone Wolf', 'Damage', 'wbaLone', () => `Strikes sharper when cutting isolated targets.`),
+        K.cShred('Hard Rime', 8),
+        K.cCost('Biting Wind', 'wb_sablestep', .12),
+      ],
+      t2: [
+        K.fExtended('Extra Step', 'wb_sablestep', 'n', 1, n => `Steps through +${n} extra ground foe per cast`),
+        K.fQuickLight('Quick Flicker', 'wb_sablestep'),
+      ],
+      t3: [
+        K.pSplash('Wide Sweep', 'wb_sablestep', '#a0b8e0', { ground: true, shred: 2 }),
+        K.pChill('Creeping Rime', 'wb_sablestep'),
+        K.pBounce('Twin Blade', 'wb_sablestep', '#a0b8e0'),
+      ],
+      t4: [
+        K.lBareBurst('Bare-Neck Cut', 'wb_sablestep', '#a0b8e0'),
+        K.lCadence4('Step Cadence', 'wb_sablestep', .55),
+      ],
+      t5: [
+        K.capKeep('Unseen Hand', 'wb_sablestep', 'wbaUnseen', () => ({ ab: 'wb_sablestep', by: { n: 2 } }), () => `Sable Step cuts +2 extra foes with the Unseen Hand.`),
+        K.capReset('Silent Reckoning', 'wb_sablestep', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'wb_oathhunt', arch: 'Coven-Hunter', blurb: '3-Caster Hunt · 1.5× Cuts · Purge', hue: '#78b0e0',
+      pitch: 'Hunts up to 3 casters in reach in turn for 1.5× cuts. Build into winter-crowned mage purges or rapid hunter volleys.',
+      t1: [
+        K.cRange('Winter Ward', .35),
+        K.cTempo('Hoarfrost', .05),
+        K.cKillMana('Hunter Reclaim', 'wb_oathhunt', 16),
+      ],
+      t2: [
+        K.fExtended('Long Hunt', 'wb_oathhunt', 'n', 1, n => `Hunts +${n} extra caster or foe per cast`),
+        K.fQuickLight('Short Purge', 'wb_oathhunt'),
+      ],
+      t3: [
+        K.pChill('Long Winter', 'wb_oathhunt'),
+        K.pBleed('Coven Bleed', 'wb_oathhunt'),
+        K.pExpose('Marked Caster', 'wb_oathhunt'),
+      ],
+      t4: [
+        K.lOvercharge('Rime Crown', 'wb_oathhunt'),
+        K.lCadence4('Winter Cadence', 'wb_oathhunt', .55),
+      ],
+      t5: [
+        K.capDelay('Winter Finale', 'wb_oathhunt', '#78b0e0', { ground: true, shred: 4, stun: .8 }),
+        K.capReset('Oathbreaker Purge', 'wb_oathhunt', 'low', 'foes below half health'),
+      ],
+    },
+  ]);
+
+  // 4. RUNECARVER (arcane · Runelore)
+  K.applyForceSlot('wardbound', 'arcane', 'wb_runecarver', [
+    'Shared Margins','Lingering Ink','Ward-Cutting Script','Deep Script','Palimpsest','Spent Ink',
+    'Ink of Binding','Sigil Ward','Chain Reaction','Double Stroke','Volatile Script','The Last Word',
+    'Cascade','Runesight',
+    'wardbound:arrow:Rune-Etched Edge','wardbound:arrow:Branding Rite',
+  ], [
+    {
+      spell: 'wb_etch', arch: 'Rune-Etcher', blurb: '2 Auto-Burst Marks · 3 Tough Foes', hue: '#a0c8ff',
+      pitch: 'Etches 2 explosive rune marks onto the 3 toughest foes that auto-detonate after 3s (or on death). Build into Double Stroke multi-etching or lingering binding ink.',
+      t1: [
+        K.cKeep('Inked Stylus', 'Damage', 'ap_wardbound.arcane.Inked Stylus', () => `Basic stylus strikes apply fresh rune ink.`),
+        K.cKeep('Lingering Ink', 'Control', 'wbInk', () => `Rune marks linger longer before fading.`),
+        K.cCost('Shared Margins', 'wb_etch', .12),
+      ],
+      t2: [
+        K.fExtended('Wide Etching', 'wb_etch', 'n', 1, n => `Etches +${n} extra tough foe per cast`),
+        K.fQuickShort('Quick Stylus', 'wb_etch', { r: .35 }),
+      ],
+      t3: [
+        K.pRoot('Ink of Binding', 'wb_etch'),
+        K.pExpose('Ward-Cutting Script', 'wb_etch'),
+        K.pBurn('Kindled Script', 'wb_etch'),
+      ],
+      t4: [
+        K.lVentCond('Marked Script', 'wb_etch', 'marked', 'marked'),
+        K.lCadenceCond('Runesight Beat', 'wb_etch', isMark, 'marked', .5),
+      ],
+      t5: [
+        K.capKeep('Double Stroke', 'wb_etch', 'wbDouble', () => ({ ab: 'wb_etch', by: { n: 2 } }), () => `Etch carves +2 extra targets with a Double Stroke.`),
+        K.capKeep('Two Flicks', 'wb_etch', 'ap_wardbound.arcane.Two Flicks', () => ({ ab: 'wb_etch', pen: .55 }), () => `Etch ignores 55% armour with Two Flicks of the stylus.`),
+      ],
+    },
+    {
+      spell: 'wb_detonate', arch: 'Script-Detonator', blurb: 'Auto-Mark + Burst · Splash · Cascade', hue: '#ffb870',
+      pitch: 'Etches a fresh mark across foes in reach and detonates every rune mark for heavy splash damage. Build into Chain Reaction cascades or mana-refunding Spent Ink.',
+      t1: [
+        K.cKeep('Deep Script', 'Damage', 'wbDeepScript', () => `Each rune mark holds sharper explosive force.`),
+        K.cKeep('Spent Ink', 'Mana', 'wbfSpentInk', () => `Detonated marks reclaim spent mana cleanly.`),
+        K.cKillMana('Palimpsest', 'wb_detonate', 15),
+      ],
+      t2: [
+        K.fHeavyBoss('The Last Word', 'wb_detonate'),
+        K.fQuickLight('Volatile Script', 'wb_detonate'),
+      ],
+      t3: [
+        K.pSplash('Chain Reaction', 'wb_detonate', '#ffb870', { shred: 3 }),
+        K.pBurn('Scorched Ink', 'wb_detonate'),
+        K.pPush('Blast Script', 'wb_detonate'),
+      ],
+      t4: [
+        K.lVentCond('Marked Rupture', 'wb_detonate', 'marked', 'marked'),
+        K.lCadenceCond('Detonation Rhythm', 'wb_detonate', isMark, 'marked', .5),
+      ],
+      t5: [
+        K.capDelay('Cascade', 'wb_detonate', '#ffb870', { shred: 4, stun: .8 }),
+        K.capReset('Rune Reset', 'wb_detonate', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'wb_scribe', arch: 'Road-Scribe', blurb: '8s Road Circle · Continuous Marks · Zone', hue: '#c8b8ff',
+      pitch: 'Carves a great circle of script into the road for 8s that batters and marks crossing foes. Build into enduring sigil wards or mana-relay circles.',
+      t1: [
+        K.cRange('Broad Circle', .35),
+        K.cShred('Etched Stone', 8),
+        K.cAllyMana('Sigil Ward', 'wb_scribe', 10),
+      ],
+      t2: [
+        K.fExtended('Enduring Circle', 'wb_scribe', 'dur', 1.5, n => `Scribed circle holds +${(1.5 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Circle', 'wb_scribe', 'dur', 'Circle lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Binding Circle', 'wb_scribe'),
+        K.pExpose('Exposed Script', 'wb_scribe'),
+        K.pAlly('Rune Font', 'wb_scribe'),
+      ],
+      t4: [
+        K.lOvercharge('Deep Inscription', 'wb_scribe'),
+        K.lCadence4('Scribe Rhythm', 'wb_scribe', .55),
+      ],
+      t5: [
+        K.capBoss('Grand Inscription', 'wb_scribe'),
+        K.capRelay('Arcane Margin', 'wb_scribe'),
+      ],
+    },
+  ]);
+
+  // 5. STORMWARD (storm · Stormriding)
+  K.applyForceSlot('wardbound', 'storm', 'wb_stormward', [
+    'Couched Lance','Thunder Hooves','Branding Sparks','Forked Pennon','Storm Pennant','Sky-Drawn',
+    'Spur and Lance','Cracking Pennant','Thunderbrand','Skyfall','Charge Through','Pennant Call',
+    'Gathering Storm','Sky','Thunder Oath','Stormwake','Second Thunder',
+  ], [
+    {
+      spell: 'wb_charge', arch: 'Sable-Lancer', blurb: 'Line Charge · Lightning Strike · Stun', hue: '#90c8ff',
+      pitch: 'Charges down a line of ground foes, impaling and calling lightning onto each. Build into Thunder Hooves shockwaves or relentless charge cycling.',
+      t1: [
+        K.cKeep('Couched Lance', 'Damage', 'wbfCouch', () => `Opening lance strikes hit with cavalry weight.`),
+        K.cShred('Spur and Lance', 8),
+        K.cKillMana('Charge Through', 'wb_charge', 14),
+      ],
+      t2: [
+        K.fExtended('Heavy Impact', 'wb_charge', 'stun', .35, n => `Sable Charge stuns +${(.35 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Short Spur', 'wb_charge', { r: .35 }),
+      ],
+      t3: [
+        K.pSplash('Thunder Hooves', 'wb_charge', '#90c8ff', { ground: true, shred: 3 }),
+        K.pBurn('Branding Sparks', 'wb_charge'),
+        K.pPush('Breaking Charge', 'wb_charge'),
+      ],
+      t4: [
+        K.lVentCond('Stunned Lance', 'wb_charge', 'stunned', 'stunned'),
+        K.lCadenceCond('Cavalry Cadence', 'wb_charge', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capKeep('Chain Oath', 'wb_charge', 'wbThunderOath', () => ({ ab: 'wb_charge', pen: .6 }), () => `Sable Charge ignores 60% armour and sparks a Chain Oath.`),
+        K.capBoss('Thunderbrand', 'wb_charge'),
+      ],
+    },
+    {
+      spell: 'wb_stormbanner', arch: 'Pennant-Bearer', blurb: '6s Lightning Pennant · Jumping Arcs', hue: '#b0d8ff',
+      pitch: 'Leaps lightning onto the toughest foe and raises a 6s pennant that arcs lightning between foes. Build into unbroken chains or ally-buffing pennants.',
+      t1: [
+        K.cKeep('Unbroken Chain', 'Damage', 'wbsFall', () => `Arcing lightning leaps farther between clustered foes.`),
+        K.cRange('Pennant Call', .35),
+        K.cAllyMana('Storm Pennant', 'wb_stormbanner', 10),
+      ],
+      t2: [
+        K.fExtended('Long Banner', 'wb_stormbanner', 'dur', 1.2, n => `Rune Pennant arcs +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Pennant', 'wb_stormbanner', 'dur', 'Pennant lasts 1s shorter'),
+      ],
+      t3: [
+        K.pAir('Sky-Drawn', 'wb_stormbanner'),
+        K.pBounce('Forked Pennon', 'wb_stormbanner', '#b0d8ff'),
+        K.pExpose('Cracking Pennant', 'wb_stormbanner'),
+      ],
+      t4: [
+        K.lOvercharge('Gathering Storm', 'wb_stormbanner'),
+        K.lCadence4('Pennant Rhythm', 'wb_stormbanner', .55),
+      ],
+      t5: [
+        K.capKeep('Falling Light', 'wb_stormbanner', 'ap_wardbound.storm.Falling Light', () => ({ ab: 'wb_stormbanner', by: { dur: 1.5 } }), () => `Rune Pennant lasts +1.5s longer and calls down Falling Light.`),
+        K.capRelay('Banner Conduit', 'wb_stormbanner'),
+      ],
+    },
+    {
+      spell: 'wb_skyfall', arch: 'Runefall-Striker', blurb: '5-Cell Lance Lightning · Pierce · Nuke', hue: '#ffe078',
+      pitch: 'Splits lightning 5 cells down the road from the lance through the toughest foe. Build into Second Fall double-strikes or stormwake resets.',
+      t1: [
+        K.cPen('Sky', .16),
+        K.cRamp('Stormwake', .06),
+        K.cKillMana('Skyfall Reclaim', 'wb_skyfall', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Thunder Oath', 'wb_skyfall'),
+        K.fQuickLight('Quick Bolt', 'wb_skyfall'),
+      ],
+      t3: [
+        K.pAir('Sky-Piercer', 'wb_skyfall'),
+        K.pSplash('Second Thunder', 'wb_skyfall', '#ffe078', { shred: 3 }),
+        K.pBurn('Scorched Line', 'wb_skyfall'),
+      ],
+      t4: [
+        K.lOvercharge('Full Charge', 'wb_skyfall'),
+        K.lCadence4('Lance Cadence', 'wb_skyfall', .55),
+      ],
+      t5: [
+        K.capKeep('Second Fall', 'wb_skyfall', 'wbkSecondSky', () => ({ ab: 'wb_skyfall', pen: .6 }), () => `Runefall ignores 60% armour and calls a Second Fall.`),
+        K.capReset('Storm Reset', 'wb_skyfall', 'low', 'foes below half health'),
+      ],
+    },
+  ]);
+
+  // 6. ANVILGUARD (earth · Anvilcraft)
+  K.applyForceSlot('wardbound', 'earth', 'wb_anvilguard', [
+    'Broad Shield','Iron Rhythm','Deep Quake','Restless Earth','Braced Shove','Anvil',
+    'Wall of Shields','Shield Brand','Fault Line','Anvil Stance','Rune-Shaker','Aftershock',
+    'Unmoving','Breaking Stance','Mountain',
+  ], [
+    {
+      spell: 'wb_shieldwall', arch: 'Shield-Shover', blurb: 'Cone Slam · 0.7-Cell Push · Line Hold', hue: '#c8b898',
+      pitch: 'Slams the tower shield to damage and shove ground foes back 0.7 cells. Build into Shield Line phalanxes or rapid braced shoves.',
+      t1: [
+        K.cKeep('Iron Rhythm', 'Damage', 'wboRhythm', () => `Steady shield blows build heavier cadence.`),
+        K.cKeep('Shield Bash', 'Control', 'wboBash', () => `Basic bashes jar ground foes off-stride.`),
+        K.cKillMana('Broad Shield', 'wb_shieldwall', 14),
+      ],
+      t2: [
+        K.fExtended('Heavy Slam', 'wb_shieldwall', 'stun', .35, n => `Shield Wall stuns +${(.35 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Braced Shove', 'wb_shieldwall', { r: .35 }),
+      ],
+      t3: [
+        K.pPush('Wall of Shields', 'wb_shieldwall'),
+        K.pBurn('Shield Brand', 'wb_shieldwall'),
+        K.pExpose('Breaking Stance', 'wb_shieldwall'),
+      ],
+      t4: [
+        K.lVentCond('Stunned Line', 'wb_shieldwall', 'stunned', 'stunned'),
+        K.lCadenceCond('Shield Cadence', 'wb_shieldwall', isStun, 'stunned', .55),
+      ],
+      t5: [
+        K.capKeep('Shield Line', 'wb_shieldwall', 'ap_wardbound.earth.Shield Line', () => ({ ab: 'wb_shieldwall', pen: .55 }), () => `Shield Wall ignores 55% armour along a reinforced Shield Line.`),
+        K.capDelay('Aftershock', 'wb_shieldwall', '#c8b898', { ground: true, shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'wb_quakeline', arch: 'Quake-Hammer', blurb: '2.5-Cell Road Quake · Both Ways · Stun', hue: '#b89870',
+      pitch: 'Slams the ground to send a 2.5-cell quake running both ways along the road. Build into Deep Quake fault lines or restless earth tremors.',
+      t1: [
+        K.cKeep('Deep Quake', 'Control', 'wbQuakeLen', () => `Quakes reach further along the road.`),
+        K.cKeep('Restless Earth', 'Control', 'wbQuakeEvery', () => `Earth tremors trigger more frequently.`),
+        K.cCost('Fault Line', 'wb_quakeline', .12),
+      ],
+      t2: [
+        K.fHeavyBoss('Rune-Shaker', 'wb_quakeline'),
+        K.fQuickLight('Quick Quake', 'wb_quakeline'),
+      ],
+      t3: [
+        K.pSplash('Shattered Road', 'wb_quakeline', '#b89870', { ground: true, shred: 3 }),
+        K.pRoot('Cracked Footing', 'wb_quakeline'),
+        K.pPush('Heaving Stone', 'wb_quakeline'),
+      ],
+      t4: [
+        K.lBareBurst('Sundered Stone', 'wb_quakeline', '#b89870'),
+        K.lCadence4('Quake Rhythm', 'wb_quakeline', .55),
+      ],
+      t5: [
+        K.capBoss('Mountain', 'wb_quakeline'),
+        K.capDelay('Tremor Collapse', 'wb_quakeline', '#b89870', { ground: true, shred: 4, stun: .85 }),
+      ],
+    },
+    {
+      spell: 'wb_anvil', arch: 'Stone-Anvil', blurb: '6s Wound-Immune · 1.15-Cell Pulse · Tank', hue: '#a0a8b8',
+      pitch: 'Locks into Stone Stance for 6s — immune to Wounds while pulsing heavy damage nearby. Build into unmoving bastion holds or ally-shielding anvils.',
+      t1: [
+        K.cKeep("Stone's Toll", 'Damage', 'wbfToll', () => `Enemies beating on the anvil pay a heavy toll.`),
+        K.cShred('Anvil', 8),
+        K.cAllyMana('Anvil Stance', 'wb_anvil', 10),
+      ],
+      t2: [
+        K.fExtended('Unmoving', 'wb_anvil', 'dur', 1.3, n => `Stone Stance holds +${(1.3 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Stance', 'wb_anvil', 'dur', 'Stance lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Anchored Feet', 'wb_anvil'),
+        K.pExpose('Heavy Taunt', 'wb_anvil'),
+        K.pBurn('Forge-Hot Iron', 'wb_anvil'),
+      ],
+      t4: [
+        K.lOvercharge('Iron Will', 'wb_anvil'),
+        K.lCadence4('Anvil Beat', 'wb_anvil', .55),
+      ],
+      t5: [
+        K.capBoss('Unbreakable Anvil', 'wb_anvil'),
+        K.capRelay('Bastion Pulse', 'wb_anvil'),
+      ],
+    },
+  ]);
+
+  // 7. SIEGEWARDEN (cannon · Siegecraft)
+  K.applyForceSlot('wardbound', 'cannon', 'wb_siegewarden', [
+    'Spotter','Wide Blast','Heavy Bolts','Long Pin','Crank Drill','Steady Crew',
+    'Pinned and Branded','Kindled Runes','Iron Tether','Bolt Sequence','Shatter Shot','Rearm',
+    'Unbroken Chain','Ballista Volley','Kept Runes',
+  ], [
+    {
+      spell: 'wb_pinbolt', arch: 'Bolt-Pinner', blurb: '3-Foe Line Bolt · 1.2s Root · Skewer', hue: '#d8b880',
+      pitch: 'Drives a heavy ballista bolt through 3 ground foes, rooting them 1.2s. Build into Skewering Bolt lines or rapid crank-drill pinning.',
+      t1: [
+        K.cKeep('Heavy Bolts', 'Damage', 'wbfHeavy', () => `Basic ballista bolts carry heavier siege mass.`),
+        K.cKeep('Long Pin', 'Control', 'wbPinLong', () => `Pinning bolts hold ground foes rooted longer.`),
+        K.cKillMana('Rearm', 'wb_pinbolt', 14),
+      ],
+      t2: [
+        K.fExtended('Deep Skewer', 'wb_pinbolt', 'pin', .45, n => `Pins ground foes +${(.45 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Crank Drill', 'wb_pinbolt', { r: .35 }),
+      ],
+      t3: [
+        K.pRoot('Pinned and Branded', 'wb_pinbolt'),
+        K.pBurn('Kindled Runes', 'wb_pinbolt'),
+        K.pBleed('Barbed Shaft', 'wb_pinbolt'),
+      ],
+      t4: [
+        K.lVentCond('Rooted Skewer', 'wb_pinbolt', 'rooted', 'rooted'),
+        K.lCadenceCond('Steady Crew', 'wb_pinbolt', isRoot, 'rooted', .5),
+      ],
+      t5: [
+        K.capKeep('Skewering Bolt', 'wb_pinbolt', 'ap_wardbound.cannon.Skewering Bolt', () => ({ ab: 'wb_pinbolt', pen: .65 }), () => `Pinning Bolt ignores 65% armour as a Skewering Bolt.`),
+        K.capBoss('Siege Breaker', 'wb_pinbolt'),
+      ],
+    },
+    {
+      spell: 'wb_runeshot', arch: 'Shrapnel-Crew', blurb: '1-Cell Crowd Blast · Rune Explosion', hue: '#f0a868',
+      pitch: 'Fires an explosive rune-bolt into clustered ground foes. Build into Shrapnel fragmentation or wide-blast barrage clearing.',
+      t1: [
+        K.cKeep('Wide Blast', 'Damage', 'wbfWideBlast', () => `Basic explosions cover wider ground cleanly.`),
+        K.cRange('Spotter', .35),
+        K.cCost('Kept Runes', 'wb_runeshot', .12),
+      ],
+      t2: [
+        K.fHeavyBoss('Shatter Shot', 'wb_runeshot'),
+        K.fQuickLight('Bolt Sequence', 'wb_runeshot'),
+      ],
+      t3: [
+        K.pSplash('Siege Shrapnel', 'wb_runeshot', '#f0a868', { ground: true, shred: 3 }),
+        K.pExpose('Marked Crater', 'wb_runeshot'),
+        K.pPush('Concussive Shot', 'wb_runeshot'),
+      ],
+      t4: [
+        K.lBareBurst('Cracked Plate', 'wb_runeshot', '#f0a868'),
+        K.lCadence4('Ballista Volley', 'wb_runeshot', .55),
+      ],
+      t5: [
+        K.capKeep('Shrapnel', 'wb_runeshot', 'ap_wardbound.cannon.Shrapnel', () => ({ ab: 'wb_runeshot', pen: .5 }), () => `Rune Shot ignores 50% armour and sprays lethal Shrapnel.`),
+        K.capDelay('Rune Crater', 'wb_runeshot', '#f0a868', { ground: true, shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'wb_chainbolt', arch: 'Chain-Tetherer', blurb: '2 Gate Foes · 4s Chain · Root & Halt', hue: '#a8b8c8',
+      pitch: 'Harpoons the 2 foes nearest the gate, rooting and chaining them together for 4s. Build into Switchback double-chains or iron-tether boss locks.',
+      t1: [
+        K.cShred('Iron Tether', 8),
+        K.cTempo('Fast Winch', .05),
+        K.cKillMana('Chain Reclaim', 'wb_chainbolt', 15),
+      ],
+      t2: [
+        K.fExtended('Unbroken Chain', 'wb_chainbolt', 'dur', 1.1, n => `Chains hold gate foes +${(1.1 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Short Tether', 'wb_chainbolt', 'dur', 'Chain lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Locked Gate', 'wb_chainbolt'),
+        K.pExpose('Chained Target', 'wb_chainbolt'),
+        K.pBounce('Linked Bolt', 'wb_chainbolt', '#a8b8c8'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Winch', 'wb_chainbolt'),
+        K.lCadence4('Siege Rhythm', 'wb_chainbolt', .55),
+      ],
+      t5: [
+        K.capKeep('Switchback', 'wb_chainbolt', 'ap_wardbound.cannon.Switchback', () => ({ ab: 'wb_chainbolt', by: { dur: 1.5 } }), () => `Chain Bolt lasts +1.5s longer and snaps foes back via Switchback.`),
+        K.capReset('Gate-Guard Reset', 'wb_chainbolt', 'low', 'foes below half health'),
+      ],
+    },
+  ]);
+
+  // 8. VOWKEEPER (venom · Vowkeeping)
+  K.applyForceSlot('wardbound', 'venom', 'wb_vowkeeper', [
+    'Field Chaplain','Urgent Hands','Deep Mending','Incense of Vigil','Mender','Siege-Ward',
+    'Oath Renewed','Choking Censer','Vow of Iron','Ember Vow','Long Rite','Keeper of Vows',
+    'Sanctuary','Hallowed Road',
+    'wardbound:glaive:Shared Oath','wardbound:earth:Shield Brand',
+  ], [
+    {
+      spell: 'wb_censer', arch: 'Censer-Chaplain', blurb: '5s Healing Smoke · Siege Ward · Zone', hue: '#d8e0a8',
+      pitch: 'Fills 1.2 cells with healing censer smoke for 5s that mends Wardbound allies and shields siege crews. Build into choking offensive smoke or siege bastions.',
+      t1: [
+        K.cKeep('Urgent Hands', 'Support', 'wbfUrgent', () => `Basic tending heals hurt Wardbound allies faster.`),
+        K.cKeep('Deep Mending', 'Support', 'wbvMend', () => `Mending restores deeper health per pulse.`),
+        K.cAllyMana('Incense of Vigil', 'wb_censer', 10),
+      ],
+      t2: [
+        K.fExtended('Long Smoke', 'wb_censer', 'dur', 1.2, n => `Censer Smoke lingers +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Incense', 'wb_censer', 'dur', 'Smoke lasts 1s shorter'),
+      ],
+      t3: [
+        K.pExpose('Choking Censer', 'wb_censer'),
+        K.pBurn('Ember Vow', 'wb_censer'),
+        K.pAlly('Field Chaplain', 'wb_censer'),
+      ],
+      t4: [
+        K.lOvercharge('Heavy Incense', 'wb_censer'),
+        K.lCadence4('Censer Rhythm', 'wb_censer', .55),
+      ],
+      t5: [
+        K.capKeep('Siege-Ward', 'wb_censer', 'wbvSiegeWard', () => ({ ab: 'wb_censer', by: { dur: 1.5 } }), () => `Censer Smoke lasts +1.5s longer and fortifies a Siege-Ward.`),
+        K.capKeep('Censer Swing', 'wb_censer', 'ap_wardbound.venom.Censer Swing', () => ({ ab: 'wb_censer', ally: 20 }), () => `Censer Smoke surges +20 mana to allies with every Censer Swing.`),
+      ],
+    },
+    {
+      spell: 'wb_vow', arch: 'Oath-Mender', blurb: 'Full Heal · 6s Wound-Immune · Single Save', hue: '#f0e8b8',
+      pitch: 'Heals the most hurt ally within 2.5 cells to full and makes it immune to Wounds for 6s. Build into Mender’s Due mana loops or iron sanctuary saves.',
+      t1: [
+        K.cKeep("Mender's Due", 'Mana', 'wbfMendDue', () => `Healing allies restores mana cleanly.`),
+        K.cRange('Long Reach', .35),
+        K.cCost('Oath Renewed', 'wb_vow', .12),
+      ],
+      t2: [
+        K.fExtended('Vow of Iron', 'wb_vow', 'dur', 1.4, n => `Wound immunity lasts +${(1.4 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Swift Vow', 'wb_vow', 'dur', 'Immunity lasts 1s shorter'),
+      ],
+      t3: [
+        K.pAlly('Sanctuary', 'wb_vow'),
+        K.pExpose('Vow Witness', 'wb_vow'),
+        K.pRoot('Holding Prayer', 'wb_vow'),
+      ],
+      t4: [
+        K.lOvercharge('Steadfast Save', 'wb_vow'),
+        K.lCadence4('Mender Cadence', 'wb_vow', .55),
+      ],
+      t5: [
+        K.capKeep('Keeper of Vows', 'wb_vow', 'wbvKeeper', () => ({ ab: 'wb_vow', by: { dur: 1.5 } }), () => `Sworn Vow lasts +1.5s longer under the Keeper of Vows.`),
+        K.capRelay('Grace Conduit', 'wb_vow'),
+      ],
+    },
+    {
+      spell: 'wb_rite', arch: 'Rite-Holder', blurb: '3-Cell Army Heal · +15% Ally Haste', hue: '#c8e0b0',
+      pitch: 'Mends every Wardbound unit within 3 cells for 24% health over 6s and grants +15% attack speed. Build into Hallowed Road sustain or rapid battlefield rites.',
+      t1: [
+        K.cAllyMana('Hallowed Road', 'wb_rite', 12),
+        K.cTempo('Mender', .05),
+        K.cCost('Long Rite', 'wb_rite', .12),
+      ],
+      t2: [
+        K.fLongReach('Wide Rite', 'wb_rite', { r: .5 }),
+        K.fQuickShort('Close Rite', 'wb_rite', { r: .35 }),
+      ],
+      t3: [
+        K.pAlly('Army Mana', 'wb_rite'),
+        K.pExpose('Condemning Rite', 'wb_rite'),
+        K.pBurn('Hallowed Flame', 'wb_rite'),
+      ],
+      t4: [
+        K.lOvercharge('Solemn Rite', 'wb_rite'),
+        K.lCadence4('Chaplain Beat', 'wb_rite', .55),
+      ],
+      t5: [
+        K.capRelay('Sanctified Line', 'wb_rite'),
+        K.capDelay('Rite of Judgement', 'wb_rite', '#c8e0b0', { shred: 3, stun: .75 }),
+      ],
+    },
+  ]);
+
+  // 9. HERO: VARIC DUNMOOR, THE LAST WARDEN (wb_varic · The Warden's Road)
+  const P_VARIC = [
+    'Patient Oath','Warden','Wide Ring','Shield Brothers','Long Vigil','Heavy Hand',
+    'Shared Watch','The Gate Holds','The Road Remembers','Steady Pace','Last Warden','Held to Account',
+    'Old Discipline',
+    'wardbound:glaive:Oath of Iron','wardbound:glaive:Linebreaker','wardbound:earth:Wall of Shields',
+  ];
+  K.applyHero('wb_varic', P_VARIC, [
+    {
+      spell: 'ch_wardensoath', arch: 'Gate-Warden', blurb: '1.4-Cell Slam · +50% vs Crowds/CC', hue: '#d8c898',
+      pitch: 'Slams ground foes in a 1.4-cell area, dealing 50% more if 4+ are hit or any is slowed, rooted, or stunned. Build into The Gate Holds or heavy-handed crowd crushers.',
+      t1: [
+        K.cKeep('Patient Oath', 'Spell', 'wbfPatient', () => `Patience deepens the Warden's opening slam.`),
+        K.cKeep("Warden's Reach", 'Range', 'wbfWReach', () => `Extends Varic's reach across the gate road.`),
+        K.cKillMana('Old Discipline', 'ch_wardensoath', 16),
+      ],
+      t2: [
+        K.fExtended('Wide Ring', 'ch_wardensoath', 'area', .3, n => `Slams +${(.3 * n).toFixed(2)} cells wider area`),
+        K.fQuickLight('Steady Pace', 'ch_wardensoath'),
+      ],
+      t3: [
+        K.pRoot('Held to Account', 'ch_wardensoath'),
+        K.pPush('Shield Brothers', 'ch_wardensoath'),
+        K.pExpose('Warden', 'ch_wardensoath'),
+      ],
+      t4: [
+        K.lVentCond('Rooted Verdict', 'ch_wardensoath', 'rooted', 'rooted'),
+        K.lCadenceCond('Warden Cadence', 'ch_wardensoath', isRoot, 'rooted', .5),
+      ],
+      t5: [
+        K.capKeep('The Gate Holds', 'ch_wardensoath', 'wbkGateHolds', () => ({ ab: 'ch_wardensoath', pen: .6 }), () => `Warden's Oath ignores 60% armour while The Gate Holds.`),
+        K.capKeep('Heavy Hand', 'ch_wardensoath', 'wbwHeavy', () => ({ ab: 'ch_wardensoath', vs: ['big', .6] }), () => `Warden's Oath brings a Heavy Hand (+60% vs bosses).`),
+      ],
+    },
+    {
+      spell: 'ch_holdfast', arch: 'Vigil-Anchor', blurb: '5s Pulsing Root · 1.5-Cell Lock · Hold', hue: '#b8c8d8',
+      pitch: 'Pulses every 0.5s for 5s, damaging and rooting every ground foe within 1.5 cells. Build into The Road Remembers lockdown or team-rallying Shared Watch.',
+      t1: [
+        K.cKeep('Steady Stride', 'Damage', 'wbfPace', () => `Basic strikes keep relentless rhythm during vigil.`),
+        K.cShred('Gate Steel', 8),
+        K.cAllyMana('Shared Watch', 'ch_holdfast', 12),
+      ],
+      t2: [
+        K.fExtended('Long Vigil', 'ch_holdfast', 'dur', 1.2, n => `Hold Fast pulses +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Short Vigil', 'ch_holdfast', 'dur', 'Hold Fast lasts 1s shorter'),
+      ],
+      t3: [
+        K.pRoot('Iron Hold', 'ch_holdfast'),
+        K.pBurn('Gatefire', 'ch_holdfast'),
+        K.pSplash('Bastion Pulse', 'ch_holdfast', '#b8c8d8', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lOvercharge('Unbending Hold', 'ch_holdfast'),
+        K.lCadence4('Vigil Rhythm', 'ch_holdfast', .55),
+      ],
+      t5: [
+        K.capKeep('The Road Remembers', 'ch_holdfast', 'wbkRoadRem', () => ({ ab: 'ch_holdfast', by: { dur: 1.5 } }), () => `Hold Fast lasts +1.5s longer as The Road Remembers.`),
+        K.capDelay('Gate Collapse', 'ch_holdfast', '#b8c8d8', { ground: true, shred: 4, stun: .85 }),
+      ],
+    },
+    {
+      spell: 'ch_lastgate', arch: 'Gate-Breaker', blurb: '4 Burning Gate Marks · Flare · Execute', hue: '#ff9850',
+      pitch: 'Calls 4 burning marks on the road nearest the gate that flare through pushing foes. Build into last-warden detonations or endless gate-guard resets.',
+      t1: [
+        K.cPen('Last Warden', .16),
+        K.cRamp('Gate Fury', .06),
+        K.cKillMana('Gate Reclaim', 'ch_lastgate', 16),
+      ],
+      t2: [
+        K.fExtended('Extra Marks', 'ch_lastgate', 'n', 1, n => `Calls +${n} extra burning mark near the gate`),
+        K.fQuickLight('Quick Flare', 'ch_lastgate'),
+      ],
+      t3: [
+        K.pBurn('Burning Road', 'ch_lastgate'),
+        K.pSplash('Flare Blast', 'ch_lastgate', '#ff9850', { ground: true, shred: 3 }),
+        K.pExpose('Gate Brand', 'ch_lastgate'),
+      ],
+      t4: [
+        K.lVentCond('Burning Execute', 'ch_lastgate', 'burning', 'burning'),
+        K.lCadenceCond('Gate Rhythm', 'ch_lastgate', isBurn, 'burning', .5),
+      ],
+      t5: [
+        K.capBoss('Last Stand Hammer', 'ch_lastgate'),
+        K.capReset('Gate Defended', 'ch_lastgate', 'low', 'foes below half health'),
+      ],
+    },
+  ]);
+
+  // 10. HERO: LORD AEDRIC SOLMANE, THE SUN-SWORN (wb_aedric · The Sun's Charge)
+  const P_AEDRIC = [
+    'Eager Sun','Sunlit Reach','Sun','Into the Fray','Sun-Struck Trail','Searing Wheel',
+    'Rallying Cry','Undying Blaze','Open Road','Hot Blood','Sun-Sworn','Battle Fever',
+    'Spurs',
+    'wardbound:storm:Couched Lance','wardbound:storm:Thunderbrand','wardbound:storm:Charge Through',
+  ];
+  K.applyHero('wb_aedric', P_AEDRIC, [
+    {
+      spell: 'ch_sunwheel', arch: 'Solar-Champion', blurb: '1.6-Cell Sun Blast · Double-Hit Burning', hue: '#ffd060',
+      pitch: 'Crashes a solar wheel onto a 1.6-cell area that scales with Momentum and strikes burning foes twice. Build into Undying Blaze or rally-charging wheels.',
+      t1: [
+        K.cKeep('Eager Sun', 'Damage', 'wbfEager', () => `Builds Momentum faster on every solar strike.`),
+        K.cKeep('Sunlit Reach', 'Range', 'wbfSunlit', () => `Extends Aedric's solar reach across the road.`),
+        K.cKillMana("Sun's Due", 'ch_sunwheel', 16),
+      ],
+      t2: [
+        K.fExtended('Searing Wheel', 'ch_sunwheel', 'area', .3, n => `Sunwheel blasts +${(.3 * n).toFixed(2)} cells wider`),
+        K.fQuickLight('Hot Blood', 'ch_sunwheel'),
+      ],
+      t3: [
+        K.pBurn('Sun-Sworn', 'ch_sunwheel'),
+        K.pSplash('Solar Flare', 'ch_sunwheel', '#ffd060', { shred: 3 }),
+        K.pAlly('Rallying Cry', 'ch_sunwheel'),
+      ],
+      t4: [
+        K.lVentCond('Burning Wheel', 'ch_sunwheel', 'burning', 'burning'),
+        K.lCadenceCond('Solar Cadence', 'ch_sunwheel', isBurn, 'burning', .5),
+      ],
+      t5: [
+        K.capKeep('Undying Blaze', 'ch_sunwheel', 'wbfRally', () => ({ ab: 'ch_sunwheel', vs: ['burning', .65] }), () => `Sunwheel rallies allies and hits burning foes 65% harder.`),
+        K.capDelay('Solar Nova', 'ch_sunwheel', '#ffd060', { shred: 4, stun: .8 }),
+      ],
+    },
+    {
+      spell: 'ch_suncharge', arch: 'Dawn-Charger', blurb: '3-Cell Charge · Heavy Line · Kiss-Curse', hue: '#ff9848',
+      pitch: 'Charges 3 cells through ground foes at the cost of a brief recovery slowdown. Build into Sun-Struck Trails or unstoppable open-road charges.',
+      t1: [
+        K.cKeep('Into the Fray', 'Damage', 'wbfFray', () => `Charging into crowds sharpens Aedric's blows.`),
+        K.cShred('Spurs', 8),
+        K.cCost('Open Road', 'ch_suncharge', .12),
+      ],
+      t2: [
+        K.fExtended('Long Charge', 'ch_suncharge', 'len', .8, n => `Charges +${(.8 * n).toFixed(1)} cells further through foes`),
+        K.fQuickShort('Short Spur', 'ch_suncharge', { r: .35 }),
+      ],
+      t3: [
+        K.pBurn('Blazing Trail', 'ch_suncharge'),
+        K.pPush('Trampling Charge', 'ch_suncharge'),
+        K.pExpose('Broken Line', 'ch_suncharge'),
+      ],
+      t4: [
+        K.lBareBurst('Shattered Front', 'ch_suncharge', '#ff9848'),
+        K.lCadence4('Charger Rhythm', 'ch_suncharge', .55),
+      ],
+      t5: [
+        K.capKeep('Sun-Struck Trail', 'ch_suncharge', 'wbwTrail', () => ({ ab: 'ch_suncharge', pen: .6 }), () => `Sun Charge ignores 60% armour and ignites a Sun-Struck Trail.`),
+        K.capReset('Relentless Charge', 'ch_suncharge', 'low', 'foes below half health'),
+      ],
+    },
+    {
+      spell: 'ch_blazeglory', arch: 'Glory-Berserker', blurb: 'Full-Reach Blast · +60% Haste · Fury', hue: '#ffb840',
+      pitch: 'Strikes every foe in reach and enters a 6s blaze of +60% attack speed. Build into endless battle-fever frenzies or devastating solar finishes.',
+      t1: [
+        K.cKeep('Sun-Claimed', 'Mana', 'wbfSunDue', () => `Blazing strikes claim bonus mana on kill.`),
+        K.cTempo('Battle Fever', .05),
+        K.cKillMana('Glory Reclaim', 'ch_blazeglory', 16),
+      ],
+      t2: [
+        K.fExtended('Long Blaze', 'ch_blazeglory', 'dur', 1.2, n => `Blaze of Glory haste lasts +${(1.2 * n).toFixed(1)}s longer`),
+        K.fQuickTrim('Brief Fury', 'ch_blazeglory', 'dur', 'Blaze lasts 1s shorter'),
+      ],
+      t3: [
+        K.pBurn('Sun', 'ch_blazeglory'),
+        K.pBleed('Furious Edge', 'ch_blazeglory'),
+        K.pSplash('Radiant Shock', 'ch_blazeglory', '#ffb840', { shred: 2 }),
+      ],
+      t4: [
+        K.lOvercharge('Blazing Peak', 'ch_blazeglory'),
+        K.lCadence4('Fever Cadence', 'ch_blazeglory', .55),
+      ],
+      t5: [
+        K.capBoss('Crown of Flame', 'ch_blazeglory'),
+        K.capReset('Eternal Glory', 'ch_blazeglory', 'burning', 'burning foes'),
+      ],
+    },
+  ]);
+
+  // 11. HERO: LADY ISAURA VELL, THE VEILED OATH (wb_isaura · The Kept Vow)
+  const P_ISAURA = [
+    'Ready Vow','Silent Vow','Vow Carved','Witness of Vows','Tighter Bonds','Heavy Vow',
+    'Shared Vow','Turned Twice','Sworn Road','Quiet Step','Veiled Oath','Vow',
+    'Measured Sweeps',
+    'wardbound:frost:Brand-Rime','wardbound:frost:Shatter Oath','wardbound:arcane:Ink of Binding',
+  ];
+  K.applyHero('wb_isaura', P_ISAURA, [
+    {
+      spell: 'ch_oathbind', arch: 'Veiled-Binder', blurb: '1.3-Cell Root + 50% Slow · Detonate', hue: '#b0b8e8',
+      pitch: 'Roots ground foes 1.5s and slows them 50% for 4s before striking them. Build into Sworn Road lockdown or shared-vow team execution.',
+      t1: [
+        K.cKeep('Ready Vow', 'Spell', 'wbfReadyVow', () => `Opens engagements with a primed binding vow.`),
+        K.cKeep('Silent Vow', 'Control', 'wbfSilent', () => `Basic strikes dampen and slow bound foes.`),
+        K.cKillMana('Quiet Step', 'ch_oathbind', 16),
+      ],
+      t2: [
+        K.fExtended('Tighter Bonds', 'ch_oathbind', 'area', .3, n => `Binds foes across +${(.3 * n).toFixed(2)} cells wider area`),
+        K.fQuickLight('Quick Bind', 'ch_oathbind'),
+      ],
+      t3: [
+        K.pRoot('Heavy Vow', 'ch_oathbind'),
+        K.pExpose('Witness of Vows', 'ch_oathbind'),
+        K.pChill('Veiled Chill', 'ch_oathbind'),
+      ],
+      t4: [
+        K.lVentCond('Bound Verdict', 'ch_oathbind', 'rooted', 'rooted'),
+        K.lCadenceCond('Vow Cadence', 'ch_oathbind', isRoot, 'rooted', .5),
+      ],
+      t5: [
+        K.capKeep('Sworn Road', 'ch_oathbind', 'wbkSwornRoad', () => ({ ab: 'ch_oathbind', pen: .55 }), () => `Oathbind ignores 55% armour and locks the Sworn Road.`),
+        K.capKeep('Shared Vow', 'ch_oathbind', 'wbfLend', () => ({ ab: 'ch_oathbind', ally: 22 }), () => `Oathbind lends allies a Shared Vow (+22 mana pulse).`),
+      ],
+    },
+    {
+      spell: 'ch_bindsweep', arch: 'Sweep-Warden', blurb: 'Full-Reach Root · 2× vs Slowed · Control', hue: '#98c0e0',
+      pitch: 'Sweeps every ground foe in reach with a root that doubles against slowed targets. Build into carved-vow setups or rapid measured sweeps.',
+      t1: [
+        K.cKeep('Vow Carved', 'Damage', 'wbwVow', () => `Basic sweeps carve lasting oath marks.`),
+        K.cShred('Veiled Edge', 8),
+        K.cCost('Measured Sweeps', 'ch_bindsweep', .12),
+      ],
+      t2: [
+        K.fExtended('Deep Sweep', 'ch_bindsweep', 'root', .45, n => `Roots ground foes +${(.45 * n).toFixed(2)}s longer`),
+        K.fQuickShort('Close Sweep', 'ch_bindsweep', { r: .35 }),
+      ],
+      t3: [
+        K.pChill('Chilling Sweep', 'ch_bindsweep'),
+        K.pBleed('Rending Sweep', 'ch_bindsweep'),
+        K.pSplash('Wide Arc', 'ch_bindsweep', '#98c0e0', { ground: true, shred: 2 }),
+      ],
+      t4: [
+        K.lVentCond('Slowed Snare', 'ch_bindsweep', 'slowed', 'slowed'),
+        K.lCadenceCond('Sweep Rhythm', 'ch_bindsweep', isSlow, 'slowed', .5),
+      ],
+      t5: [
+        K.capDelay('Veiled Collapse', 'ch_bindsweep', '#98c0e0', { ground: true, shred: 4, stun: .8 }),
+        K.capReset('Kept Sweep', 'ch_bindsweep', 'rooted', 'rooted foes'),
+      ],
+    },
+    {
+      spell: 'ch_oathturned', arch: 'Oath-Reaper', blurb: 'Target + 5% Max-HP Splash · Boss-Killer', hue: '#d0a8e8',
+      pitch: 'Strikes a target and splashes 5% of its max health across nearby ground foes. Build into Turned Twice double-bursts or boss-melting executions.',
+      t1: [
+        K.cRange('Veiled Oath', .35),
+        K.cRamp('Vow', .06),
+        K.cKillMana('Reclaimed Vow', 'ch_oathturned', 16),
+      ],
+      t2: [
+        K.fHeavyBoss('Heavy Turning', 'ch_oathturned'),
+        K.fQuickLight('Swift Turn', 'ch_oathturned'),
+      ],
+      t3: [
+        K.pSplash('Echoing Turn', 'ch_oathturned', '#d0a8e8', { ground: true, shred: 3 }),
+        K.pExpose('Exposed Core', 'ch_oathturned'),
+        K.pBleed('Deep Cut', 'ch_oathturned'),
+      ],
+      t4: [
+        K.lOvercharge('Overturned Oath', 'ch_oathturned'),
+        K.lCadence4('Turning Rhythm', 'ch_oathturned', .55),
+      ],
+      t5: [
+        K.capKeep('Turned Twice', 'ch_oathturned', 'wbkTurnTwice', () => ({ ab: 'ch_oathturned', vs: ['big', .65] }), () => `Oath Turned strikes bosses 65% harder and triggers Turned Twice.`),
+        K.capBoss('Final Vow', 'ch_oathturned'),
+      ],
+    },
+  ]);
+
+  if (typeof FORCES !== 'undefined' && FORCES.wardbound && typeof CHAMPS !== 'undefined' && CHAMPS.wb_varic) {
+    FORCES.wardbound.talents.holy = CHAMPS.wb_varic.tree;
+  }
+})();
+
+/* ================= ALL-FORCES HORIZONTAL SPELL-PEER BALANCE (TIER 1 + TIER 2) =================
+   Runs after z0..z5 so every Signature Spell across all 6 forces is a balanced, self-sufficient
+   horizontal peer with a distinct tactical role (no strict dominance, no solo-spell traps).
+   Uses ab.depthK (unlocked for both <1 and >1 in abilities.js & forces_zy_spells.js) so combat
+   hits and tooltip damage figures stay 100% in sync, plus clean cast/text wrappers where needed. */
+(function () {
+  if (typeof ABIL === 'undefined') return;
+
+  const tune = (id, o) => {
+    const ab = ABIL[id]; if (!ab) return null;
+    if (o.cd != null) ab.cd = o.cd;
+    if (o.mana != null) ab.mana = o.mana;
+    if (o.depthK != null) ab.depthK = o.depthK;
+    if (o.r != null) ab.r = o.r;
+    if (o.rr != null) ab.rr = o.rr;
+    if (o.by) {
+      ab.by = ab.by || {};
+      for (const k in o.by) ab.by[k] = o.by[k];
+    }
+    if (o.addText && typeof ab.text === 'function') {
+      const t0 = ab.text;
+      ab.text = function () {
+        const base = t0.apply(this, arguments);
+        const extra = typeof o.addText === 'function' ? o.addText.apply(this, arguments) : o.addText;
+        return extra ? `${base} ${extra}` : base;
+      };
+    }
+    return ab;
+  };
+
+  const wrapCast = (id, fn) => {
+    const ab = ABIL[id]; if (!ab || typeof ab.cast !== 'function') return;
+    const c0 = ab.cast;
+    ab.cast = function (t, st, tg, a) { return fn.call(this, c0, t, st, tg, a || ab); };
+  };
+
+  const shred = (c, amt, dur) => {
+    if (!c || c.dead) return;
+    c.shred = Math.max(c.shredT > 0 ? (c.shred || 0) : 0, amt);
+    c.shredT = Math.max(c.shredT || 0, dur || 5);
+  };
+
+  /* ============================================================================
+     TIER 1 — THE GROVE (Stag Lancer, Shifter, Nyssa)
+     ============================================================================ */
+
+  // 1. Stag Lancer: Boss Lancer vs Wall-Jumping Flanker vs Rooted Multi-Charge
+  tune('heroiccharge', {
+    cd: 7.5, mana: 65, depthK: 1.45,
+    by: { stun: [1.0, 1.05, 1.1, 1.15, 1.25, 1.35] },
+    addText: 'Shreds 5 armour for 5s and deals +25% extra damage to bosses and elites.',
+  });
+  wrapCast('heroiccharge', function (c0, t, st, c, ab) {
+    if (c && !c.dead) {
+      shred(c, 5, 5);
+      if (typeof abBig === 'function' && abBig(c) && typeof abHit === 'function') {
+        abHit(t, st, c, .75, 'phys');
+      }
+    }
+    return c0.call(this, t, st, c, ab);
+  });
+  tune('stampede', {
+    cd: 11.5, mana: 80, depthK: .95,
+    addText: 'Leaps cleanly over walls and allied units.',
+  });
+  tune('runthrough', { cd: 14, mana: 105, depthK: .85, by: { n: [4, 4, 4, 5, 5, 5] } });
+
+  // 2. Shifter: Rapid Stance Dancer vs Heavy Single-Target Swipe vs Tri-Form Hybrid
+  tune('shift', { cd: 6, mana: 30 });
+  tune('wildstrike', { cd: 9, mana: 65, depthK: 1.5, by: { hold: [3.2, 3.2, 3.5, 3.5, 4, 4] } });
+  tune('wildsurge', { cd: 14, mana: 105, depthK: .92 });
+
+  // 3. Nyssa (Hero): Full Bloom seeds a baseline spore stack first so it works 100% solo
+  {
+    const fb = tune('ch_fullbloom', {
+      cd: 15, mana: 105, by: { k: [1.4, 1.4, 1.4, 1.4, 1.4, 1.4] },
+      addText: 'Seeds fresh spores on foes in reach before bursting so it never whiffs solo.',
+    });
+    if (fb) {
+      fb.pick = function (t, st, ab, man) {
+        const L = abFoes(t, st, abReach(t, st, ab));
+        return L.length && (man || L.length >= 2 || L.some(abBig)) ? L : null;
+      };
+      wrapCast('ch_fullbloom', function (c0, t, st, L, ab) {
+        const list = Array.isArray(L) ? L : abFoes(t, st, abReach(t, st, ab));
+        for (const c of list) {
+          if (!c || c.dead) continue;
+          if (!c.poison || !c.poison.length) {
+            c.poison = c.poison || [];
+            c.poison.push({ dps: Math.max(8, abD(st) * .45), t: 4, src: t });
+          }
+        }
+        return c0.call(this, t, st, list, ab);
+      });
+    }
+  }
+
+  /* ============================================================================
+     TIER 1 — THE SILVER ORDER (Templar, Oathsworn, Aurelian, Morrow)
+     ============================================================================ */
+
+  // 4. Templar: Fast Armour-Cleaver vs Judgement Spinner vs Boss Drop
+  tune('so_crush', {
+    cd: 7, mana: 65, depthK: 1.08,
+    addText: 'Strips 4 armour from every ground foe struck for 5s.',
+  });
+  wrapCast('so_crush', function (c0, t, st, tg, ab) {
+    const r = c0.call(this, t, st, tg, ab);
+    G.delayed.push({ t: .58, fn: () => {
+      if (!abLive(t)) return;
+      for (const c of abFoes(t, t.st || st, abReach(t, t.st || st, ab), abWalker)) shred(c, 4, 5);
+    } });
+    return r;
+  });
+  tune('so_hallow', { cd: 13, mana: 90, depthK: .68 });
+  tune('so_hammerfall', { cd: 14, mana: 105, depthK: 1.18 });
+
+  // 5. Oathsworn: Fast Boss/Gate Stopper vs Dawn Push vs Challenge Aura
+  tune('so_bash', {
+    cd: 5.5, mana: 55, depthK: 1.4,
+    by: { kb: [.8, .8, .9, .9, 1.0, 1.1] },
+    addText: 'Applies 2 extra Judgement and stuns bosses 1.0s.',
+  });
+  wrapCast('so_bash', function (c0, t, st, c, ab) {
+    const r = c0.call(this, t, st, c, ab);
+    if (c && !c.dead) {
+      if (typeof soJudge === 'function') soJudge(c, 2, t);
+      if (typeof abBig === 'function' && abBig(c) && typeof stun === 'function') stun(c, 1.0, 1);
+    }
+    return r;
+  });
+  tune('so_rebuke', { cd: 14.5, mana: 105, depthK: .85, by: { slow: [.4, .4, .42, .42, .45, .45] } });
+
+  // 6. Aurelian (Hero): Team Haste Sweep vs Anti-Air Peel Cone vs Boss Duelist
+  tune('ch_lioncharge', { cd: 15, mana: 95, depthK: .68 });
+  tune('ch_fordstandard', {
+    cd: 10, mana: 75, depthK: 1.6,
+    addText: 'Grounds flyers hit for 3s so every unit can target them.',
+  });
+  wrapCast('ch_fordstandard', function (c0, t, st, tg, ab) {
+    const r = c0.call(this, t, st, tg, ab);
+    for (const c of abFoes(t, st, abReach(t, st, ab))) {
+      if (c && !c.dead && c.fly) c.lowT = Math.max(c.lowT || 0, G.time + 3);
+    }
+    return r;
+  });
+  tune('ch_lionsdue', { cd: 14, mana: 105, depthK: .95 });
+
+  // 7. Morrow (Hero): Wave Clear vs Fast Priority Execute vs Boss Mark
+  tune('ch_sentence', { cd: 13, mana: 90, depthK: .8 });
+  tune('ch_summons', {
+    cd: 7, mana: 65, depthK: 1.85,
+    addText: 'Stuns the target 1.3s (bosses 0.7s).',
+  });
+  wrapCast('ch_summons', function (c0, t, st, c, ab) {
+    const r = c0.call(this, t, st, c, ab);
+    if (c && !c.dead && typeof stun === 'function') stun(c, abBig(c) ? .7 : 1.3, 1);
+    return r;
+  });
+  tune('ch_verdict', {
+    cd: 14, mana: 100, depthK: 1.25,
+    addText: 'Also hits the marked target for a heavy immediate verdict blow.',
+  });
+  wrapCast('ch_verdict', function (c0, t, st, c, ab) {
+    const r = c0.call(this, t, st, c, ab);
+    if (c && !c.dead && typeof abHit === 'function') abHit(t, st, c, 1.4, 'arcane');
+    return r;
+  });
+
+  /* ============================================================================
+     TIER 1 — THE CONCLAVE (Severer, Spellblade, Pyroclast)
+     ============================================================================ */
+
+  // 8. Severer: Anti-Ward Assassin vs Balanced Boomerang vs Chokepoint Seam
+  tune('cc_sunder', {
+    cd: 8, mana: 65, depthK: 1.28,
+    addText: 'Deals +40% bonus damage to warded, shielded, or hasted foes.',
+  });
+  wrapCast('cc_sunder', function (c0, t, st, c, ab) {
+    const hadWard = !!(c && !c.dead && ((c.ward || 0) > 0 || (c.shield || 0) > 0 || (c.hasteT || 0) > G.time));
+    const r = c0.call(this, t, st, c, ab);
+    if (hadWard && c && !c.dead && typeof abHit === 'function') abHit(t, st, c, 1.2, 'magic');
+    return r;
+  });
+  tune('cc_shards', { cd: 9, mana: 75, depthK: .78 });
+  tune('cc_nullfield', {
+    cd: 11, mana: 80, depthK: 1.5, by: { dur: [4, 4, 4.5, 4.5, 5, 5] },
+    addText: 'Slows crossing foes 35% for 2s.',
+  });
+
+  // 9. Spellblade: Fast Gate-Intercept vs Anti-Ward Breaker vs Piercing Line
+  tune('cc_blinkstrike', { cd: 6.5, mana: 55, depthK: 1.2 });
+  tune('cc_sigilcleave', { cd: 10, mana: 75, depthK: 1.38, by: { dur: [4, 4, 4.5, 4.5, 5, 5] } });
+  tune('cc_spectral', { cd: 13, mana: 95, depthK: .65 });
+
+  // 10. Pyroclast: Close-Range Melt Cone vs Bouncing Harass vs Full-Lane Scorch
+  tune('cc_pyresigil', { cd: 8.5, mana: 75, depthK: 1.55 });
+  tune('cc_kindle', { cd: 11, mana: 85, depthK: .8 });
+  tune('cc_flamewave', { cd: 14, mana: 105, depthK: .82 });
+
+  /* ============================================================================
+     TIER 1 — THE STORMBORN (Clouddancer, Wolfguard, Skyhunter)
+     ============================================================================ */
+
+  // 11. Clouddancer: Storm Cloud vs Full-Reach Wet/Damage Rain Dance vs Balanced Skyleap
+  tune('sb_thunderhead', { cd: 12, mana: 95 });
+  tune('sb_downpour', {
+    cd: 11, mana: 80,
+    addText: 'Each beat also soaks every foe in reach for 4s, slows them 35%, deals 0.8× lightning damage, and builds Storm.',
+  });
+  wrapCast('sb_downpour', function (c0, t, st, p, ab) {
+    const r = c0.call(this, t, st, p, ab);
+    if (r === false) return r;
+    const n = Math.max(1, Math.round(byT(ab.by && ab.by.n ? ab.by.n : [4], t)));
+    const beat = (typeof SBC !== 'undefined' && SBC.dance && SBC.dance.beat) || .6;
+    for (let k = 0; k < n; k++) G.delayed.push({ t: k * beat + .05, fn: () => {
+      if (!abLive(t)) return;
+      const s = t.st || st;
+      abRun('sb_downpour', () => {
+        for (const c of abFoes(t, s, abReach(t, s, ab))) {
+          if (c.dead || c.ent || c.phased) continue;
+          if (typeof sbSoak === 'function') sbSoak(c, 4);
+          if (typeof chill === 'function') chill(c, { slow: .35, slowT: 1.2 }, null, t);
+          if (typeof abHit === 'function') abHit(t, s, c, .8, 'storm');
+        }
+      });
+      if (typeof sbGather === 'function') sbGather(1);
+    } });
+    return r;
+  });
+  tune('sb_stormdance', { cd: 14, mana: 105, depthK: .64 });
+
+  // 12. Wolfguard: Fast Priority Takedown vs Sustained Soak Pack vs Lightning Chain Pin
+  tune('sb_pounce', {
+    cd: 5.5, mana: 55, depthK: 1.32,
+    by: { stun: [.9, .95, 1.0, 1.05, 1.15, 1.25] },
+    addText: 'Deals +30% bonus damage to wet foes.',
+  });
+  wrapCast('sb_pounce', function (c0, t, st, c, ab) {
+    const wet = !!(c && !c.dead && c.wetT > G.time);
+    const r = c0.call(this, t, st, c, ab);
+    if (wet && c && !c.dead && typeof abHit === 'function') abHit(t, st, c, .9, 'phys');
+    return r;
+  });
+  tune('sb_packhowl', { cd: 13, mana: 95, by: { beat: [1.0, 1.0, .95, .95, .9, .85] } });
+  tune('sb_stormspear', { cd: 14, mana: 105, depthK: .92 });
+
+  // 13. Skyhunter: Flock Puller vs Flying Boss Stake vs AoE Crash Nuke
+  tune('sb_tether', { cd: 9, mana: 65, depthK: .82, by: { low: [2.5, 2.5, 2.8, 2.8, 3.2, 3.5] } });
+  tune('sb_downdraft', { cd: 9, mana: 50, depthK: 1.65, by: { dur: [5, 5, 5.5, 5.5, 6, 6.5] } });
+  tune('sb_skyfall', { cd: 14, mana: 105, depthK: .82, by: { low: [3.2, 3.2, 3.6, 3.6, 4.0, 4.4], jumps: [2, 2, 2, 3, 3, 3] } });
+
+  /* ============================================================================
+     TIER 1 — THE WARDBOUND (Oathbound, Masked Warden, Oathknife, Runecarver, Vowkeeper)
+     ============================================================================ */
+
+  // 14. Oathbound: Tight Root Slam vs Wide Armour-Shredding Cleave vs Push Anchor
+  tune('wb_swordplant', { cd: 8.5, mana: 70, r: 1.05, depthK: .92, by: { root: [1.4, 1.5, 1.6, 1.7, 1.8, 2.0] } });
+  tune('wb_wardflare', {
+    cd: 9, mana: 75, r: 1.7, depthK: 1.95,
+    addText: 'Strips 4 armour for 5s and deals +30% extra damage to rooted foes.',
+  });
+  wrapCast('wb_wardflare', function (c0, t, st, tg, ab) {
+    const r = c0.call(this, t, st, tg, ab);
+    const delay = (typeof WBC !== 'undefined' && WBC.flare && WBC.flare.at) || .2;
+    G.delayed.push({ t: delay, fn: () => {
+      if (!abLive(t)) return;
+      const s = t.st || st;
+      for (const c of abFoes(t, s, abReach(t, s, ab), abWalker)) {
+        if (c.dead) continue;
+        shred(c, 4, 5);
+        if (c.rootT > G.time && typeof wbHit === 'function') wbHit(t, s, c, s.dmg * .9, 'phys');
+      }
+    } });
+    return r;
+  });
+
+  // 15. Masked Warden: Cluster Bouncer (not 340-dmg boss cheese) vs High-Dmg Lane Shredder vs Zone
+  tune('wb_runevolley', {
+    cd: 10, mana: 75, depthK: .62,
+    addText: 'Built for clusters: bounces cleanly across groups.',
+  });
+  tune('wb_piercingshaft', {
+    cd: 9, mana: 75, depthK: 1.25,
+    addText: 'Strips 2 extra armour (5 total) along the line.',
+  });
+  wrapCast('wb_piercingshaft', function (c0, t, st, c, ab) {
+    const r = c0.call(this, t, st, c, ab);
+    if (c && !c.dead) shred(c, 5, 5);
+    return r;
+  });
+  tune('wb_wardarrow', { cd: 13, mana: 95 });
+
+  // 16. Oathknife: Single-Target Caster Assassin vs Twin Shredder vs 3-Caster Ward Purge
+  tune('wb_quietus', {
+    cd: 6.5, mana: 55, depthK: 1.38,
+    addText: 'Silences casters for 2s and drains 30 mana.',
+  });
+  wrapCast('wb_quietus', function (c0, t, st, c, ab) {
+    const r = c0.call(this, t, st, c, ab);
+    if (c && !c.dead) {
+      c.silT = Math.max(c.silT || 0, G.time + 2);
+      if (c.mana > 0) c.mana = Math.max(0, c.mana - 30);
+    }
+    return r;
+  });
+  tune('wb_sablestep', {
+    cd: 10, mana: 75, depthK: 1.0,
+    addText: 'Strips 4 armour for 5s and leaves targets Bleeding.',
+  });
+  wrapCast('wb_sablestep', function (c0, t, st, L, ab) {
+    const r = c0.call(this, t, st, L, ab);
+    const arr = Array.isArray(L) ? L : (L ? [L] : []);
+    for (const c of arr) if (c && !c.dead) {
+      shred(c, 4, 5);
+      if (typeof bleed === 'function') bleed(c, abD(st) * .45, 3, t);
+    }
+    return r;
+  });
+  tune('wb_oathhunt', {
+    cd: 14, mana: 100, depthK: .88,
+    addText: 'Strips wards/shields and silences casters hit for 1.5s.',
+  });
+  wrapCast('wb_oathhunt', function (c0, t, st, L, ab) {
+    const r = c0.call(this, t, st, L, ab);
+    const arr = Array.isArray(L) ? L : (L ? [L] : []);
+    for (const c of arr) if (c && !c.dead) {
+      if (c.ward > 0) c.ward = 0;
+      if (c.shield > 0) c.shield = 0;
+      c.silT = Math.max(c.silT || 0, G.time + 1.5);
+    }
+    return r;
+  });
+
+  // 17. Runecarver: Make ALL THREE spells 100% self-sufficient solo!
+  tune('wb_etch', {
+    cd: 9, mana: 75, depthK: 1.15,
+    addText: 'Etched marks automatically detonate after 3s (or on death) even without Detonate.',
+  });
+  wrapCast('wb_etch', function (c0, t, st, L, ab) {
+    const r = c0.call(this, t, st, L, ab);
+    const arr = (Array.isArray(L) ? L : (L ? [L] : [])).slice(0, byT(ab.by.n, t));
+    G.delayed.push({ t: 3.0, fn: () => {
+      if (!abLive(t)) return;
+      const s = t.st || st;
+      for (const c of arr) {
+        if (!c || c.dead) continue;
+        if (typeof wbSigOf === 'function' && wbSigOf(c) > 0 && typeof wbDetonate === 'function') {
+          abRun('wb_etch', () => wbDetonate(t, s, c, .85));
+        }
+      }
+    } });
+    return r;
+  });
+  {
+    const det = tune('wb_detonate', {
+      cd: 11, mana: 85,
+      addText: 'First etches +1 mark on every foe in reach so it can always trigger solo.',
+    });
+    if (det) {
+      det.pick = function (t, st, ab, man) {
+        const L = abFoes(t, st, abReach(t, st, ab));
+        if (!L.length) return null;
+        return man || L.length >= 2 || L.some(abBig) ? L : null;
+      };
+      wrapCast('wb_detonate', function (c0, t, st, L, ab) {
+        const arr = Array.isArray(L) ? L : abFoes(t, st, abReach(t, st, ab));
+        if (typeof wbSigil === 'function') for (const c of arr) if (c && !c.dead) wbSigil(c, 1, t);
+        return c0.call(this, t, st, arr, ab);
+      });
+    }
+  }
+  tune('wb_scribe', {
+    cd: 14, mana: 105,
+    addText: 'Flares every 1.8s, dealing bonus arcane damage to marked foes inside the circle.',
+  });
+  wrapCast('wb_scribe', function (c0, t, st, c, ab) {
+    const r = c0.call(this, t, st, c, ab);
+    const dur = byT(ab.by.dur, t), x = c ? c.x : t.x, z = c ? c.y : t.y;
+    const rad = (typeof WBC !== 'undefined' && WBC.scribe && WBC.scribe.r) || 1.3;
+    for (let at = 1.8; at <= dur; at += 1.8) G.delayed.push({ t: at, fn: () => {
+      if (!abLive(t)) return;
+      const s = t.st || st;
+      abRun('wb_scribe', () => inSplash(x, z, rad + .1, true, o => {
+        if (!o.dead && !o.ent && !o.phased && typeof wbHit === 'function') wbHit(t, s, o, s.dmg * .65, 'magic');
+      }));
+      if (typeof fxRing === 'function') fxRing(x, z, rad, '#c8a8ff');
+    } });
+    return r;
+  });
+
+  // 18. Vowkeeper: Rite of Holding buffed into a real Army Sustain + Haste Aura
+  if (typeof WBC !== 'undefined' && WBC.rite) WBC.rite.mend = .04;
+  tune('wb_rite', {
+    cd: 14, mana: 95,
+    addText: 'Also inspires affected Wardbound units with +15% attack speed for 6s.',
+  });
+  wrapCast('wb_rite', function (c0, t, st, tg, ab) {
+    const r = c0.call(this, t, st, tg, ab);
+    const rR = abReach(t, st, ab);
+    for (const o of G.towers) {
+      if (o && !o.wrecked && Math.hypot(o.x - t.x, o.y - t.y) <= rR) {
+        o.drumK = Math.max(o.drumT > G.time ? (o.drumK || 0) : 0, .15);
+        o.drumT = Math.max(o.drumT || 0, G.time + 6);
+      }
+    }
+    return r;
+  });
+
+  /* ============================================================================
+     TIER 2 — MILD NUMERIC & SOLO-SAFETY POLISH (13 Units & Heroes)
+     ============================================================================ */
+
+  // Ironhold: Ironbreaker Shield Shove & Siege Breaker Demolition solo-safety
+  tune('ih_shieldshove', {
+    cd: 6, mana: 55, depthK: 1.2,
+    by: { push: [.65, .65, .75, .75, .85, .95] },
+    addText: 'Stuns 0.6s.',
+  });
+  {
+    const dem = tune('ih_demolish', {
+      cd: 13, mana: 95,
+      addText: 'Plants 1 fresh charge on every ground foe in reach before detonating so it always works solo.',
+    });
+    if (dem) {
+      dem.pick = function (t, st, ab, man) {
+        const L = abFoes(t, st, abReach(t, st, ab), abWalker);
+        return L.length && (man || L.length >= 2 || L.some(abBig)) ? L : null;
+      };
+      wrapCast('ih_demolish', function (c0, t, st, L, ab) {
+        const arr = Array.isArray(L) ? L : abFoes(t, st, abReach(t, st, ab), abWalker);
+        if (typeof ihsStick === 'function') for (const c of arr) if (c && !c.dead && typeof ihsCharges === 'function' && ihsCharges(c) === 0) ihsStick(t, st, c, 1);
+        return c0.call(this, t, st, arr, ab);
+      });
+    }
+  }
+
+  // Grove: Briarwarden, Seedcaster, Bogwitch, Faelan
+  tune('thicket', { cd: 9.5, mana: 85, rr: 1.15, r: 1.15 });
+  tune('haze', { cd: 11, mana: 85 });
+  tune('bw_bogdue', { cd: 14, mana: 105, by: { hold: [2.2, 2.2, 2.4, 2.4, 2.6, 2.8] } });
+  tune('ch_huntermoon', { cd: 15, mana: 110, by: { dur: [5, 5, 5.5, 5.5, 6, 6] } });
+
+  // Silver: Sunlance Noon Sweep & Censer Thurible Sweep
+  tune('so_halo', { cd: 11, mana: 80, depthK: 1.35 });
+  tune('so_sweep', { cd: 9, mana: 75 });
+
+  // Conclave: Frostweaver Ice Coffin & Astrologer Grand Orrery
+  tune('cc_rimelance', { cd: 11, mana: 85, depthK: 1.4, by: { dur: [2.2, 2.2, 2.4, 2.4, 2.6, 2.8] } });
+  tune('cc_orrery', { cd: 14, mana: 105, depthK: 1.85 });
+
+  // Stormborn: Spiritwalker Ancestors' Toll solo-safety & Earthbinder Stone Totem
+  {
+    const rec = tune('sb_reckoning', {
+      cd: 9, mana: 75,
+      addText: 'Applies a fresh ancestral hex to unhexed foes in reach before triggering so it works solo.',
+    });
+    if (rec) {
+      rec.pick = function (t, st, ab, man) {
+        const L = abFoes(t, st, abReach(t, st, ab));
+        return L.length && (man || L.length >= 2 || L.some(abBig)) ? L : null;
+      };
+      wrapCast('sb_reckoning', function (c0, t, st, L, ab) {
+        const arr = Array.isArray(L) ? L : abFoes(t, st, abReach(t, st, ab));
+        for (const c of arr) {
+          if (!c || c.dead) continue;
+          if (!(c.sbHexT > G.time)) {
+            if (typeof sbHex === 'function') sbHex(c, t, abD(st) * 1.1, 4);
+            else { c.sbHexT = G.time + 4; c.sbHexD = abD(st) * 1.1; }
+          }
+        }
+        return c0.call(this, t, st, arr, ab);
+      });
+    }
+  }
+  tune('sb_stonetotem', { cd: 11, mana: 80 });
+
+  // Wardbound: Anvilguard Shield Wall
+  tune('wb_shieldwall', {
+    cd: 7.5, mana: 65,
+    addText: 'Stuns foes slammed for 0.5s.',
+  });
+  wrapCast('wb_shieldwall', function (c0, t, st, tg, ab) {
+    const r = c0.call(this, t, st, tg, ab);
+    for (const c of abFoes(t, st, abReach(t, st, ab), abWalker)) {
+      if (c && !c.dead && typeof stun === 'function') stun(c, .5, .6);
+    }
+    return r;
+  });
+
+  // Final sweep: ensure zero spells anywhere (including Thundergun's ih_slug) retain ab.ult or "Ultimate. " prefix
+  for (const sid in ABIL) {
+    const ab = ABIL[sid]; if (!ab) continue;
+    if (ab.ult) delete ab.ult;
+    if (typeof ab.blurb === 'string') ab.blurb = ab.blurb.replace(/^(?:Its\s+)?Ultimate\.\s*/i, '');
+    if (typeof ab.text === 'function' && !ab._ultClean) {
+      const t0 = ab.text; ab._ultClean = 1;
+      ab.text = function () {
+        const s = t0.apply(this, arguments);
+        return typeof s === 'string' ? s.replace(/^(?:Its\s+)?Ultimate\.\s*/i, '') : s;
+      };
+    }
+  }
+})();
+
 /* ================= SPELL FX: the look of every unit ability and commander spell =================
    Each spell gets four clear moments, all in its school's colours and its force's own style:
      cast    on the unit: a sigil at its feet and a glyph rising over it (a caster), or a flash of steel (a fighter)
@@ -73869,7 +82474,7 @@ const ELEM_FX_SPELLS = {
   cc_fireball: { unit: 'cc_pyroclast', el: 'fire', name: 'Fireball', basic: 1, layers: ['hand', 'core', 'trail', 'burst', 'ring', 'embers', 'smoke', 'light', 'ground'] },
   cc_pyresigil: { unit: 'cc_pyroclast', el: 'fire', name: 'Furnace Breath', layers: ['core', 'flames', 'embers', 'smoke', 'glow', 'light'] },
   cc_kindle: { unit: 'cc_pyroclast', el: 'fire', name: 'Skipping Flame', layers: ['core', 'trail', 'burst', 'ring', 'flames', 'embers', 'smoke', 'light', 'ground'] },
-  cc_flamewave: { unit: 'cc_pyroclast', el: 'fire', name: 'Phoenix', layers: ['core', 'flames', 'trail', 'burst', 'ring', 'embers', 'smoke', 'ground', 'light'] },
+  cc_flamewave: { unit: 'cc_pyroclast', el: 'fire', name: 'Molten Comet', layers: ['core', 'flames', 'trail', 'burst', 'ring', 'embers', 'smoke', 'ground', 'light'] },
   // (not spells: the burns the Pyroclasts set on foes, and the look of the shader every one of their flames is drawn by,
   // pyrotex.js; the lab loops the strike for both)
   cc_pyroburn: { unit: 'cc_pyroclast', el: 'fire', name: 'Burning foes', basic: 1, layers: ['flames', 'embers'] },
@@ -81496,7 +90101,8 @@ void main(){
     }
     vec3 c = base*lightAt(n, vW, sh, 0.)*bk*moodOf(n, smoothstep(-.12, .55, dot(n, uSunDir))*sh, 1.);
     c = mix(c, vCol*(2.6 + vX.z*2.), max(vEm, 0.));
-    c = c*vTint.rgb + vTint.a*vTint.rgb/max(1., max(vTint.r, max(vTint.g, vTint.b)));
+    if(vTint.a < -0.001){ c = iceSculpt(c, n, V, vW, vOP, sh, clamp(-vTint.a, 0., 1.), clamp(vTint.r, 0., 1.)); }
+    else { c = c*vTint.rgb + vTint.a*vTint.rgb/max(1., max(vTint.r, max(vTint.g, vTint.b))); }
     o = vec4(finish(c, vW), vX.x); return;
   }
   // a little more colour in the texture (image-to-3D bakes come out greyish) and its darks lifted a touch
@@ -82286,8 +90892,8 @@ function createRenderer(canvas, opt = {}) {
   const L = prog(VS_LIT, FS_LIT), S = prog(VS_SH, FS_SH), Q = prog(VS_Q, FS_Q), SC = prog(VS_SCR, FS_SCR), scVao = gl.createVertexArray();
   const FG = prog(VS_FOG, FS_FOG), fogVao = gl.createVertexArray();
   let STY = null;   // the sculpted models' stylised program (built the first time one is drawn)
-  const styProg = () => STY || (STY = prog(VS_STY, FS_STY));
   const scTex = new WeakMap();   // shared Image -> WebGLTexture cache (e.g. modular wall tiles sharing one atlas)
+  const styProg = () => STY || (STY = prog(VS_STY, FS_STY));
   let SSH = null; const sshProg = () => SSH || (SSH = prog(VS_SSH, FS_SH));   // (a rigged model's shadow, posed)
   let SK = null, SKSH = null;
   const skProg = () => SK || (SK = prog(VS_SKIN, FS_SKIN));
@@ -86910,6 +95516,20 @@ LOOK_DEF.oakmere = JSON.parse(JSON.stringify(LOOK_DEF.greatroot)); Object.assign
 LIGHT_DEF.snowpass = Object.assign({}, LIGHT_DEF.greatroot, { sun: '#fff4e4', sunI: 1.6, az: -48, el: 46, rim: .3, fill: .18, sky: '#b8d0f0', skyI: .6, gnd: '#dce6f4', gndI: .32, fog: '#2a3448', rays: 0 });
 MAP_MOOD.snowpass = { top: '#b4ccf0', topK: .16, key: '#fff0dc', keyK: .14, bounce: '#d4e2f4', bounceK: .18, env: 0 };
 LOOK_DEF.snowpass = JSON.parse(JSON.stringify(LOOK_DEF.greatroot)); Object.assign(LOOK_DEF.snowpass.fwd, { back: '#dce8ff', backI: .5, backAz: -48, backEl: 20, shSoft: 2.4, shFloor: .5, shTint: '#b4c6ea', shTintK: 1 });
+/* The owner's other Ember maps, painted as the Snowy Pass is (tools/embermap.mjs <export.png> <id> writes <id>paint.js; <id>light.js
+   is the lighting block of its 3D scene export, so the Lighting panel opens on it). One entry a map: its name, its line and the
+   ground colour under the painting until it decodes. Riverside and Alpine are the Silver Order's two opening battles
+   (region_homelands.js). Greatroot Way's light and look to start from; Ember's own light takes over (emberL). */
+const EMBER_PAINTED = {
+  riverside: { name: 'Riverside', blurb: 'A clearing beside a rushing river', under: '#5a7a3a' },
+  alpine: { name: 'Alpine', blurb: 'A mossy shelf high among the spruces', under: '#4f6e3c' },
+};
+const emberGlobal = n => { try { return (0, eval)('typeof ' + n + " !== 'undefined' ? " + n + ' : null'); } catch (e) { return null; } };
+for (const id in EMBER_PAINTED) {
+  LIGHT_DEF[id] = Object.assign({}, LIGHT_DEF.greatroot, { rays: 0 });
+  MAP_MOOD[id] = Object.assign({}, MAP_MOOD.greatroot || MAP_MOOD.meadow);
+  LOOK_DEF[id] = JSON.parse(JSON.stringify(LOOK_DEF.greatroot));
+}
 /* Greatroot Way in full 3D (?map3d=greatroot): a late-morning sun slanting in from the upper left through the canopy (dap*: its dapple on everything the
    sun lights, gl.js shadowAt uCookie: strength, the pools' size in world units, their sway, the edge's softness), warm amber
    on the bark, teal-green shade and a teal haze into the distance. Tuned in the Light Lab and baked. */
@@ -87248,6 +95868,13 @@ function buildEmberPainted(rect, under) {
 const SNOWPASS_WAY = [[1018, -40], [1015, 30], [1016, 100], [1016, 150], [1012, 192]];
 const snowpassPt = (px, py) => { const R = SNOWPASS_PAINT_RECT; return [+(R[0] + px / 2000 * R[2]).toFixed(3), +(R[1] + py / 800 * R[3]).toFixed(3)]; };
 if (typeof SNOWPASS_PAINT !== 'undefined') MAPS.snowpass = { name: 'Snowy Pass', blurb: 'Fog rolls through a frozen pass', entry: SNOWPASS_WAY.map(p => snowpassPt(p[0], p[1])), wide: true, pathIn: true, tun: [.12, 4.9], shootIn: -3 };
+// (each laid as the Snowy Pass is: a wide front, foes walk in down the field's middle from the top of the painting, EMBER_WAY in
+// the Ember frame's 2000 x 800 pixels, and leave past the ward line)
+const EMBER_WAY = [[1001, -40], [1001, 40], [1001, 110], [1001, 160], [1001, 192]];
+for (const id in EMBER_PAINTED) {
+  const R = emberGlobal(id.toUpperCase() + '_PAINT_RECT'), E = EMBER_PAINTED[id]; if (!R || !emberGlobal(id.toUpperCase() + '_PAINT')) continue;
+  MAPS[id] = { name: E.name, blurb: E.blurb, entry: EMBER_WAY.map(([px, py]) => [+(R[0] + px / 2000 * R[2]).toFixed(3), +(R[1] + py / 800 * R[3]).toFixed(3)]), wide: true, pathIn: true, tun: [.12, 4.9], shootIn: -3 };
+}
 
 /* ---------- map light: lantern/candle/fire glow baked to a top-down grid ---------- */
 function bakeLightMap(lights, rect) {
@@ -87347,6 +95974,22 @@ const THEMES = {
     build: () => typeof MW_PAINT !== 'undefined' ? buildMoonwoodPainted() : buildMoonwood(),
   },
 };
+// the owner's other Ember maps (EMBER_PAINTED): framed and fogged as the Snowy Pass is; green and sunlit, no snow
+function emberPaintedTheme(id) {
+  const ID = id.toUpperCase(), PAINT = emberGlobal(ID + '_PAINT'), FOG = emberGlobal(ID + '_FOG'), R = emberGlobal(ID + '_PAINT_RECT') || [-18.3, -5.6, 47.6, 22.7];
+  const M = emberGlobal(ID + '_FOG_MOTION') || { drift: [0, 0], noise: .1 };
+  return {
+    id, sunDir: nrm3([-.54, .73, -.42]), sunCol: [1.6, 1.25, .8], sky: [.2, .3, .3], gnd: [.14, .16, .09], fogHex: '#24463e',
+    pitch: 57, fitTop: R[1] + .1, fitBot: R[1] + R[3] - .1, fitOut: 1.08, noKeep: true, h: () => 0, fly: [.85, 1, .45],
+    camX: R[0] + R[2] / 2, viewW: R[2],
+    bendR: 1e5, shafts: 'none', amb: 'forest', ward: [.6, .95, .8], wardBare: true, inShade: 1, walkUpright: true, walkTilt: 0, walkRise: 0,
+    painted: PAINT ? { src: PAINT, rect: R, edge: 2.5, glint: false,
+      fog: FOG ? { src: FOG, drift: M.drift.map(v => v * .25), noise: M.noise, clear: [-.6, R[1] - 1, COLS + .6, ROWS + 1, 1.4, .32] } : null } : null,
+    build: () => buildEmberPainted(R, EMBER_PAINTED[id].under),
+    emberL: emberGlobal(ID + '_LIGHT'),   // (the map's own light, <id>light.js: never written to)
+  };
+}
+for (const id in EMBER_PAINTED) THEMES[id] = emberPaintedTheme(id);
 
 if (!THEMES.greatroot) delete THEMES.greatroot;
 // Mistfall Ledge: the moving picture is the ground, shown as made (no bend, no fog, no glint, its own light kept); the view
@@ -89060,7 +97703,8 @@ const EMBER_OWN = 'runehold.lightlab.ember';   // (this browser's own, by map: t
 function emberAdjFor(id) { return emberStateFor(id).a; }
 function emberStateFor(id) {   // { a, base }: the adjustments, and the light they were made on (emberlight.js)
   let ok = false, own = null;
-  try { ok = ptUnlocked(); if (ok) own = JSON.parse(localStorage.getItem(EMBER_OWN) || 'null'); } catch (e) {}
+  // this browser's own wherever the Lighting panel can make them (lightlab.js empAllowed), so what a player set there is kept
+  try { ok = ptUnlocked() || (typeof emberPanelAllowed === 'function' && emberPanelAllowed(id)); if (ok) own = JSON.parse(localStorage.getItem(EMBER_OWN) || 'null'); } catch (e) {}
   return emberState(id, own, ok, emberBaseNow(id));
 }
 // the fingerprint of the map's own light (worked out once)
@@ -89104,6 +97748,11 @@ function scene3dApply() {
      way           the foes' way in, [x, z, height] from past the top edge to the field's head (scene3dWay);
      light, mood, tone, fwd, theme, map, water     laid over the defaults above (theme: mistCol, mistAt ... as any THEMES entry). */
 const SCENE3D_MAPS = {
+  /* Riverside (the owner's Ember map, 6 Dec 2026): no 3D scene, only Ember's light for its painted map (maps.js THEMES.riverside
+     emberL, riversidelight.js), so the Lighting panel opens on it. Its packed scene would have no river (the export leaves the
+     simulated river's water out), so the painting stays the battlefield; emberSet reads this entry's (empty) extras. */
+  riverside: {},
+  alpine: {},   // (the Alpine map, the same: alpinelight.js)
   thornhive: {
     data: 'HIVE3D', asset: 'hive3ddata',
     re: { floor: /moss floor/i, water: /brook|waterfall|rivulet|cascade/i, fall: /waterfall|rivulet|cascade/i, sway: /sedge|woodrush/i, big: /oak|hive/i, keep: /oak|hive|briar|thorn/i },
@@ -99991,8 +108640,6 @@ function item(mesh, m, o) {
   if (o && o.tint) it.tint.set(o.tint); else it.tint.set(ONE_TINT);
   // a unit's cloth trailing its moves: [x, z], the world offset a unit of sway (set by the caller: forces_zz_life.js lfSec)
   it.sec = null; it.bones = null; it.clX = null;   // (clX: a unit's own throw of its cloth, unitmodels_cloth.js; bones: a rigged model's pose, set by its caller: unitmodels.js)
-  if (o && o.gBones) { if (!it._gbBuf || it._gbBuf.length !== o.gBones.length) it._gbBuf = new Float32Array(o.gBones.length); it._gbBuf.set(o.gBones); it.gBones = it._gbBuf; }
-  else it.gBones = null;
   return it;
 }
 // a rigged model's pose for this frame, copied into the draw item's own buffer (kept with the pooled item, so no new array a
@@ -100836,6 +109483,7 @@ function drawGridFx() {
   for (let k = 0; k < N; k++) {
     const i = k % COLS, j = (k / COLS) | 0;
     if (!wideMap() && RES[k]) QG.ground(i + .5, j + .5, .03, .48, .48, [.85, .25, .2, .28], 7, 0);   // (a wide front keeps no cell back: core.js spawnK)
+    else if (rockAt(k)) { QG.ground(i + .5, j + .5, .03, .48, .48, [.12, .1, .09, .42], 7, 0); QG.ground(i + .5, j + .5, .031, .3, .3, [.62, .56, .5, .16], 7, 0); }   // a rock or trunk: no building (solids.js)
     else if (!G.blk[k]) QG.ground(i + .5, j + .5, .03, .48, .48, [1, .95, .75, .07], 7, 0);
   }
 }
@@ -101001,12 +109649,10 @@ function drawCreeps(dt) {
     if (!c.fly && c.state === 'exit') fade = walkOff() ? clamp((exitY() - c.y) / 1.4, 0, 1) : clamp((GATE_Y - c.y) / .5, 0, 1);   // into the gate, or off down the path
     creepMatrix(_m, c, s, pop * (.35 + .65 * fade));
     const ph = c.age * c.def.spd * (c.spdM || 1) * 9 * (c.slowT > 0 ? 1 - c.slowF : 1) * (c.byWall ? .88 : 1) * (c.stunT > 0 && c.frostT > 0 ? 0 : 1) + c.anim;
-    let ck = model.castPose ? creepCastK(c) : 0;
-    if (c.type === 'rattlefang' && (c.castT > 0 || c.lunge > .05)) ck = Math.max(ck, c.castT > 0 ? Math.min(1, c.castT * 2) : c.lunge);
+    const ck = model.castPose ? creepCastK(c) : 0;
     const hid = (TH.walkUpright && c.ent && c.ent.length >= MAPS[G.map].entry.length) || (c.crest != null && c.ent && c.y < c.crest + .12);   // (or still coming up behind a crest)
       // (still behind the painted trunk: no shadow thrown out past it)
-    const drawOpts = { shadow: !hid, pile: c.pile ? (c.pileT < .8 ? c.pileT / .8 : 1) : 0, tint: tintFor(c), alpha: c.ent && TH.walkFade && c.age < TH.walkFade ? Math.max(.04, c.age / TH.walkFade) : c.ent && c.age < 1.1 && !TH.walkUpright ? Math.max(.04, c.age / 1.1) : c.phased ? .3 : c.etherOn ? .5 : c.def.lead === 'unseen' && !c.seen ? .2 + .06 * Math.sin(vt * 4 + c.anim) : model.alpha < 1 ? model.alpha : null, cast: ck, c };
-    drawModel(model, _m, ph, drawOpts);
+    drawModel(model, _m, ph, { shadow: !hid, pile: c.pile ? (c.pileT < .8 ? c.pileT / .8 : 1) : 0, tint: tintFor(c), alpha: c.ent && TH.walkFade && c.age < TH.walkFade ? Math.max(.04, c.age / TH.walkFade) : c.ent && c.age < 1.1 && !TH.walkUpright ? Math.max(.04, c.age / 1.1) : c.phased ? .3 : c.etherOn ? .5 : c.def.lead === 'unseen' && !c.seen ? .2 + .06 * Math.sin(vt * 4 + c.anim) : model.alpha < 1 ? model.alpha : null, cast: ck, c });
     if (ck > 0) drawCreepCast(c, s, model, ck);
     const r = c.def.r * cscale(c.type);
     if (tunK(c) > .02) { const k = tunK(c), ts = tunS(c); if (!TH.m3d && !hid) QG.ground(c.x + c.ox, c.y + c.oy, .025, r * ts * 1.1, r * ts * .5, [0, 0, 0, .3 * (1 - k * .6)], 2, 0); continue; }   // still in the woods: only a shape, no bars or marks
@@ -101049,7 +109695,7 @@ function drawCreeps(dt) {
   }
   for (const [id, s] of VS) if (!s.seen) {
     const c = s.c;
-    if (!c.leaked && !c.eaten) corpses.push(ragNew(c, s));
+    if (!c.leaked && !c.eaten) corpses.push(ragNew(c, s));   // the body goes down as a ragdoll, thrown by the killing blow
     VS.delete(id);
   }
 }
@@ -101060,14 +109706,11 @@ function drawWarband(c, r, pop) {
   if (c.rageT > 0) QADD.ground(c.x, c.y, .033, r * 1.35, r * 1.35, [1, .3, .2, .35], 4, .07);
   if (c.panicT > 0) QADD.bill(RD, x, top + .2 + .04 * Math.sin(vt * 12 + c.anim), z, .13, .13, [1, .95, .6, .9], 1, 0);
   if (d.pack) { const p = .5 + .5 * Math.sin(vt * 2 + c.anim); QADD.ground(c.x, c.y, .03, d.pack[0], d.pack[0], [.85, .85, 1, .05 + .03 * p], 3, .015); }
-  const vs_ = vstate(c);
-  if (d.thaw || (vs_ && vs_.tips && vs_.tips.torch)) {   // the torch: flickering flame & halo pinned to the animated torch cage tip
+  if (d.thaw) {   // the torch: a flickering flame and halo pinned to the model's torch tip, and a warm ring on the ground
     const f = vt * 11 + c.anim, fl = 1 + .18 * Math.sin(f) * Math.sin(f * .63 + 1);
-    const tp = (vs_ && vs_.tips && vs_.tips.torch) || (typeof ECO1_TORCH !== 'undefined' && c.type === 'torchbearer' ? M4.xf(creepMatrix(_mT, c, vs_, pop), ...ECO1_TORCH.tip) : [x, top * .95, z]);
-    const bigT = d.thaw ? 1 : .68;
-    QADD.bill(RD, tp[0], tp[1] + .05 * bigT, tp[2], .09 * bigT, .17 * fl * bigT, [1, .72, .32, .85], 2, 0);
-    QADD.bill(RD, tp[0], tp[1] + .04 * bigT, tp[2], .58 * bigT, .58 * bigT, [1, .55, .2, .24 * fl], 1, 0);
-    if (d.thaw) { QADD.ground(c.x, c.y, .03, d.thaw, d.thaw, [1, .6, .25, .08], 1, 0); QADD.ground(c.x, c.y, .032, d.thaw, d.thaw, [1, .65, .3, .12], 3, .015); }
+    const tp = typeof ECO1_TORCH !== 'undefined' && c.type === 'torchbearer' ? M4.xf(creepMatrix(_mT, c, vstate(c), pop), ...ECO1_TORCH.tip) : [x, top * .95, z];
+    if (c.tbFlameAt !== vt) { QADD.bill(RD, tp[0], tp[1] + .06, tp[2], .09, .17 * fl, [1, .72, .32, .8], 2, 0); QADD.bill(RD, tp[0], tp[1] + .04, tp[2], .62, .62, [1, .55, .2, .24 * fl], 1, 0); }   // (the rigged Torchbearer draws its own flame on its staff: models_lead9b_torchbearer.js)
+    QADD.ground(c.x, c.y, .03, d.thaw, d.thaw, [1, .6, .25, .08], 1, 0); QADD.ground(c.x, c.y, .032, d.thaw, d.thaw, [1, .65, .3, .12], 3, .015);
   }
   if (d.absorb) { const g = .55 + .08 * c.charge, p = .5 + .5 * Math.sin(vt * 7 + c.anim); QADD.bill(RD, x, top * .6, z, g, g, [.55, .8, 1, .22 + .04 * c.charge + .08 * p], 1, 0); }
   if (c.blockT > 0) { const b = c.blockT * 4; QADD.bill(RD, x, top * .5, z, r * 2.4, top * .9, [1, .85, .45, .45 * b], 1, 0); }
@@ -101421,8 +110064,7 @@ function ragThud(k) {
 }
 function drawCorpses(dt) {
   for (let i = corpses.length - 1; i >= 0; i--) {
-    const k = corpses[i];
-    k.t += dt;
+    const k = corpses[i]; k.t += dt;
     if (k.ghost) {   // a wraith: it simply fades as it sinks
       if (k.t > .45) { corpses.splice(i, 1); continue; }
       M4.trs(_m, k.x, k.y - k.t * .45, k.z, k.yaw, 0, 0, k.sc * Math.max(0, 1 - k.t * 2.2));
@@ -105318,6 +113960,1891 @@ function drawGnollCorpse(k, dt) {
           });
         }
       };
+      const groups = ['map3d', 'force:' + fId, 'battle', 'items', 'talents:' + fId];
+      if (typeof needAssets === 'function') Promise.all(groups.map(g => needAssets(g))).then(go, go);
+      else go();
+    };
+  } catch (e) {}
+})();
+
+/* ================= BEAST RIG v2 (Weighted Biomechanics, Deep Muscle & 3D Ragdoll Physics — RK + Ember) =================
+   All 23 rigged 8K Beast Minions across 3 unified 30-bone GPU-skinned rigs (quad, flyer, crawler):
+   - Native GameMesh + itemBones format -> renders natively in BOTH WebGL2 (gl.js) AND live 3D Ember (gameDraw.ts)!
+   - 4-Phase Weighted Biomechanical Gaits (Contact -> Weight-Absorption Compression -> Power Push-Off -> Articulated Swing)
+     locked strictly to real world displacement / physical stride -> ZERO foot-sliding at any speed!
+   - Traveling overlapping waves (pelvis -> spine -> chest -> neck -> head -> tail / thorax -> heavy lagging abdomen)
+   - Deep 2nd-order spring-damper physics on BOTH structural inertia (body drop/roll/pitch, heavy abdomen slosh, wingtip
+     aero-lag) AND dedicated muscle/soft-tissue bones (shoulders, haunches, belly, flight pecs, pulsing sacs, ears, mane)
+   - True 3D rigid-body + articulated spring-pendulum ragdoll deaths (8-corner ground collision, bounce, skid, gravity limbs)
+=========================================================================================================================== */
+
+const BEAST_NB = 30;
+const BEAST_SKIN_MAX = typeof SKIN_MAX !== 'undefined' ? SKIN_MAX : 40;
+
+const BEAST_QB = {
+  pelvis: 0, spine: 1, chest: 2, neck: 3, head: 4, jaw: 5, earL: 6, earR: 7,
+  fShL: 8, fUpL: 9, fLoL: 10, fPawL: 11,
+  fShR: 12, fUpR: 13, fLoR: 14, fPawR: 15,
+  hThL: 16, hShL: 17, hPawL: 18,
+  hThR: 19, hShR: 20, hPawR: 21,
+  tail1: 22, tail2: 23, mane: 24,
+  mShL: 25, mShR: 26, mBelly: 27, mHaunchL: 28, mHaunchR: 29,
+};
+
+const BEAST_FB = {
+  pelvis: 0, spine: 1, chest: 2, neck: 3, head: 4, jaw: 5, earL: 6, earR: 7,
+  wShL: 8, wInL: 9, wMidL: 10, wTipL: 11, wMemL: 12,
+  wShR: 13, wInR: 14, wMidR: 15, wTipR: 16, wMemR: 17,
+  legL: 18, footL: 19, legR: 20, footR: 21, tail1: 22, tail2: 23,
+  mPecL: 24, mPecR: 25, mBelly: 26, mBackL: 27, mBackR: 28, mHips: 29,
+};
+
+const BEAST_CB = {
+  thorax: 0, abdomen: 1, head: 2, mandL: 3, mandR: 4, crest: 5,
+  L1f: 6, L1t: 7, R1f: 8, R1t: 9,
+  L2f: 10, L2t: 11, R2f: 12, R2t: 13,
+  L3f: 14, L3t: 15, R3f: 16, R3t: 17,
+  L4f: 18, L4t: 19, R4f: 20, R4t: 21,
+  mAbd: 22, mAbdL: 23, mAbdR: 24, mBelly: 25, mThxL: 26, mThxR: 27, mRear: 28, mHead: 29,
+};
+
+const BEAST_TYPE_MAP = {
+  wolf: 'wolf', icewolf: 'icewolf', frostfang: 'frostfang', alpha: 'alpha',
+  greyghost: 'greyghost', stalker: 'stalker', carrion: 'carrion', gorr: 'gorr',
+  burrower: 'burrower', sandmaw: 'sandmaw', tunnelking: 'tunnelking',
+  bat: 'bat', stormbat: 'stormbat', nightwing: 'nightwing',
+  beetle: 'beetle', mire: 'mire', magma: 'magma', bloat: 'bloat', ironshell: 'ironshell',
+  arachnara: 'arachnara', broodmother: 'broodmother', silkweb: 'silkweb', spider: 'spider',
+};
+
+function isBeastRigType(type) {
+  return typeof BEAST_ASSETS !== 'undefined' && !!BEAST_TYPE_MAP[type] && !!BEAST_ASSETS.beasts[BEAST_TYPE_MAP[type]];
+}
+
+// Per-beast biomechanical personality, mass/weight, stride calibration, muscle & sac intensity
+const BEAST_STYLE = {
+  // Canines: sleek springy power, explosive gallop spine flex, snappy shoulder/haunch muscles
+  wolf:        { kind: 'wolf',    gait: 'canine',  strideK: 1.02, amp: .68, lift: .74, spineFlex: .28, bob: .062, shiftX: .028, roll: .11, weight: 1.05, musc: 1.35, em: .12, castCol: null },
+  icewolf:     { kind: 'wolf',    gait: 'canine',  strideK: 1.05, amp: .70, lift: .76, spineFlex: .29, bob: .064, shiftX: .028, roll: .11, weight: 1.08, musc: 1.38, em: .22, castCol: null },
+  frostfang:   { kind: 'wolf',    gait: 'canine',  strideK: 0.98, amp: .66, lift: .72, spineFlex: .26, bob: .068, shiftX: .034, roll: .13, weight: 1.35, musc: 1.55, em: .26, castCol: [.55, .85, 1] },
+  alpha:       { kind: 'wolf',    gait: 'canine',  strideK: 1.02, amp: .68, lift: .74, spineFlex: .27, bob: .066, shiftX: .032, roll: .12, weight: 1.28, musc: 1.50, em: .14, castCol: [.9, .75, .5] },
+  greyghost:   { kind: 'warg',    gait: 'canine',  strideK: 0.94, amp: .64, lift: .68, spineFlex: .24, bob: .064, shiftX: .038, roll: .14, weight: 1.38, musc: 1.55, em: .22, castCol: [.7, .65, 1] },
+  stalker:     { kind: 'wolf',    gait: 'canine',  strideK: 1.04, amp: .70, lift: .76, spineFlex: .30, bob: .060, shiftX: .026, roll: .11, weight: 1.00, musc: 1.30, em: .38, castCol: [.8, .4, 1] },
+  // Heavy Predators (Carrion Beast & Gorr): natural grounded canine lope/run with powerful solid torso!
+  carrion:     { kind: 'heavy',   gait: 'canine',  runBias: .68, strideK: 0.94, amp: .58, lift: .52, spineFlex: .15, bob: .040, shiftX: .012, roll: .048, weight: 1.35, musc: .52, em: .10, castCol: null },
+  gorr:        { kind: 'heavy',   gait: 'canine',  runBias: .48, strideK: 0.88, amp: .54, lift: .48, spineFlex: .12, bob: .038, shiftX: .014, roll: .050, weight: 1.50, musc: .58, em: .14, castCol: [.95, .38, .28] },
+  // Armored Burrowers: low heavy horned stomp, crisp solid carapace, digging foreclaw weight
+  burrower:    { kind: 'armored', gait: 'heavy',   strideK: 0.74, amp: .50, lift: .46, spineFlex: .07, bob: .028, shiftX: .012, roll: .042, weight: 1.40, musc: .45, em: .10, castCol: null },
+  sandmaw:     { kind: 'armored', gait: 'heavy',   strideK: 0.72, amp: .48, lift: .44, spineFlex: .07, bob: .030, shiftX: .014, roll: .046, weight: 1.55, musc: .48, em: .12, castCol: [1, .78, .38] },
+  tunnelking:  { kind: 'armored', gait: 'heavy',   strideK: 0.74, amp: .50, lift: .46, spineFlex: .08, bob: .034, shiftX: .016, roll: .050, weight: 1.65, musc: .52, em: .15, castCol: [.95, .7, .4] },
+  // Winged Flyers: explosive aerodynamic downstroke + buoyant lift surge + swooping glide recovery
+  bat:         { kind: 'bat',     gait: 'fly',     wingHz: 1.85,  flap: 1.05, fold: .58, bob: .115, weight: 1.00, musc: 1.45, em: .12, castCol: null },
+  stormbat:    { kind: 'bat',     gait: 'fly',     wingHz: 2.25,  flap: 1.08, fold: .62, bob: .105, weight: 0.95, musc: 1.50, em: .36, castCol: null },
+  nightwing:   { kind: 'queen',   gait: 'fly',     wingHz: 1.32,  flap: 0.92, fold: .48, bob: .105, weight: 1.35, musc: 1.55, em: .24, castCol: [.65, .38, 1] },
+  // Crawlers: Armored Scarabs/Beetles (rock-solid rigid chitinous shell; ONLY crisp grounded legs scuttle underneath!)
+  beetle:      { kind: 'beetle',  gait: 'crawler', strideK: 0.44, swing: .48, lift: .56, bob: 0, shiftX: 0, roll: 0, weight: 1.40, musc: 0, sac: 0, em: .10, castCol: null },
+  mire:        { kind: 'bloat',   gait: 'crawler', strideK: 0.42, swing: .44, lift: .50, bob: 0, shiftX: 0, roll: 0, weight: 1.95, musc: 0, sac: 0, em: .36, castCol: [.45, 1, .35] },
+  magma:       { kind: 'beetle',  gait: 'crawler', strideK: 0.46, swing: .50, lift: .58, bob: 0, shiftX: 0, roll: 0, weight: 1.48, musc: 0, sac: 0, em: .44, castCol: null },
+  bloat:       { kind: 'bloat',   gait: 'crawler', strideK: 0.44, swing: .46, lift: .52, bob: 0, shiftX: 0, roll: 0, weight: 1.65, musc: 0, sac: 0, em: .38, castCol: null },
+  ironshell:   { kind: 'beetle',  gait: 'crawler', strideK: 0.46, swing: .48, lift: .56, bob: 0, shiftX: 0, roll: 0, weight: 1.85, musc: 0, sac: 0, em: .26, castCol: [.65, .85, 1] },
+  // Crawlers: Spiders (steady sculpted thorax; crisp grounded 2-link IK spider legs + subtle rear abdomen motion only!)
+  arachnara:   { kind: 'spider',  gait: 'spider',  strideK: 0.40, swing: .52, lift: .64, bob: 0, shiftX: 0, roll: 0, weight: 1.65, musc: 0, sac: .42, em: .20, castCol: [.95, .35, .45] },
+  broodmother: { kind: 'drider',  gait: 'spider',  strideK: 0.40, swing: .52, lift: .62, bob: 0, shiftX: 0, roll: 0, weight: 1.60, musc: 0, sac: .40, em: .26, castCol: [.6, 1, .35] },
+  silkweb:     { kind: 'spider',  gait: 'spider',  strideK: 0.42, swing: .54, lift: .64, bob: 0, shiftX: 0, roll: 0, weight: 1.35, musc: 0, sac: .40, em: .24, castCol: [.85, .5, 1] },
+  spider:      { kind: 'spider',  gait: 'spider',  strideK: 0.54, swing: .50, lift: .60, bob: 0, shiftX: 0, roll: 0, weight: 1.00, musc: 0, sac: .38, em: .18, castCol: null },
+};
+
+/* ---------- Native GameMesh unpacking (compatible with BOTH gl.js AND Ember gameDraw.ts) ---------- */
+function _bB64(s) {
+  const b = atob(s), n = b.length, u = new Uint8Array(n);
+  for (let i = 0; i < n; i++) u[i] = b.charCodeAt(i);
+  return u.buffer;
+}
+
+const _BEAST_MESH = {};
+const _BEAST_STATE = new WeakMap();
+
+function getBeastMesh(id) {
+  if (_BEAST_MESH[id]) return _BEAST_MESH[id];
+  if (typeof BEAST_ASSETS === 'undefined' || !BEAST_ASSETS.beasts[id]) return null;
+  const a = BEAST_ASSETS.beasts[id];
+  const rigInfo = BEAST_ASSETS.rigs[a.rig];
+  const p16 = new Int16Array(_bB64(a.pos));
+  const n8  = new Int8Array(_bB64(a.nor));
+  const u16 = new Uint16Array(_bB64(a.uv));
+  const idx = a.idx32 ? new Uint32Array(_bB64(a.idx)) : new Uint16Array(_bB64(a.idx));
+  const j8  = new Uint8Array(_bB64(a.jnt));
+  const w8  = new Uint8Array(_bB64(a.wgt));
+
+  const nc = idx.length, ps = a.E / 32767;
+  const pos  = new Float32Array(nc * 3);
+  const nor  = new Float32Array(nc * 3);
+  const uv   = new Float32Array(nc * 2);
+  const col  = new Float32Array(nc * 3).fill(1);
+  const ext  = new Float32Array(nc * 2);
+  const bone = new Float32Array(nc * 2);
+  const bw   = new Float32Array(nc);
+
+  const minY = a.min[1], spanY = Math.max(.2, a.max[1] - a.min[1]);
+  const st = BEAST_STYLE[id] || {};
+  const em = st.em || 0;
+  for (let k = 0; k < nc; k++) {
+    const v = idx[k], v3 = v * 3, v2 = v * 2, v4 = v * 4, k3 = k * 3, k2 = k * 2;
+    const px = p16[v3] * ps, py = p16[v3 + 1] * ps, pz = p16[v3 + 2] * ps;
+    pos[k3] = px; pos[k3 + 1] = py; pos[k3 + 2] = pz;
+    let nx = n8[v3] / 127, ny = n8[v3 + 1] / 127, nz = n8[v3 + 2] / 127;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    nx /= nl; ny /= nl; nz /= nl;
+    nor[k3] = nx; nor[k3 + 1] = ny; nor[k3 + 2] = nz;
+    uv[k2] = u16[v2] / 65535; uv[k2 + 1] = u16[v2 + 1] / 65535;
+    const hy = clamp((py - minY) / spanY, 0, 1);
+    const footAO = .68 + .32 * Math.pow(hy, .52);
+    const hemiAO = .80 + .20 * clamp(ny * .5 + .5, 0, 1);
+    const ao = footAO * hemiAO;
+    col[k3] = ao; col[k3 + 1] = ao * .98; col[k3 + 2] = ao * .96;
+    if (em > 0) ext[k2 + 1] = em * (.35 + .65 * hy);
+    const b0 = j8[v4], b1 = j8[v4 + 1], w0 = w8[v4], w1 = w8[v4 + 1], ws = w0 + w1;
+    if (ws > 0) { bone[k2] = b0; bone[k2 + 1] = b1; bw[k] = w0 / ws; }
+    else { bone[k2] = 0; bone[k2 + 1] = 0; bw[k] = 1; }
+  }
+
+  const par = rigInfo.parents, rest = a.rest, tails = a.tails;
+  const dOff = new Array(BEAST_NB);
+  for (let i = 0; i < BEAST_NB; i++) {
+    const p = par[i];
+    dOff[i] = p < 0
+      ? [rest[i][0], rest[i][1], rest[i][2]]
+      : [rest[i][0] - rest[p][0], rest[i][1] - rest[p][1], rest[i][2] - rest[p][2]];
+  }
+
+  const m = {
+    id, rig: a.rig, pos, nor, col, ext, uv, bone, bw, count: nc,
+    min: a.min.slice(), max: a.max.slice(),
+    rest, tails, par, dOff, meta: a.meta,
+    gl: new Map(),
+  };
+  if (typeof Image !== 'undefined') {
+    const img = new Image(); img.decoding = 'async'; img.src = a.tex;
+    m.tex = img;
+  }
+  return _BEAST_MESH[id] = m;
+}
+
+function preloadBeastAssets() {
+  if (typeof BEAST_ASSETS === 'undefined') return;
+  for (const k in BEAST_ASSETS.beasts) getBeastMesh(k);
+}
+
+/* ================= DEEP 2ND-ORDER SPRING-DAMPER BODY, MUSCLE & SECONDARY PHYSICS ================= */
+function newBeastPhys() {
+  return {
+    // Structural mass-inertia springs (visible at 57deg camera: weighted step compression, stumble, sac heave, wing aero-lag!)
+    bodyY: 0, bodyYV: 0,
+    bodyRx: 0, bodyRxV: 0,
+    bodyRz: 0, bodyRzV: 0,
+    abdY: 0, abdYV: 0, abdX: 0, abdXV: 0, // heavy spider/beetle abdomen inertia!
+    wingLag: 0, wingLagV: 0, memLag: 0, memLagV: 0, // bat wingtip & membrane air-load lag!
+    // Dedicated volumetric muscle / soft-tissue bone springs
+    m1Y: 0, m1YV: 0, m1Z: 0, m1ZV: 0, m1F: 0,
+    m2Y: 0, m2YV: 0, m2Z: 0, m2ZV: 0, m2F: 0,
+    bY:  0, bYV:  0, bZ:  0, bZV:  0, bF:  0,
+    h1:  0, h1V:  0, h1F: 0,
+    h2:  0, h2V:  0, h2F: 0,
+    sec1Y: 0, sec1YV: 0, sec1X: 0, sec1XV: 0,
+    sec2Y: 0, sec2YV: 0, sec2X: 0, sec2XV: 0,
+    ear: 0, earV: 0,
+    mane: 0, maneV: 0,
+    bank: 0, bankV: 0,
+    // Step phase contact trackers (detect exact footstrike events for weighted impulses & heavy dust puffs!)
+    lastU1: 0, lastU2: 0, lastU3: 0, lastU4: 0, lastHit: 0, lastYaw: null,
+  };
+}
+function _bsp(p, v, tgt, k, d, dt) {
+  const a = (tgt - p) * k - v * d;
+  v += a * dt; p += v * dt;
+  return [p, v];
+}
+function _bWrap(u) { return ((u % 1) + 1) % 1; }
+
+function _emitStepDust(c, weight) {
+  if (!c || weight < 1.32 || typeof VLIVE === 'undefined' || !VLIVE || !G || !G.parts) return;
+  const n = weight >= 1.75 ? 2 : 1;
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, sp = R_(.22, .55) * (weight * .55);
+    part({
+      k: 'smoke', x: c.x + (c.ox || 0) + R_(-.14, .14), z: c.y + (c.oy || 0) + R_(-.14, .14),
+      h: .04, vx: Math.cos(a) * sp, vz: Math.sin(a) * sp, vh: R_(.10, .28),
+      drag: 4.5, life: R_(.24, .38), max: .38, size: R_(.07, .12) * Math.min(1.4, weight * .7), col: '#b8a888',
+    });
+  }
+}
+
+function stepBeastPhys(P, dt, opts) {
+  const h = Math.min(dt, .033);
+  if (h <= 0) return;
+  const { rig, ph, speed, yaw, hit, relHit, cast, lunge, musc, sac, weight, dead, slam,
+    flex1, flex2, flexH1, flexH2, strikeA, strikeB, strikeC, strikeD, downThrust, creep } = opts;
+  const wt = weight || 1;
+
+  let dyaw = 0;
+  if (P.lastYaw != null && !dead) {
+    let d = yaw - P.lastYaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+    dyaw = clamp(d / Math.max(h, .008), -9, 9);
+  }
+  P.lastYaw = yaw;
+
+  // Exact footstrike impact shockwaves! (Drives visible weight catch through body, belly, shoulders, haunches & sacs!)
+  if (!dead && (speed > .05 || rig === 'flyer')) {
+    const spGain = rig === 'flyer' ? 1.2 : clamp(.55 + speed * .55, .45, 1.55);
+    if (strikeA) {
+      // Front-Left / Tripod-A / Wing Power-Downstroke!
+      const imp = 1.65 * musc * spGain;
+      P.bodyYV  -= (rig === 'flyer' ? -1.45 : 1.05) * wt * spGain; // flyers SURGE UP on power stroke; walkers DROP into weight catch!
+      P.bodyRxV += (rig === 'flyer' ? -.75 : .62) * wt * spGain;
+      P.bodyRzV += (rig === 'flyer' ? 0 : .78) * wt * spGain;
+      P.m1YV -= imp * 1.55; P.m2YV -= imp * .85; P.bYV -= imp * 1.75; P.h2V -= imp * 1.45;
+      P.abdYV -= imp * 1.45; P.abdXV += imp * .95;
+      P.earV += imp * 1.45; P.maneV += imp * 1.35;
+      P.sec1XV += imp * .85;
+      if (rig === 'flyer') { P.wingLagV -= 3.8 * spGain; P.memLagV -= 4.6 * spGain; }
+      else _emitStepDust(creep, wt);
+    }
+    if (strikeB) {
+      // Front-Right / Tripod-B!
+      const imp = 1.65 * musc * spGain;
+      P.bodyYV  -= 1.05 * wt * spGain;
+      P.bodyRxV += .62 * wt * spGain;
+      P.bodyRzV -= .78 * wt * spGain;
+      P.m2YV -= imp * 1.55; P.m1YV -= imp * .85; P.bYV -= imp * 1.75; P.h1V -= imp * 1.45;
+      P.abdYV -= imp * 1.45; P.abdXV -= imp * .95;
+      P.earV += imp * 1.45; P.maneV += imp * 1.35;
+      P.sec1XV += imp * .85;
+      if (rig !== 'flyer') _emitStepDust(creep, wt);
+    }
+    if (strikeC) {
+      // Hind-Left drive strike (quadrupeds)
+      const imp = 1.25 * musc * spGain;
+      P.bodyRxV -= .55 * wt * spGain;
+      P.bZV += imp * 1.15; P.h1V -= imp * 1.75; P.sec1XV -= imp * .95;
+    }
+    if (strikeD) {
+      // Hind-Right drive strike (quadrupeds)
+      const imp = 1.25 * musc * spGain;
+      P.bodyRxV -= .55 * wt * spGain;
+      P.bZV += imp * 1.15; P.h2V -= imp * 1.75; P.sec1XV -= imp * .95;
+    }
+  }
+
+  // Directional hit impact shockwave! (Visible physical flinch, stagger & soft-tissue ripple!)
+  if (hit > P.lastHit + .018) {
+    const hi = (2.4 + hit * 3.2) * musc;
+    const rh = relHit != null ? relHit : Math.PI;
+    const hitPitch = Math.cos(rh), hitRoll = -Math.sin(rh);
+    P.bodyRxV += hitPitch * 3.2;
+    P.bodyRzV += hitRoll * 3.4;
+    P.bodyYV  -= 1.35 * wt;
+    P.abdYV   -= hi * 1.6; P.abdXV += hitRoll * hi * 1.8;
+    P.m1ZV -= hi * 1.9; P.m2ZV -= hi * 1.9; P.bZV -= hi * 2.2;
+    P.m1YV += hi * 1.1; P.m2YV += hi * 1.1; P.bYV -= hi * 1.5;
+    P.h1V  -= hi * 1.3; P.h2V  -= hi * 1.3;
+    P.earV -= hi * 3.2; P.maneV -= hi * 2.8; P.sec1XV -= hi * 2.8; P.sec1YV += hitRoll * hi * 2.2;
+    if (rig === 'flyer') { P.wingLagV += 4.2; P.memLagV -= 4.8; }
+  }
+  P.lastHit = hit;
+
+  // Heavy ground-slam shockwave on death impact!
+  if (slam > 0) {
+    const sl = slam * musc * 2.8;
+    P.bodyYV -= sl * 1.4;
+    P.abdYV  -= sl * 2.8; P.abdXV += R_(-1, 1) * sl * 1.6;
+    P.bYV    -= sl * 2.8; P.bZV  += sl * 1.9;
+    P.m1YV   -= sl * 2.4; P.m2YV -= sl * 2.4;
+    P.h1V    -= sl * 2.1; P.h2V  -= sl * 2.1;
+    P.earV   += sl * 3.6; P.maneV += sl * 3.0; P.sec1XV += sl * 2.8;
+    if (rig === 'flyer') { P.wingLagV += sl * 3.5; P.memLagV += sl * 4.2; }
+  }
+
+  // Muscle tension & living breathing/sac-pulsing targets
+  const pulse = dead ? 0 : Math.sin(vt * (sac > 1.2 ? 4.6 : 3.0) + ph * .2) * (sac > 1.2 ? .18 : .06);
+  const f1 = dead ? 0 : clamp((flex1 || 0) + (cast || 0) * .75 + (lunge || 0) * .85 + pulse * (sac || 1), -.25, 1.6) * musc;
+  const f2 = dead ? 0 : clamp((flex2 || 0) + (cast || 0) * .75 + (lunge || 0) * .85 + pulse * (sac || 1), -.25, 1.6) * musc;
+  P.m1F += (f1 - P.m1F) * Math.min(1, h * 15);
+  P.m2F += (f2 - P.m2F) * Math.min(1, h * 15);
+  P.bF  += (((dead ? 0 : pulse * 1.45 + (cast || 0) * .42) * musc) - P.bF) * Math.min(1, h * 11);
+  P.h1F += (((dead ? 0 : (flexH1 || 0)) * musc) - P.h1F) * Math.min(1, h * 15);
+  P.h2F += (((dead ? 0 : (flexH2 || 0)) * musc) - P.h2F) * Math.min(1, h * 15);
+
+  // Tuned 2nd-order springs (heavy beasts & squishy sacs have lower natural frequency -> weighty organic follow-through!)
+  const isSquishy = (sac || 0) > 1.15;
+  const kBody = Math.max(58, 125 / Math.sqrt(wt));
+  const dBody = Math.max(5.5, 9.2 / Math.sqrt(wt));
+  [P.bodyY,  P.bodyYV]  = _bsp(P.bodyY,  P.bodyYV,  0, kBody, dBody, h);
+  [P.bodyRx, P.bodyRxV] = _bsp(P.bodyRx, P.bodyRxV, 0, kBody * .92, dBody * .95, h);
+  [P.bodyRz, P.bodyRzV] = _bsp(P.bodyRz, P.bodyRzV, 0, kBody * .88, dBody * .92, h);
+
+  const kAbd = isSquishy ? 62 : 105, dAbd = isSquishy ? 4.4 : 6.8;
+  [P.abdY, P.abdYV] = _bsp(P.abdY, P.abdYV, 0, kAbd, dAbd, h);
+  [P.abdX, P.abdXV] = _bsp(P.abdX, P.abdXV, -dyaw * (isSquishy ? .22 : .10), kAbd * .85, dAbd * .88, h);
+
+  const aeroTgt = dead ? 0 : -(downThrust || 0) * .35;
+  [P.wingLag, P.wingLagV] = _bsp(P.wingLag, P.wingLagV, aeroTgt, 95, 6.8, h);
+  [P.memLag,  P.memLagV]  = _bsp(P.memLag,  P.memLagV,  aeroTgt * 1.4, 72, 5.2, h);
+
+  const kM = isSquishy ? 78 : Math.max(105, 155 / Math.sqrt(wt));
+  const dM = isSquishy ? 5.2 : Math.max(7.2, 9.4 / Math.sqrt(wt));
+  const kB = isSquishy ? 68 : Math.max(82, 108 / Math.sqrt(wt));
+  const dB = isSquishy ? 4.6 : Math.max(5.6, 7.0 / Math.sqrt(wt));
+
+  [P.m1Y, P.m1YV] = _bsp(P.m1Y, P.m1YV, 0, kM, dM, h);
+  [P.m1Z, P.m1ZV] = _bsp(P.m1Z, P.m1ZV, 0, kM * .94, dM * .95, h);
+  [P.m2Y, P.m2YV] = _bsp(P.m2Y, P.m2YV, 0, kM, dM, h);
+  [P.m2Z, P.m2ZV] = _bsp(P.m2Z, P.m2ZV, -dyaw * (isSquishy ? .18 : .06), kM * .94, dM * .95, h);
+  [P.bY,  P.bYV]  = _bsp(P.bY,  P.bYV,  0, kB, dB, h);
+  [P.bZ,  P.bZV]  = _bsp(P.bZ,  P.bZV,  0, kB * 1.05, dB * 1.05, h);
+  [P.h1,  P.h1V]  = _bsp(P.h1,  P.h1V,  0, 165, 9.8, h);
+  [P.h2,  P.h2V]  = _bsp(P.h2,  P.h2V,  0, 165, 9.8, h);
+
+  // Secondary tail whip, ears, mane & turn-banking inertia!
+  const tailTgt = dead ? 0 : Math.sin(ph - .85) * .36 * Math.min(1, speed + .2);
+  [P.sec1Y, P.sec1YV] = _bsp(P.sec1Y, P.sec1YV, tailTgt - dyaw * .24, 62, 5.4, h);
+  [P.sec1X, P.sec1XV] = _bsp(P.sec1X, P.sec1XV, 0, 72, 6.2, h);
+  [P.sec2Y, P.sec2YV] = _bsp(P.sec2Y, P.sec2YV, P.sec1Y * 1.48 - P.sec1YV * .09, 46, 4.4, h);
+  [P.sec2X, P.sec2XV] = _bsp(P.sec2X, P.sec2XV, P.sec1X * 1.38, 56, 5.2, h);
+  [P.ear,   P.earV]   = _bsp(P.ear,   P.earV,   0, 128, 7.6, h);
+  [P.mane,  P.maneV]  = _bsp(P.mane,  P.maneV,  0, 78, 6.4, h);
+  const bankTgt = dead ? 0 : clamp(-dyaw * (rig === 'flyer' ? .20 : .085), -.48, .48);
+  [P.bank,  P.bankV]  = _bsp(P.bank,  P.bankV,  bankTgt, 62, 8.2, h);
+}
+
+/* ================= SKELETON POSE BUFFER & COLUMN-MAJOR 3x4 PACKER (GL + EMBER) ================= */
+const _bRot = Array.from({ length: BEAST_NB }, () => [0, 0, 0]);
+const _bOff = Array.from({ length: BEAST_NB }, () => [0, 0, 0]);
+const _bScl = Array.from({ length: BEAST_NB }, () => [1, 1, 1]);
+const _bWorld = Array.from({ length: BEAST_NB }, () => new Float32Array(16));
+const _bLoc = new Float32Array(16);
+const _bBonesScratch = new Float32Array(BEAST_SKIN_MAX * 12);
+for (let i = BEAST_NB; i < BEAST_SKIN_MAX; i++) {
+  const k = i * 12;
+  _bBonesScratch[k] = 1; _bBonesScratch[k + 5] = 1; _bBonesScratch[k + 10] = 1;
+}
+
+function clearBeastPose() {
+  for (let i = 0; i < BEAST_NB; i++) {
+    _bRot[i][0] = _bRot[i][1] = _bRot[i][2] = 0;
+    _bOff[i][0] = _bOff[i][1] = _bOff[i][2] = 0;
+    _bScl[i][0] = _bScl[i][1] = _bScl[i][2] = 1;
+  }
+}
+const bSetR = (b, rx, ry, rz) => { _bRot[b][0] = rx; _bRot[b][1] = ry; _bRot[b][2] = rz; };
+const bAddR = (b, rx, ry, rz) => { _bRot[b][0] += rx; _bRot[b][1] += ry; _bRot[b][2] += rz; };
+const bSetO = (b, x, y, z) => { _bOff[b][0] = x; _bOff[b][1] = y; _bOff[b][2] = z; };
+const bAddO = (b, x, y, z) => { _bOff[b][0] += x; _bOff[b][1] += y; _bOff[b][2] += z; };
+const bSetS = (b, sx, sy, sz) => { _bScl[b][0] = sx; _bScl[b][1] = sy; _bScl[b][2] = sz; };
+
+function solveBeastFK(mesh, bonesOut) {
+  const par = mesh.par, rest = mesh.rest, dOff = mesh.dOff;
+  for (let i = 0; i < BEAST_NB; i++) {
+    const d = dOff[i], o = _bOff[i], r = _bRot[i], s = _bScl[i];
+    M4.trs(_bLoc, d[0] + o[0], d[1] + o[1], d[2] + o[2], r[1], r[0], r[2], s[0], s[1], s[2]);
+    const p = par[i];
+    if (p < 0) _bWorld[i].set(_bLoc);
+    else M4.mul(_bWorld[i], _bWorld[p], _bLoc);
+
+    const W = _bWorld[i], rx = -rest[i][0], ry = -rest[i][1], rz = -rest[i][2];
+    const tx = W[0] * rx + W[4] * ry + W[8]  * rz + W[12];
+    const ty = W[1] * rx + W[5] * ry + W[9]  * rz + W[13];
+    const tz = W[2] * rx + W[6] * ry + W[10] * rz + W[14];
+    const k = i * 12;
+    bonesOut[k + 0] = W[0]; bonesOut[k + 1] = W[1]; bonesOut[k + 2]  = W[2];  bonesOut[k + 3]  = tx;
+    bonesOut[k + 4] = W[4]; bonesOut[k + 5] = W[5]; bonesOut[k + 6]  = W[6];  bonesOut[k + 7]  = ty;
+    bonesOut[k + 8] = W[8]; bonesOut[k + 9] = W[9]; bonesOut[k + 10] = W[10]; bonesOut[k + 11] = tz;
+  }
+}
+
+function applyBeastMusclePose(rig, P, st, isDead) {
+  if (!P) return;
+  const sac = st.sac || 1;
+  // Apply structural spring inertia directly to core bones so weight & impacts read crisply at 57deg!
+  if (!isDead) {
+    const bY  = clamp(P.bodyY  * .048, -.055, .055);
+    const bRx = clamp(P.bodyRx * .14, -.22, .22);
+    const bRz = clamp(P.bodyRz * .14, -.22, .22);
+    if (rig === 'quad') {
+      const solidQ = (st.kind === 'heavy' || st.kind === 'armored') ? .42 : .80;
+      bAddO(BEAST_QB.pelvis, 0, bY * solidQ, 0);
+      bAddR(BEAST_QB.spine, bRx * .28 * solidQ, 0, bRz * .22 * solidQ);
+      bAddR(BEAST_QB.chest, bRx * .34 * solidQ, 0, bRz * .26 * solidQ);
+      bAddR(BEAST_QB.head,  bRx * .26 * solidQ, 0, -bRz * .20 * solidQ);
+    } else if (rig === 'flyer') {
+      bAddO(BEAST_FB.pelvis, 0, bY * 1.15, 0);
+      bAddR(BEAST_FB.spine, bRx * .55, 0, bRz * .45);
+      const wL = clamp(P.wingLag * .32, -.38, .38);
+      const mL = clamp(P.memLag  * .38, -.48, .48);
+      bAddR(BEAST_FB.wTipL, wL * .5, -wL * .4,  wL);
+      bAddR(BEAST_FB.wTipR, wL * .5,  wL * .4, -wL);
+      bAddR(BEAST_FB.wMemL, mL, 0, -mL * .35);
+      bAddR(BEAST_FB.wMemR, mL, 0,  mL * .35);
+    } else {
+      // Beetles stay 100% rigid; spiders keep thorax steady and add ONLY a subtle rear-abdomen settle!
+      if (st.kind === 'spider' || st.kind === 'drider') {
+        const aY = clamp(P.abdY * .055, -.05, .05);
+        const aX = clamp(P.abdX * .045, -.04, .04);
+        bAddR(BEAST_CB.abdomen, aY, aX, aX * .35);
+      }
+    }
+  }
+
+  if (rig === 'quad') {
+    const qm = (st.kind === 'heavy' || st.kind === 'armored') ? .42 : .62;
+    const s1y = clamp(P.m1Y * .058 * qm, -.026, .026), s1z = clamp(P.m1Z * .048 * qm, -.022, .022);
+    const s2y = clamp(P.m2Y * .058 * qm, -.026, .026), s2z = clamp(P.m2Z * .048 * qm, -.022, .022);
+    const by  = clamp(P.bY  * .068 * qm, -.030, .030), bz  = clamp(P.bZ  * .052 * qm, -.024, .024);
+    const h1  = clamp(P.h1  * .055 * qm, -.025, .025), h2  = clamp(P.h2  * .055 * qm, -.025, .025);
+    const f1 = clamp(P.m1F * .10 * qm, -.04, .11), f2 = clamp(P.m2F * .10 * qm, -.04, .11);
+    const fB = clamp(P.bF  * .10 * qm, -.04, .11);
+    const q1 = clamp(P.h1F * .10 * qm, -.04, .11), q2 = clamp(P.h2F * .10 * qm, -.04, .11);
+    const sq1 = clamp(-P.m1Y * .18 * qm, -.08, .08), sq2 = clamp(-P.m2Y * .18 * qm, -.08, .08), sqB = clamp(-P.bY * .20 * qm, -.09, .09);
+
+    bSetO(BEAST_QB.mShL, 0, s1y, s1z);
+    bSetS(BEAST_QB.mShL, 1 + f1 + sq1 * .65, 1 - f1 * .32 - sq1, 1 + f1 * 1.15 + sq1 * .6);
+    bSetO(BEAST_QB.mShR, 0, s2y, s2z);
+    bSetS(BEAST_QB.mShR, 1 + f2 + sq2 * .65, 1 - f2 * .32 - sq2, 1 + f2 * 1.15 + sq2 * .6);
+    bSetO(BEAST_QB.mBelly, 0, by, bz);
+    bSetS(BEAST_QB.mBelly, 1 + fB + sqB * .78, 1 - fB * .32 - sqB, 1 + fB * 1.08 + sqB * .62);
+    bSetO(BEAST_QB.mHaunchL, 0, h1, h1 * .38);
+    bSetS(BEAST_QB.mHaunchL, 1 + q1, 1 - q1 * .4, 1 + q1 * 1.18);
+    bSetO(BEAST_QB.mHaunchR, 0, h2, h2 * .38);
+    bSetS(BEAST_QB.mHaunchR, 1 + q2, 1 - q2 * .4, 1 + q2 * 1.18);
+
+    bAddR(BEAST_QB.tail1, clamp(P.sec1X * .55, -.45, .45), clamp(P.sec1Y * .75, -.55, .55), 0);
+    bAddR(BEAST_QB.tail2, clamp(P.sec2X * .70, -.55, .55), clamp(P.sec2Y * .90, -.65, .65), 0);
+    if (st.kind !== 'heavy') bAddR(BEAST_QB.mane, clamp(P.mane * .18, -.14, .14), clamp(P.sec1Y * .12, -.10, .10), 0);
+    const eX = clamp(P.ear * .38, -.32, .32);
+    bAddR(BEAST_QB.earL, eX, 0, -eX * .32);
+    bAddR(BEAST_QB.earR, eX, 0,  eX * .32);
+  } else if (rig === 'flyer') {
+    const p1 = clamp(P.m1F * .28, -.10, .36), p2 = clamp(P.m2F * .28, -.10, .36);
+    const by = clamp(P.bY  * .12, -.062, .062), bz = clamp(P.bZ * .10, -.055, .055);
+    const sq = clamp(-P.m1Y * .44, -.20, .20);
+    bSetO(BEAST_FB.mPecL, 0, clamp(P.m1Y * .09, -.048, .048), clamp(P.m1Z * .09, -.048, .048));
+    bSetS(BEAST_FB.mPecL, 1 + p1 + sq * .55, 1 - p1 * .32 - sq, 1 + p1 * 1.25 + sq * .55);
+    bSetO(BEAST_FB.mPecR, 0, clamp(P.m2Y * .09, -.048, .048), clamp(P.m2Z * .09, -.048, .048));
+    bSetS(BEAST_FB.mPecR, 1 + p2 + sq * .55, 1 - p2 * .32 - sq, 1 + p2 * 1.25 + sq * .55);
+    bSetO(BEAST_FB.mBelly, 0, by, bz);
+    bSetS(BEAST_FB.mBelly, 1 + clamp(P.bF * .22, -.10, .26), 1 - clamp(P.bF * .14, -.10, .20), 1 + clamp(P.bF * .24, -.10, .28));
+    bSetS(BEAST_FB.mBackL, 1 + p1 * .85, 1 - p1 * .25, 1 + p1 * .95);
+    bSetS(BEAST_FB.mBackR, 1 + p2 * .85, 1 - p2 * .25, 1 + p2 * .95);
+    bSetO(BEAST_FB.mHips, 0, by * .8, 0);
+    bAddR(BEAST_FB.tail1, clamp(P.sec1X * .65, -.55, .55), clamp(P.sec1Y * .95, -.75, .75), 0);
+    bAddR(BEAST_FB.tail2, clamp(P.sec2X * .85, -.65, .65), clamp(P.sec2Y * 1.15, -.90, .90), 0);
+    const eX = clamp(P.ear * .45, -.40, .40);
+    bAddR(BEAST_FB.earL, eX, 0, -eX * .3);
+    bAddR(BEAST_FB.earR, eX, 0,  eX * .3);
+  } else {
+    // Hard-shelled scarabs/beetles have rigid chitinous backs — NEVER warp or squish their carapace/abdomen!
+    if (st.kind !== 'spider' && st.kind !== 'drider') return;
+    const sK = Math.min(2.1, sac);
+    const ay = clamp(P.m1Y * .155 * sK, -.095, .095);
+    const az = clamp(P.m1Z * .125 * sK, -.078, .078);
+    const lx = clamp(P.m2Z * .135 * sK, -.082, .082);
+    const by = clamp(P.bY  * .135 * sK, -.082, .082);
+    const sqA = clamp(-P.m1Y * .62 * sK, -.32, .32);
+    const fA = clamp(P.m1F * .26 * sK, -.12, .38);
+    const fB = clamp(P.bF  * .24 * sK, -.11, .32);
+    const tL = clamp(P.h1F * .22, -.08, .26), tR = clamp(P.h2F * .22, -.08, .26);
+
+    bSetO(BEAST_CB.mAbd, lx * .75, ay, az);
+    bSetS(BEAST_CB.mAbd, 1 + fA + sqA * .80, 1 - fA * .35 - sqA, 1 + fA * 1.10 + sqA * .70);
+    bSetO(BEAST_CB.mAbdL,  lx * .95, ay * .85, az * .55);
+    bSetS(BEAST_CB.mAbdL, 1 + fA * .85 + sqA * .55, 1 - sqA * .65, 1 + fA * .85);
+    bSetO(BEAST_CB.mAbdR,  lx * .95, ay * .85, az * .55);
+    bSetS(BEAST_CB.mAbdR, 1 + fA * .85 + sqA * .55, 1 - sqA * .65, 1 + fA * .85);
+    bSetO(BEAST_CB.mBelly, 0, by, az * .45);
+    bSetS(BEAST_CB.mBelly, 1 + fB + sqA * .55, 1 - fB * .28 - sqA * .65, 1 + fB);
+    bSetO(BEAST_CB.mThxL, 0, clamp(P.h1 * .07, -.045, .045), 0);
+    bSetS(BEAST_CB.mThxL, 1 + tL, 1 - tL * .35, 1 + tL);
+    bSetO(BEAST_CB.mThxR, 0, clamp(P.h2 * .07, -.045, .045), 0);
+    bSetS(BEAST_CB.mThxR, 1 + tR, 1 - tR * .35, 1 + tR);
+    bSetO(BEAST_CB.mRear, lx * 1.05, ay * 1.25, az * 1.0);
+    bSetS(BEAST_CB.mRear, 1 + fA * .7, 1 - sqA * .55, 1 + fA * 1.0);
+    bSetS(BEAST_CB.mHead, 1 + fB * .6, 1 - fB * .25, 1 + fB * .6);
+  }
+}
+
+/* ================= 4-PHASE WEIGHTED BIOMECHANICAL GAIT SOLVERS ================= */
+const _qLegTmp = [0, 0, 0, 0]; // [upper, lower/knee, paw, stanceWeight]
+
+// 4-Phase Quadruped FRONT Leg: firm grounded stance (paw stays on dirt!) + crisp tucked swing reach!
+function _evalQuadLeg(u, stride, lift, wt, stanceFrac, out) {
+  let up, lo, paw, stW = 0;
+  if (u < stanceFrac) {
+    const s = u / stanceFrac; // 0 (paw strike) -> 1 (push-off)
+    const sweep = s + .06 * Math.sin(s * Math.PI * 2);
+    up = (-stride * .88) + sweep * (stride * 1.76);
+    // Subtle weight-bearing elbow flex at mid-stance, extending cleanly down at push-off so front paw stays planted!
+    const absorb = Math.exp(-Math.pow((s - .28) / .20, 2)) * (.14 * Math.min(1.4, wt));
+    const extOff = Math.pow(Math.max(0, (s - .62) / .38), 1.4) * (-.14 * stride);
+    lo = .04 + absorb + extOff;
+    // Counter-level front paw flat on the ground through stance!
+    paw = clamp(-(up + lo) * .42, -.28, .28);
+    stW = Math.sin(s * Math.PI);
+  } else {
+    const w = (u - stanceFrac) / (1 - stanceFrac); // 0 (lift-off) -> 1 (next contact)
+    const e = w * w * (3 - 2 * w);
+    const reach = Math.sin(w * Math.PI) * .12 * stride;
+    up = (stride * .88) - e * (stride * 1.76) - reach;
+    const tuck = Math.pow(Math.sin(Math.pow(w, .82) * Math.PI), 1.25);
+    lo = .04 + tuck * (lift * .88);
+    paw = .22 * Math.pow(1 - w, 1.8) - Math.sin(w * Math.PI) * .28;
+  }
+  out[0] = up; out[1] = lo; out[2] = paw; out[3] = stW;
+  return out;
+}
+
+// 4-Phase Digitigrade Canine HIND Leg (hip -> knee -> hock -> paw):
+// Keeps hind paws FIRMLY GROUNDED throughout stance (extending downward at push-off!) and sweeps low & forward under the belly on swing!
+function _evalQuadHindLeg(u, stride, lift, wt, stanceFrac, out) {
+  let th, sh, paw, stW = 0;
+  if (u < stanceFrac) {
+    const s = u / stanceFrac; // 0 (hind footstrike under belly) -> 1 (powerful ground push-off)
+    const sweep = s + .05 * Math.sin(s * Math.PI * 2);
+    th = (-stride * .86) + sweep * (stride * 1.66);
+    // Counter-angle shin so hind paw stays PLANTED on the ground (extends straight down at push-off instead of kicking up!)
+    const touchFlex = (1 - s) * (1 - s) * (.16 * stride);
+    const midAbsorb = Math.exp(-Math.pow((s - .35) / .22, 2)) * (.08 * Math.min(1.4, wt));
+    const pushExt   = Math.pow(Math.max(0, (s - .45) / .55), 1.25) * (-.42 * stride);
+    sh = touchFlex + midAbsorb + pushExt;
+    // Hock/paw counter-levels flat on the dirt through stance, pushing down into toe-off!
+    paw = clamp(-(th + sh) * .58, -.32, .22);
+    stW = Math.sin(s * Math.PI);
+  } else {
+    const w = (u - stanceFrac) / (1 - stanceFrac); // 0 (lift-off) -> 1 (forward gather & plant)
+    const e = w * w * (3 - 2 * w);
+    const gather = Math.sin(w * Math.PI) * .12 * stride;
+    th = (stride * .80) - e * (stride * 1.66) - gather;
+    // Compact low clearance fold ONLY while driving forward under the belly — NEVER kicking up behind the rump!
+    const arch = Math.sin(w * Math.PI);
+    const startExt = (1 - w) * (1 - w) * (-.42 * stride);
+    const endFlex  = w * w * (.16 * stride);
+    sh = startExt + endFlex + Math.pow(arch, 1.35) * (lift * .54);
+    // Hock flexes forward during swing so the hind paw tucks neatly under the belly!
+    paw = -arch * (lift * .42) - clamp(th + sh, -.4, .4) * .25;
+  }
+  out[0] = th; out[1] = sh; out[2] = paw; out[3] = stW;
+  return out;
+}
+
+// Precompute exact rest-pose 2-link leg geometry (socket, knee, foot in each leg's vertical plane) for analytical IK!
+function _getCrawlerLegGeom(mesh) {
+  if (mesh._cLegGeom) return mesh._cLegGeom;
+  const g = {};
+  const sb = { 1: [6, 7], 2: [10, 11], 3: [14, 15], 4: [18, 19] };
+  for (const sl in sb) {
+    const [fi, ti] = sb[sl];
+    const S = mesh.rest[fi], K = mesh.rest[ti], F = mesh.tails[ti];
+    if (!S || !K || !F) continue;
+    const dx = F[0] - S[0], dz = F[2] - S[2];
+    const rF = Math.hypot(dx, dz);
+    if (rF < .03) continue;
+    const ux = dx / rF, uz = dz / rF;
+    const kR = (K[0] - S[0]) * ux + (K[2] - S[2]) * uz, kY = K[1] - S[1];
+    const fR = rF, fY = F[1] - S[1];
+    const L1 = Math.hypot(kR, kY), L2 = Math.hypot(fR - kR, fY - kY);
+    if (L1 < .02 || L2 < .02) continue;
+    g[sl] = {
+      ux, uz, fR, fY, L1, L2,
+      a0: Math.atan2(kY, kR),
+      b0: Math.atan2(fY - kY, fR - kR),
+      minD: Math.abs(L1 - L2) + .022,
+      maxD: L1 + L2 - .012,
+    };
+  }
+  return mesh._cLegGeom = g;
+}
+
+// Exact 2-Link Planar IK for ANY spider or beetle leg (works identically for flat scarabs AND tall arched big spiders!):
+function _solveCrawlerLegIK(lg, liftY, dR, out) {
+  const tR = Math.max(.06, lg.fR + dR);
+  const tY = lg.fY + liftY;
+  const d = clamp(Math.hypot(tR, tY), lg.minD, lg.maxD);
+  const cosA = clamp((lg.L1 * lg.L1 + d * d - lg.L2 * lg.L2) / (2 * lg.L1 * d), -1, 1);
+  const a = Math.atan2(tY, tR) + Math.acos(cosA); // knee-UP arachnid/insect arch!
+  const nKR = lg.L1 * Math.cos(a), nKY = lg.L1 * Math.sin(a);
+  const b = Math.atan2(tY - nKY, tR - nKR);
+  const dFem = a - lg.a0;
+  const dTib = (b - lg.b0) - dFem;
+  out[0] = clamp(dFem, -.95, .95);
+  out[1] = clamp(dTib, -1.25, 1.25);
+  return out;
+}
+
+// 4-Phase Grounded Arthropod Leg Cycle: [hipYaw, footLiftY, radialPush, stanceWeight]
+function _evalCrawlerLeg(u, swing, stepH, out) {
+  const STANCE = .58;
+  let yawS, liftY, dR, stW = 0;
+  if (u < STANCE) {
+    const s = u / STANCE;
+    yawS = (1 - 2 * s) * swing;
+    liftY = 0;
+    dR = Math.sin(s * Math.PI) * .014;
+    stW = Math.sin(s * Math.PI);
+  } else {
+    const w = (u - STANCE) / (1 - STANCE);
+    const e = w * w * (3 - 2 * w);
+    yawS = (-1 + 2 * e) * swing;
+    const arch = Math.pow(Math.sin(w * Math.PI), .82);
+    liftY = arch * stepH;
+    dR = arch * .032;
+  }
+  out[0] = yawS; out[1] = liftY; out[2] = dR; out[3] = stW;
+  return out;
+}
+
+function poseQuadLive(mesh, type, st, ph, dt, opts) {
+  const move = opts.move, speed = opts.speed, cast = opts.cast, lunge = opts.lunge, hit = opts.hit, dizzy = opts.dizzy, enraged = opts.enraged;
+  const wt = st.weight || 1;
+  clearBeastPose();
+
+  const isCanine = st.gait === 'canine';
+  const isHeavyBody = st.kind === 'heavy' || st.kind === 'armored';
+  const gallop = isCanine ? clamp(Math.max(st.runBias || 0, (speed - .82) / .82), 0, 1) * move : 0;
+  const trot = move * (1 - gallop);
+
+  // Normalized 0..1 cycle per leg:
+  // - Heavy / Trot: diagonal pairs (FL=0, HR=0.08, FR=0.50, HL=0.58) with 60% grounded stance!
+  // - Predatory Rotary Gallop: FL=0.00, FR=0.14 (staggered forehand catch!), HL=0.50, HR=0.64 (explosive hind drive!), 48% stance!
+  const u0 = _bWrap(ph / TAU);
+  const uFL = u0;
+  const uFR = _bWrap(u0 + .50 * (1 - gallop) + .14 * gallop);
+  const uHL = _bWrap(u0 + .56 * (1 - gallop) + .50 * gallop);
+  const uHR = _bWrap(u0 + .06 * (1 - gallop) + .64 * gallop);
+
+  // Detect exact footstrike crossings (u wraps past 0!) for real weighted impulses!
+  let strikeA = false, strikeB = false, strikeC = false, strikeD = false;
+  if (opts.phys && dt > 0 && move > .1) {
+    if (uFL < opts.phys.lastU1 && opts.phys.lastU1 > .5) strikeA = true;
+    if (uFR < opts.phys.lastU2 && opts.phys.lastU2 > .5) strikeB = true;
+    if (uHL < opts.phys.lastU3 && opts.phys.lastU3 > .5) strikeC = true;
+    if (uHR < opts.phys.lastU4 && opts.phys.lastU4 > .5) strikeD = true;
+    opts.phys.lastU1 = uFL; opts.phys.lastU2 = uFR; opts.phys.lastU3 = uHL; opts.phys.lastU4 = uHR;
+  }
+
+  const stanceF = .62 - .13 * gallop;
+  const amp = st.amp * (.84 + .22 * gallop) * move;
+  const lift = st.lift * (.84 + .20 * gallop) * move;
+
+  _evalQuadLeg(uFL, amp, lift, wt * move, stanceF, _qLegTmp);
+  const fUpL = _qLegTmp[0], fLoL = _qLegTmp[1], fPawL = _qLegTmp[2], stFL = _qLegTmp[3];
+  _evalQuadLeg(uFR, amp, lift, wt * move, stanceF, _qLegTmp);
+  const fUpR = _qLegTmp[0], fLoR = _qLegTmp[1], fPawR = _qLegTmp[2], stFR = _qLegTmp[3];
+  const hMul = isHeavyBody ? .96 : 1.04;
+  _evalQuadHindLeg(uHL, amp * hMul, lift * .90, wt * move, stanceF, _qLegTmp);
+  const hThL = _qLegTmp[0], hShL = _qLegTmp[1], hPawL = _qLegTmp[2], stHL = _qLegTmp[3];
+  _evalQuadHindLeg(uHR, amp * hMul, lift * .90, wt * move, stanceF, _qLegTmp);
+  const hThR = _qLegTmp[0], hShR = _qLegTmp[1], hPawR = _qLegTmp[2], stHR = _qLegTmp[3];
+
+  // 1. Weighted Pelvis: crisp grounded stride drop without rubbery sideways S-curving!
+  const dropWave = Math.sin(ph * 2 - 2.35) * .68 - Math.cos(ph * 4 - 4.70) * .18;
+  const gallDrop = -Math.exp(-Math.pow((u0 - .14) / .14, 2)) * .75 + Math.exp(-Math.pow((u0 - .58) / .18, 2)) * .62;
+  const idleB = Math.sin(vt * 2.8 + (opts.seed || 0)) * (1 - move * .65);
+  const pelvY = ((dropWave - .12) * st.bob * trot + (gallDrop - .12) * st.bob * 1.15 * gallop) + idleB * .008 + cast * .04;
+  const latShift = Math.sin(ph - .28) * (st.shiftX || .018) * (trot + .35 * gallop);
+  const surgeZ = Math.cos(ph * 2 - 1.15) * (isHeavyBody ? .010 : .018) * wt * move;
+  const bank = opts.phys ? opts.phys.bank * (isHeavyBody ? .40 : .85) : 0;
+  const pelvRoll = (Math.sin(ph - .34) * st.roll * (trot + .45 * gallop)) + bank;
+  const pelvPitch = (-Math.sin(ph - .25) * st.spineFlex * .50 * gallop) + Math.max(0, -dropWave) * (isHeavyBody ? .025 : .05) * wt * trot - cast * .22 + lunge * .14;
+  const yawK = isHeavyBody ? .028 : .075;
+  const pelvYaw = -Math.cos(ph - .12) * yawK * trot;
+
+  bSetO(BEAST_QB.pelvis, latShift, pelvY, surgeZ);
+  bSetR(BEAST_QB.pelvis, pelvPitch, pelvYaw, pelvRoll);
+
+  // 2. Clean Traveling Wave Up Spine -> Chest -> Neck -> Head (solid ribcage on heavy beasts!)
+  const breath = Math.sin(vt * 3.0 + (opts.seed || 0)) * .022;
+  const spFlex = Math.cos(ph - .42) * st.spineFlex * gallop;
+  const spNod  = Math.max(0, -Math.sin(ph * 2 - 2.75)) * (isHeavyBody ? .024 : .055) * wt * trot;
+  const spRoll = -Math.sin(ph - .62) * st.roll * .52 * (trot + .4 * gallop);
+  const spYaw  =  Math.cos(ph - .45) * yawK * 1.05 * trot;
+  bSetR(BEAST_QB.spine, spFlex + spNod + breath - cast * .15 + lunge * .16, spYaw, spRoll);
+
+  const chFlex = Math.cos(ph - .82) * st.spineFlex * .85 * gallop;
+  const chNod  = Math.max(0, -Math.sin(ph * 2 - 3.08)) * (isHeavyBody ? .022 : .050) * wt * trot;
+  const chRoll = -Math.sin(ph - .92) * st.roll * .45 * (trot + .35 * gallop);
+  const chYaw  =  Math.cos(ph - .76) * yawK * 1.10 * trot;
+  bSetR(BEAST_QB.chest, chFlex + chNod + breath - cast * .18, chYaw, chRoll);
+
+  // Neck & Head counter-stabilize gaze onto target with delayed weighted nod!
+  const hdNod = Math.sin(ph * 2 - 3.35) * (isHeavyBody ? .028 : .050) * wt * trot - Math.cos(ph - 1.12) * st.spineFlex * .55 * gallop;
+  const hdStabY = -(pelvYaw + spYaw + chYaw) * .72;
+  const hdStabZ = -(pelvRoll + spRoll + chRoll) * .68;
+  bSetR(BEAST_QB.neck, -spFlex * .55 - spNod * .5 - cast * .32 + lunge * .22 + (dizzy ? Math.sin(vt * 7.5) * .18 : 0), hdStabY * .45, hdStabZ * .45);
+  bSetR(BEAST_QB.head, hdNod - cast * .35 + (dizzy ? Math.cos(vt * 6.5) * .22 : 0),
+        hdStabY * .55 + (dizzy ? Math.sin(vt * 5.2) * .35 : 0),
+        hdStabZ * .55 + (dizzy ? Math.sin(vt * 7.1) * .24 : 0));
+
+  const jawOpen = (enraged ? .22 : .06) + Math.max(0, -Math.sin(ph - 1.2)) * .10 * gallop + cast * .55 + lunge * .42;
+  bSetR(BEAST_QB.jaw, jawOpen, 0, 0);
+  const earPin = -(enraged * .28 + cast * .25 + gallop * .34);
+  bSetR(BEAST_QB.earL, earPin, -.12, -.08);
+  bSetR(BEAST_QB.earR, earPin,  .12,  .08);
+
+  // 3. Articulated Front & Hind Legs with Shoulder-Blade Heave!
+  const shHeaveL = Math.max(0, stFL) * .09 * wt;
+  const shHeaveR = Math.max(0, stFR) * .09 * wt;
+  const castFront = cast * (st.kind === 'heavy' ? .52 : .24);
+  bSetR(BEAST_QB.fShL, fUpL * .18 - shHeaveL - castFront * .38, 0, .03 + shHeaveL * .5);
+  bSetR(BEAST_QB.fUpL, fUpL * .84 - castFront * .85, 0, 0);
+  bSetR(BEAST_QB.fLoL, fLoL + castFront * .55, 0, 0);
+  bSetR(BEAST_QB.fPawL, fPawL, 0, 0);
+
+  bSetR(BEAST_QB.fShR, fUpR * .18 - shHeaveR - castFront * .38, 0, -.03 - shHeaveR * .5);
+  bSetR(BEAST_QB.fUpR, fUpR * .84 - castFront * .85, 0, 0);
+  bSetR(BEAST_QB.fLoR, fLoR + castFront * .55, 0, 0);
+  bSetR(BEAST_QB.fPawR, fPawR, 0, 0);
+
+  bSetR(BEAST_QB.hThL, hThL, 0, .025); bSetR(BEAST_QB.hShL, hShL * .88, 0, 0); bSetR(BEAST_QB.hPawL, hPawL, 0, 0);
+  bSetR(BEAST_QB.hThR, hThR, 0, -.025); bSetR(BEAST_QB.hShR, hShR * .88, 0, 0); bSetR(BEAST_QB.hPawR, hPawR, 0, 0);
+
+  // Flowing counterbalance tail wave!
+  bSetR(BEAST_QB.tail1, -.14 * gallop + Math.cos(ph - .9) * .26 * gallop, Math.sin(ph - .8) * .28 * move, 0);
+  bSetR(BEAST_QB.tail2, Math.cos(ph - 1.5) * .34 * gallop, Math.sin(ph - 1.4) * .36 * move, 0);
+
+  if (opts.phys) {
+    stepBeastPhys(opts.phys, dt, {
+      rig: 'quad', ph, speed: move * speed, yaw: opts.yaw, hit, relHit: opts.relHit, cast, lunge,
+      musc: st.musc, sac: 1, weight: wt, dead: false, slam: 0,
+      flex1: .22 + stFL * .95 + gallop * .38, flex2: .22 + stFR * .95 + gallop * .38,
+      flexH1: .20 + stHL * .95 + gallop * .45, flexH2: .20 + stHR * .95 + gallop * .45,
+      strikeA, strikeB, strikeC, strikeD, creep: opts.creep,
+    });
+    applyBeastMusclePose('quad', opts.phys, st, false);
+  }
+}
+
+function poseFlyerLive(mesh, type, st, ph, dt, opts) {
+  const move = opts.move, speed = opts.speed, cast = opts.cast, hit = opts.hit, dizzy = opts.dizzy;
+  const wt = st.weight || 1;
+  clearBeastPose();
+
+  // Asymmetric Aerodynamic Wingbeat: fast explosive power downstroke (38%) + graceful tucked recovery upstroke (62%)!
+  const u = _bWrap(ph / TAU);
+  let stroke, downVel, upRecov;
+  const DOWN_F = .38;
+  if (u < DOWN_F) {
+    const d = u / DOWN_F; // 0 (top) -> 1 (bottom)
+    // Smooth cosine acceleration peaking at d=0.45 -> explosive air push!
+    stroke = Math.cos(d * Math.PI); // +1 -> -1
+    downVel = Math.sin(d * Math.PI);
+    upRecov = 0;
+  } else {
+    const r = (u - DOWN_F) / (1 - DOWN_F); // 0 (bottom) -> 1 (top)
+    stroke = -Math.cos(r * Math.PI); // -1 -> +1
+    downVel = 0;
+    upRecov = Math.sin(r * Math.PI);
+  }
+
+  let strikeA = false;
+  if (opts.phys && dt > 0) {
+    // Fire downstroke thrust impulse right at peak downstroke velocity (u ~ 0.19)!
+    const uTrig = _bWrap(u - .18);
+    if (uTrig < opts.phys.lastU1 && opts.phys.lastU1 > .5) strikeA = true;
+    opts.phys.lastU1 = uTrig;
+  }
+
+  const flapAmp = st.flap * (move > .05 ? 1.0 : .48);
+  const isQueen = st.kind === 'queen';
+
+  // Aerodynamic lift oscillation: body surges UP right after downstroke, dips smoothly under gravity during upstroke!
+  const liftBob = -Math.sin(u * TAU - .75) * st.bob;
+  const fwdPitch = (isQueen ? .15 : .24) + clamp(speed * .11, 0, .22) + downVel * .10 - upRecov * .08 - cast * .28;
+  const bank = opts.phys ? opts.phys.bank : 0;
+
+  bSetO(BEAST_FB.pelvis, 0, liftBob, downVel * .028);
+  bSetR(BEAST_FB.pelvis, fwdPitch, 0, bank);
+  bSetR(BEAST_FB.spine,  Math.sin(u * TAU - .45) * .09 - cast * .15, 0, -bank * .25);
+  bSetR(BEAST_FB.chest,  Math.sin(u * TAU - .20) * .11 - cast * .18, 0, 0);
+  bSetR(BEAST_FB.neck,   -fwdPitch * .48 + (dizzy ? Math.sin(vt * 7) * .2 : 0), 0, 0);
+  bSetR(BEAST_FB.head,   -fwdPitch * .42 - Math.sin(u * TAU - .9) * .08 - cast * .25 + (dizzy ? Math.cos(vt * 6) * .25 : 0),
+        dizzy ? Math.sin(vt * 5) * .35 : 0, -bank * .45);
+  bSetR(BEAST_FB.jaw,    .08 + downVel * .16 + cast * .55, 0, 0);
+  bSetR(BEAST_FB.earL,   -.08 - downVel * .14, -.08, -.06);
+  bSetR(BEAST_FB.earR,   -.08 - downVel * .14,  .08,  .06);
+
+  // Articulated 5-bone wings with phase-lagged whip from shoulder -> inner -> wrist -> wingtip -> membrane!
+  const spreadBias = isQueen ? -.22 : -.30;
+  const lag1 = Math.sin(u * TAU - .62);
+  const lag2 = Math.sin(u * TAU - 1.18);
+  const shZ  = spreadBias * .55 + stroke * flapAmp * .24 + cast * .14;
+  const inZ  = spreadBias * .65 + stroke * flapAmp * .32;
+  const midZ = lag1 * flapAmp * .28 - upRecov * st.fold * .34;
+  const tipZ = lag2 * flapAmp * .26 - upRecov * st.fold * .38;
+  const sweepY = -.18 - downVel * .28 + upRecov * .24;
+  const twistX =  downVel * .26 - upRecov * .22;
+  const memFlap = Math.sin(u * TAU - 1.45) * .34;
+
+  bSetR(BEAST_FB.wShL,  twistX * .3,  sweepY * .3,  shZ);
+  bSetR(BEAST_FB.wInL,  twistX * .7,  sweepY * .6,  inZ);
+  bSetR(BEAST_FB.wMidL, twistX * .5,  sweepY * .8,  midZ);
+  bSetR(BEAST_FB.wTipL, twistX * .3,  sweepY * .6,  tipZ);
+  bSetR(BEAST_FB.wMemL, memFlap,      sweepY * .5, -inZ * .25);
+
+  bSetR(BEAST_FB.wShR,  twistX * .3, -sweepY * .3, -shZ);
+  bSetR(BEAST_FB.wInR,  twistX * .7, -sweepY * .6, -inZ);
+  bSetR(BEAST_FB.wMidR, twistX * .5, -sweepY * .8, -midZ);
+  bSetR(BEAST_FB.wTipR, twistX * .3, -sweepY * .6, -tipZ);
+  bSetR(BEAST_FB.wMemR, memFlap,     -sweepY * .5,  inZ * .25);
+
+  const trail = (isQueen ? .26 : .36) + clamp(speed * .12, 0, .25);
+  const legSway = Math.sin(u * TAU - 1.05) * .16;
+  bSetR(BEAST_FB.legL,  trail + legSway, 0, .05); bSetR(BEAST_FB.footL, .20 + legSway * 1.3, 0, 0);
+  bSetR(BEAST_FB.legR,  trail - legSway * .7, 0, -.05); bSetR(BEAST_FB.footR, .20 - legSway * 1.0, 0, 0);
+  bSetR(BEAST_FB.tail1, trail * .85 + Math.sin(u * TAU - 1.15) * .22, 0, 0);
+  bSetR(BEAST_FB.tail2, Math.sin(u * TAU - 1.65) * .30, 0, 0);
+
+  if (opts.phys) {
+    stepBeastPhys(opts.phys, dt, {
+      rig: 'flyer', ph, speed: Math.max(.4, speed), yaw: opts.yaw, hit, relHit: opts.relHit, cast, lunge: 0,
+      musc: st.musc, sac: 1, weight: wt, dead: false, slam: 0,
+      flex1: .15 + downVel * 1.15, flex2: .15 + downVel * 1.15,
+      flexH1: downVel * .75, flexH2: downVel * .75,
+      strikeA, downThrust: downVel, creep: opts.creep,
+    });
+    applyBeastMusclePose('flyer', opts.phys, st, false);
+  }
+}
+
+function poseCrawlerLive(mesh, type, st, ph, dt, opts) {
+  const move = opts.move, speed = opts.speed, cast = opts.cast, lunge = opts.lunge, hit = opts.hit, dizzy = opts.dizzy;
+  const wt = st.weight || 1;
+  clearBeastPose();
+
+  const pairs = (mesh.meta && mesh.meta.pairs) || [1, 2, 4];
+  const isSpider = st.kind === 'spider' || st.kind === 'drider';
+  const isDrider = st.kind === 'drider';
+  const isBeetle = !isSpider;
+
+  const uA = _bWrap(ph / TAU);
+  const uB = _bWrap(uA + .5);
+  let strikeA = false, strikeB = false;
+  if (opts.phys && dt > 0 && move > .1) {
+    if (uA < opts.phys.lastU1 && opts.phys.lastU1 > .5) strikeA = true;
+    if (uB < opts.phys.lastU2 && opts.phys.lastU2 > .5) strikeB = true;
+    opts.phys.lastU1 = uA; opts.phys.lastU2 = uB;
+  }
+
+  if (isBeetle) {
+    // Scarabs & armored beetles: rigid, steady armored shell/back — ONLY the articulated legs (and subtle mandibles) move!
+    bSetO(BEAST_CB.thorax, 0, 0, 0);
+    bSetR(BEAST_CB.thorax, 0, 0, 0);
+    bSetR(BEAST_CB.abdomen, 0, 0, 0);
+    bSetR(BEAST_CB.head, -cast * .12 + lunge * .14, dizzy ? Math.sin(vt * 6) * .18 : 0, 0);
+    const snap = Math.abs(Math.sin(vt * 4.2 + (opts.seed || 0))) * .08 + cast * .28 + lunge * .32;
+    bSetR(BEAST_CB.mandL, snap * .25,  snap, 0);
+    bSetR(BEAST_CB.mandR, snap * .25, -snap, 0);
+    bSetR(BEAST_CB.crest, -cast * .10 + lunge * .14, 0, 0);
+  } else {
+    // Spiders (Arachnara, Brood Mother, Silkweb, Spiderling): rock-steady thorax/front body; ONLY legs + subtle rear abdomen move!
+    bSetO(BEAST_CB.thorax, 0, cast * .03, 0);
+    bSetR(BEAST_CB.thorax, -cast * .16 + lunge * .10, 0, 0);
+
+    const abdBreath = Math.sin(vt * 2.8 + (opts.seed || 0)) * .024;
+    const abdPitch  = Math.sin(ph * 2 - 2.95) * .045 * move + abdBreath;
+    const abdYaw    = -Math.sin(ph - .75) * .042 * move;
+    const abdRoll   = -Math.sin(ph - .85) * .028 * move;
+    bSetR(BEAST_CB.abdomen, abdPitch, abdYaw, abdRoll);
+
+    if (isDrider) {
+      bSetR(BEAST_CB.head, .03 * Math.sin(vt * 2.6) - cast * .16, 0, 0);
+      bSetR(BEAST_CB.crest, -cast * .18 + (dizzy ? Math.cos(vt * 6) * .22 : 0), dizzy ? Math.sin(vt * 5) * .30 : 0, 0);
+      bSetR(BEAST_CB.mandL, -.14 - cast * .75 + Math.cos(ph - .9) * .12 * move, .14 + cast * .22, .10 + cast * .30);
+      bSetR(BEAST_CB.mandR, -.14 - cast * .75 - Math.cos(ph - .9) * .12 * move, -.14 - cast * .22, -.10 - cast * .30);
+    } else {
+      bSetR(BEAST_CB.head, -cast * .14 + lunge * .18, dizzy ? Math.sin(vt * 6) * .24 : 0, 0);
+      const snap = Math.abs(Math.sin(vt * 4.2 + (opts.seed || 0))) * .09 + cast * .30 + lunge * .36;
+      bSetR(BEAST_CB.mandL, snap * .28,  snap, 0);
+      bSetR(BEAST_CB.mandR, snap * .28, -snap, 0);
+      bSetR(BEAST_CB.crest, -cast * .12 + lunge * .16, 0, 0);
+    }
+  }
+
+  // 4. 4-Phase Grounded Arthropod Legs (Alternating Tripod / Tetrapod with front-to-back metachronal wave!)
+  const slotBones = {
+    1: [BEAST_CB.L1f, BEAST_CB.L1t, BEAST_CB.R1f, BEAST_CB.R1t],
+    2: [BEAST_CB.L2f, BEAST_CB.L2t, BEAST_CB.R2f, BEAST_CB.R2t],
+    3: [BEAST_CB.L3f, BEAST_CB.L3t, BEAST_CB.R3f, BEAST_CB.R3t],
+    4: [BEAST_CB.L4f, BEAST_CB.L4t, BEAST_CB.R4f, BEAST_CB.R4t],
+  };
+
+  let flexL = 0, flexR = 0;
+  const legGeom = _getCrawlerLegGeom(mesh);
+  const ikTmp = [0, 0];
+  for (let pi = 0; pi < pairs.length; pi++) {
+    const slot = pairs[pi];
+    const [Lf, Lt, Rf, Rt] = slotBones[slot];
+    const grp = (pi & 1) ? .5 : 0;
+    const wave = pi * (isBeetle ? .035 : .05);
+    const uL = _bWrap(uA + grp + wave);
+    const uR = _bWrap(uA + (grp ? 0 : .5) + wave);
+    const frontRear = (slot === 1 && isSpider) ? cast * .26 : 0;
+
+    const lg = legGeom[String(slot)];
+    const ux = lg ? lg.ux : 1, uz = lg ? lg.uz : 0;
+    const angComp = Math.min(1.32, 1 / Math.max(.68, Math.abs(ux)));
+    const slotSwing = st.swing * angComp * move;
+    const stepH = (isSpider ? .155 : .105) * (st.lift / .54) * move;
+
+    _evalCrawlerLeg(uL, slotSwing, stepH, _qLegTmp);
+    if (lg) {
+      _solveCrawlerLegIK(lg, _qLegTmp[1] + frontRear, _qLegTmp[2] + frontRear * .25, ikTmp);
+      bSetR(Lf, -uz * ikTmp[0], -_qLegTmp[0], ux * ikTmp[0]);
+      bSetR(Lt, -uz * ikTmp[1], 0, ux * ikTmp[1]);
+    } else {
+      bSetR(Lf, 0, -_qLegTmp[0], _qLegTmp[1] * 2.5);
+    }
+    flexL += _qLegTmp[3] * .45;
+
+    _evalCrawlerLeg(uR, slotSwing, stepH, _qLegTmp);
+    if (lg) {
+      _solveCrawlerLegIK(lg, _qLegTmp[1] + frontRear, _qLegTmp[2] + frontRear * .25, ikTmp);
+      bSetR(Rf, -uz * ikTmp[0], _qLegTmp[0], -ux * ikTmp[0]);
+      bSetR(Rt, -uz * ikTmp[1], 0, -ux * ikTmp[1]);
+    } else {
+      bSetR(Rf, 0, _qLegTmp[0], -_qLegTmp[1] * 2.5);
+    }
+    flexR += _qLegTmp[3] * .45;
+  }
+
+  if (opts.phys) {
+    stepBeastPhys(opts.phys, dt, {
+      rig: 'crawler', ph, speed: move * speed, yaw: opts.yaw, hit, relHit: opts.relHit, cast, lunge,
+      musc: st.musc, sac: st.sac || 1, weight: wt, dead: false, slam: 0,
+      flex1: .22 + Math.abs(Math.sin(ph)) * .62, flex2: .22 + Math.abs(Math.cos(ph)) * .62,
+      flexH1: flexL, flexH2: flexR,
+      strikeA, strikeB, creep: opts.creep,
+    });
+    applyBeastMusclePose('crawler', opts.phys, st, false);
+  }
+}
+
+/* ================= LIVE DRAW ENTRY POINT (NATIVE RK + EMBER) ================= */
+function _bEnsureState(c) {
+  let st = _BEAST_STATE.get(c);
+  if (!st) {
+    st = {
+      lx: c.x, lz: c.y, lastVt: vt,
+      ph: c.anim || 0,
+      spd: c.def ? c.def.spd : 1,
+      phys: newBeastPhys(),
+      lastRot: Array.from({ length: BEAST_NB }, () => [0, 0, 0]),
+    };
+    _BEAST_STATE.set(c, st);
+  }
+  return st;
+}
+
+function drawBeastLive(defaultType, baseMat, phIn, o) {
+  const c = o && o.c;
+  const type = (c && c.type) || defaultType;
+  const id = BEAST_TYPE_MAP[type] || BEAST_TYPE_MAP[defaultType];
+  const mesh = getBeastMesh(id);
+  if (!mesh) return;
+  const stDef = BEAST_STYLE[id] || BEAST_STYLE.wolf;
+
+  let st = null, dt = 0, yaw = 0, ph = phIn, move = 0, realSpd = 0;
+  if (c) {
+    st = _bEnsureState(c);
+    dt = Math.min(.05, Math.max(0, vt - st.lastVt));
+    st.lastVt = vt;
+    const vs = typeof VS !== 'undefined' && VS.get ? VS.get(c.id) : null;
+    if (vs) yaw = vs.yaw || 0;
+
+    const dist = Math.hypot(c.x - st.lx, c.y - st.lz);
+    st.lx = c.x; st.lz = c.y;
+    const worldSc = Math.max(.25, Math.hypot(baseMat[0], baseMat[1], baseMat[2]));
+    if (dist < 1.5) {
+      if (dt > .001) {
+        const instV = dist / dt;
+        st.spd += (instV - st.spd) * Math.min(1, dt * 10);
+      }
+      if (mesh.rig === 'flyer') {
+        const hz = (stDef.wingHz || 1.85) * (.72 + .34 * clamp(st.spd / Math.max(.5, c.def ? c.def.spd : 1), .3, 1.8));
+        st.ph += TAU * hz * dt;
+      } else {
+        const gallStretch = (stDef.gait === 'canine') ? (1 + .26 * clamp((st.spd - .82) / .82, 0, 1)) : 1;
+        const strideWorld = (stDef.strideK || .75) * worldSc * gallStretch;
+        st.ph += (dist / Math.max(.22, strideWorld)) * TAU;
+      }
+    }
+    ph = st.ph;
+    realSpd = st.spd;
+    const frozen = c.stunT > 0 && c.frostT > 0;
+    const rooted = c.rootT > G.time;
+    const baseSpd = Math.max(.4, c.def ? c.def.spd : 1);
+    move = frozen ? 0 : rooted ? .18 : (mesh.rig === 'flyer' ? 1 : clamp(realSpd / (baseSpd * .55), 0, 1));
+  } else {
+    move = 1; realSpd = (CREEPS[id] && CREEPS[id].spd) || 1;
+  }
+
+  const frozen = c && c.stunT > 0 && c.frostT > 0;
+  const dizzy = c && c.stunT > 0 && !frozen && !(c.liftT > G.time) && c.stunEl !== 'root';
+  const relHit = c && c.hdx != null ? Math.atan2(c.hdx, c.hdz) - yaw : Math.PI;
+  const cast = (o && o.cast) || 0;
+
+  const opts = {
+    move, speed: realSpd, yaw, cast,
+    lunge: c ? (c.lunge || 0) : 0,
+    hit: c ? (c.hit || 0) : 0,
+    relHit, dizzy: dizzy ? 1 : 0,
+    enraged: c && (c.rageT > 0 || c.enraged) ? 1 : 0,
+    seed: c ? c.anim : 0,
+    phys: st ? st.phys : null,
+    creep: c,
+  };
+
+  if (mesh.rig === 'quad') poseQuadLive(mesh, id, stDef, ph, dt, opts);
+  else if (mesh.rig === 'flyer') poseFlyerLive(mesh, id, stDef, ph, dt, opts);
+  else poseCrawlerLive(mesh, id, stDef, ph, dt, opts);
+
+  if (st) {
+    for (let i = 0; i < BEAST_NB; i++) {
+      st.lastRot[i][0] = _bRot[i][0]; st.lastRot[i][1] = _bRot[i][1]; st.lastRot[i][2] = _bRot[i][2];
+    }
+  }
+
+  solveBeastFK(mesh, _bBonesScratch);
+
+  // Capture exact live world-space bone & tail positions so 120 Hz PBD ragdoll deaths start with 0-pop alignment!
+  if (st) {
+    if (!st.lastBonePos) st.lastBonePos = Array.from({ length: BEAST_NB }, () => [0, 0, 0]);
+    if (!st.lastTailPos) st.lastTailPos = Array.from({ length: BEAST_NB }, () => [0, 0, 0]);
+    const rest = mesh.rest, tails = mesh.tails;
+    for (let i = 0; i < BEAST_NB; i++) {
+      const W = _bWorld[i], p = st.lastBonePos[i];
+      const lx = W[12], ly = W[13], lz = W[14];
+      p[0] = baseMat[0] * lx + baseMat[4] * ly + baseMat[8]  * lz + baseMat[12];
+      p[1] = baseMat[1] * lx + baseMat[5] * ly + baseMat[9]  * lz + baseMat[13];
+      p[2] = baseMat[2] * lx + baseMat[6] * ly + baseMat[10] * lz + baseMat[14];
+      if (tails && tails[i]) {
+        const dx = tails[i][0] - rest[i][0], dy = tails[i][1] - rest[i][1], dz = tails[i][2] - rest[i][2];
+        const tx = W[0] * dx + W[4] * dy + W[8]  * dz + lx;
+        const ty = W[1] * dx + W[5] * dy + W[9]  * dz + ly;
+        const tz = W[2] * dx + W[6] * dy + W[10] * dz + lz;
+        const tp = st.lastTailPos[i];
+        tp[0] = baseMat[0] * tx + baseMat[4] * ty + baseMat[8]  * tz + baseMat[12];
+        tp[1] = baseMat[1] * tx + baseMat[5] * ty + baseMat[9]  * tz + baseMat[13];
+        tp[2] = baseMat[2] * tx + baseMat[6] * ty + baseMat[10] * tz + baseMat[14];
+      }
+    }
+  }
+
+  const bit = item(mesh, baseMat, o);
+  bit.bones = itemBones(bit, _bBonesScratch);
+}
+
+/* ================= 120 HZ ROAD-CONTAINED 3D RIGID-BODY + CLAMPED LIMB-PENDULUM PHYSICS ================= */
+const _brA = [0, 0, 0], _brB = [0, 0, 0], _brC = [0, 0, 0], _brD = [0, 0, 0];
+const _bsm = x => { const u = clamp(x, 0, 1); return u * u * (3 - 2 * u); };
+const _beOut = x => { const u = clamp(x, 0, 1); return 1 - (1 - u) * (1 - u); };
+
+function _bR3FromYaw(R, yaw) {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  R[0] = c; R[1] = 0; R[2] = -s;
+  R[3] = 0; R[4] = 1; R[5] = 0;
+  R[6] = s; R[7] = 0; R[8] = c;
+}
+function _bR3MulV(R, x, y, z, out) {
+  out[0] = R[0] * x + R[3] * y + R[6] * z;
+  out[1] = R[1] * x + R[4] * y + R[7] * z;
+  out[2] = R[2] * x + R[5] * y + R[8] * z;
+  return out;
+}
+function _bR3MulTV(R, x, y, z, out) {
+  out[0] = R[0] * x + R[1] * y + R[2] * z;
+  out[1] = R[3] * x + R[4] * y + R[5] * z;
+  out[2] = R[6] * x + R[7] * y + R[8] * z;
+  return out;
+}
+function _bR3Step(R, wx, wy, wz, h) {
+  const a = Math.hypot(wx, wy, wz) * h;
+  if (a < 1e-6) return;
+  const x = (wx * h) / a, y = (wy * h) / a, z = (wz * h) / a;
+  const c = Math.cos(a), sn = Math.sin(a), t = 1 - c;
+  const m00 = t * x * x + c, m01 = t * x * y - sn * z, m02 = t * x * z + sn * y;
+  const m10 = t * x * y + sn * z, m11 = t * y * y + c, m12 = t * y * z - sn * x;
+  const m20 = t * x * z - sn * y, m21 = t * y * z + sn * x, m22 = t * z * z + c;
+  for (let col = 0; col < 9; col += 3) {
+    const a0 = R[col], a1 = R[col + 1], a2 = R[col + 2];
+    R[col]     = m00 * a0 + m01 * a1 + m02 * a2;
+    R[col + 1] = m10 * a0 + m11 * a1 + m12 * a2;
+    R[col + 2] = m20 * a0 + m21 * a1 + m22 * a2;
+  }
+  let l = Math.hypot(R[0], R[1], R[2]) || 1; R[0] /= l; R[1] /= l; R[2] /= l;
+  const d = R[0] * R[3] + R[1] * R[4] + R[2] * R[5];
+  R[3] -= d * R[0]; R[4] -= d * R[1]; R[5] -= d * R[2];
+  l = Math.hypot(R[3], R[4], R[5]) || 1; R[3] /= l; R[4] /= l; R[5] /= l;
+  R[6] = R[1] * R[5] - R[2] * R[4]; R[7] = R[2] * R[3] - R[0] * R[5]; R[8] = R[0] * R[4] - R[1] * R[3];
+}
+function _bRagIinv(R, Ii, ux, uy, uz, out) {
+  _bR3MulTV(R, ux, uy, uz, _brD);
+  _brD[0] *= Ii[0]; _brD[1] *= Ii[1]; _brD[2] *= Ii[2];
+  return _bR3MulV(R, _brD[0], _brD[1], _brD[2], out);
+}
+
+// Project any world (x, z) onto the active walkable road polyline G.path.pts!
+function _bPathFrame(x, z, yawFallback) {
+  const pts = typeof G !== 'undefined' && G && G.path && G.path.pts && G.path.pts.length >= 2 ? G.path.pts : null;
+  if (!pts) {
+    const sy = Math.sin(yawFallback || 0), cy = Math.cos(yawFallback || 0);
+    return { px: x, pz: z, tx: sy, tz: cy, dist: 0, hasPath: false };
+  }
+  let bestD2 = Infinity, bx = x, bz = z, btx = 0, btz = 1;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const ax = pts[i][0], az = pts[i][1], ex = pts[i + 1][0], ez = pts[i + 1][1];
+    const sx = ex - ax, sz = ez - az, l2 = sx * sx + sz * sz;
+    if (l2 < 1e-6) continue;
+    const t = clamp(((x - ax) * sx + (z - az) * sz) / l2, 0, 1);
+    const px = ax + sx * t, pz = az + sz * t;
+    const dx = x - px, dz = z - pz, d2 = dx * dx + dz * dz;
+    if (d2 < bestD2) {
+      bestD2 = d2; bx = px; bz = pz;
+      const inv = 1 / Math.sqrt(l2);
+      btx = sx * inv; btz = sz * inv;
+    }
+  }
+  return { px: bx, pz: bz, tx: btx, tz: btz, dist: Math.sqrt(bestD2), hasPath: true };
+}
+
+function _bCellBlocked(x, z) {
+  if (typeof G === 'undefined' || !G || !G.blk || typeof COLS === 'undefined' || typeof ROWS === 'undefined') return false;
+  const ci = Math.floor(x), cj = Math.floor(z);
+  if (ci < 0 || ci >= COLS || cj < 0 || cj >= ROWS) return true;
+  return !!G.blk[cj * COLS + ci];
+}
+
+// Strict Road-Corridor Containment: corpses NEVER fly off the road, never enter walls/towers, never clip off-map!
+function _bContainToPath(pos, vel, halfW, pathRef, ox, oz, maxDrift) {
+  if (typeof inIcon !== 'undefined' && inIcon) return;
+  const pf = _bPathFrame(pos[0], pos[2], 0);
+  if (pf.hasPath) {
+    const blocked = _bCellBlocked(pos[0], pos[2]);
+    const baseLim = pathRef < 1.35 ? halfW : Math.max(halfW, Math.min(pathRef + .14, 1.85));
+    const lim = blocked ? Math.min(halfW * .65, .24) : baseLim;
+    if (pf.dist > lim && pf.dist < 3.6) {
+      const dx = pos[0] - pf.px, dz = pos[2] - pf.pz, d = pf.dist || 1;
+      const nx = dx / d, nz = dz / d;
+      const pull = blocked || (d - lim > .06) ? 1.0 : .88;
+      const over = d - lim;
+      pos[0] -= nx * over * pull;
+      pos[2] -= nz * over * pull;
+      if (vel) {
+        const vn = vel[0] * nx + vel[2] * nz;
+        if (vn > 0) {
+          vel[0] -= nx * vn * 1.15;
+          vel[2] -= nz * vn * 1.15;
+          vel[0] *= .82; vel[2] *= .82;
+        }
+      }
+    }
+    if (typeof COLS !== 'undefined' && typeof ROWS !== 'undefined') {
+      pos[0] = clamp(pos[0], .55, COLS - .55);
+      pos[2] = clamp(pos[2], .55, ROWS - .55);
+    }
+  }
+  if (maxDrift > 0 && ox != null && oz != null) {
+    const rx = pos[0] - ox, rz = pos[2] - oz, rd = Math.hypot(rx, rz);
+    if (rd > maxDrift) {
+      const s = maxDrift / rd;
+      pos[0] = ox + rx * s; pos[2] = oz + rz * s;
+      if (vel) { vel[0] *= .4; vel[2] *= .4; }
+    }
+  }
+}
+
+function pickBeastDeathMode(c, mesh, st, fx) {
+  if (fx === 'zap') return 'zap';
+  if (fx === 'burn') return 'burn';
+  const ok = c.overK || 0;
+  if (mesh.rig === 'quad') {
+    if (fx === 'blast' || ok > .75) return Math.random() < .55 ? 'knockback_slump' : 'skid_roll';
+    if ((c.def.boss || c.def.lead) && Math.random() < .46) return 'heavy_stagger';
+    const pool = ['leg_buckle', 'skid_roll', 'flank_collapse', 'knockback_slump', 'heavy_stagger'];
+    return pool[((c.id * 7 + Math.floor(Math.random() * pool.length)) % pool.length + pool.length) % pool.length];
+  }
+  if (mesh.rig === 'flyer') {
+    if (c.type === 'nightwing' && Math.random() < .48) return 'dramatic';
+    const pool = ['spiral_crash', 'wing_fold_drop', 'glide_skid', 'dramatic'];
+    return pool[((c.id * 5 + Math.floor(Math.random() * pool.length)) % pool.length + pool.length) % pool.length];
+  }
+  const isSpider = st.kind === 'spider' || st.kind === 'drider';
+  if (isSpider) {
+    if ((c.def.boss || c.def.lead) && Math.random() < .46) return 'rearing_queen';
+    const pool = ['death_curl', 'curl_collapse', 'flank_collapse', 'rearing_queen'];
+    return pool[((c.id * 7 + Math.floor(Math.random() * pool.length)) % pool.length + pool.length) % pool.length];
+  }
+  if (st.kind === 'bloat' && Math.random() < .45) return 'bloat_burst';
+  const pool = ['flip_belly_up', 'shell_crush', 'flank_collapse', 'bloat_burst'];
+  return pool[((c.id * 7 + Math.floor(Math.random() * pool.length)) % pool.length + pool.length) % pool.length];
+}
+
+function beastCorpseInit(k) {
+  const c = k.c;
+  const id = BEAST_TYPE_MAP[c.type];
+  const mesh = getBeastMesh(id);
+  const st = BEAST_STYLE[id] || BEAST_STYLE.wolf;
+  const prev = _BEAST_STATE.get(c);
+  const sc = k.sc;
+  const fx = k.fx || c.dieFx || 'cut';
+  const x0 = k.x, y0 = k.y, z0 = k.z, yaw0 = k.yaw;
+  const liveSpd = prev ? prev.spd : (c.def ? c.def.spd : 1);
+  const lastRot = prev ? prev.lastRot : null;
+  const ph0 = prev ? prev.ph : (k.ph || 0);
+  const phys0 = (prev && prev.phys) || newBeastPhys();
+  const gilded = k.gilded;
+  const t0 = k.t || 0;
+  const mode = pickBeastDeathMode(c, mesh, st, fx);
+  const big = !!(c.def && (c.def.boss || c.def.lead));
+  const hasDir = c.hdx != null;
+  const hitDir = hasDir ? [c.hdx, c.hdz] : [Math.sin(yaw0), Math.cos(yaw0)];
+  const dl = Math.hypot(hitDir[0], hitDir[1]) || 1; hitDir[0] /= dl; hitDir[1] /= dl;
+  const ok = Math.min(1.6, c.overK || 0);
+  const side = Math.random() < .5 ? 1 : -1;
+  const isFly = mesh.rig === 'flyer';
+  const bScale = big ? .76 : 1;
+
+  // Align fall momentum 88% ALONG the walkable road polyline so beasts NEVER fly off the road!
+  const pf = _bPathFrame(x0, z0, yaw0);
+  const dotP = hitDir[0] * pf.tx + hitDir[1] * pf.tz;
+  const fwdMode = mode === 'leg_buckle' || mode === 'skid_roll' || mode === 'glide_skid';
+  const signAlong = Math.abs(dotP) > .18 ? (dotP >= 0 ? 1 : -1) : (fwdMode ? 1 : -1);
+  const jitter = R_(-.18, .18), cs = Math.cos(jitter), sn = Math.sin(jitter);
+  const rawX = pf.tx * signAlong * .88 + hitDir[0] * .12, rawZ = pf.tz * signAlong * .88 + hitDir[1] * .12;
+  const rl = Math.hypot(rawX, rawZ) || 1, f0x = rawX / rl, f0z = rawZ / rl;
+  const fallDir = [f0x * cs - f0z * sn, f0x * sn + f0z * cs];
+
+  // Exact solid torso-core bounding box COM & inertia tensor -> 100% rigid volume preservation (ZERO flabby squishing!)
+  // Width uses torso/carapace core (not splayed wings/spider legs) so wide flyers & crawlers tip cleanly onto their side/back!
+  const b0 = mesh.min, b1 = mesh.max;
+  const com = [(b0[0] + b1[0]) * .5, (b0[1] + b1[1]) * .5, (b0[2] + b1[2]) * .5];
+  const wxF = mesh.rig === 'flyer' ? .20 : (mesh.rig === 'crawler' ? .26 : .34);
+  const wyF = mode === 'shell_crush' ? .26 : (mesh.rig === 'flyer' ? .32 : (mesh.rig === 'crawler' ? .34 : .40));
+  const wzF = mesh.rig === 'crawler' ? .34 : .38;
+  const he = [
+    Math.max(.06, (b1[0] - b0[0]) * wxF * sc),
+    Math.max(.06, (b1[1] - b0[1]) * wyF * sc),
+    Math.max(.06, (b1[2] - b0[2]) * wzF * sc),
+  ];
+  const Ii = [
+    1 / Math.max(.01, (he[1] * he[1] + he[2] * he[2]) / 3),
+    1 / Math.max(.01, (he[0] * he[0] + he[2] * he[2]) / 3),
+    1 / Math.max(.01, (he[0] * he[0] + he[1] * he[1]) / 3),
+  ];
+
+  const R = new Float32Array(9);
+  _bR3FromYaw(R, yaw0);
+  _bR3MulV(R, com[0] * sc, com[1] * sc, com[2] * sc, _brA);
+  const p = [x0 + _brA[0], y0 + _brA[1], z0 + _brA[2]];
+
+  // Roll axis aligned cleanly with the beast's body forward axis (so beasts tip onto their flank or domed shell!)
+  const fwdX = Math.sin(yaw0), fwdZ = Math.cos(yaw0);
+  const rollAx = [fwdX * side, fwdZ * side];
+  const f = fallDir;
+
+  let v = [f[0] * .85 * bScale, .45, f[1] * .85 * bScale];
+  let w = [rollAx[0] * 6.2, side * 1.4, rollAx[1] * 6.2];
+  let releaseT = 0;
+
+  if (mesh.rig === 'quad') {
+    if (mode === 'leg_buckle') {
+      const sp = (1.25 + liveSpd * .45) * bScale;
+      v = [f[0] * sp, .75, f[1] * sp];
+      w = [rollAx[0] * 6.6 + f[1] * 1.8, side * 1.6, rollAx[1] * 6.6 - f[0] * 1.8];
+    } else if (mode === 'skid_roll') {
+      const sp = (1.65 + liveSpd * .55) * bScale;
+      v = [f[0] * sp, 1.35 * bScale, f[1] * sp];
+      w = [rollAx[0] * 8.2 + f[1] * 2.2, side * 2.4, rollAx[1] * 8.2 - f[0] * 2.2];
+    } else if (mode === 'knockback_slump') {
+      const sp = (1.55 + .45 * ok) * bScale;
+      v = [f[0] * sp, (1.55 + .35 * ok) * bScale, f[1] * sp];
+      w = [rollAx[0] * 7.8 - f[1] * 2.4, side * 2.8, rollAx[1] * 7.8 + f[0] * 2.4];
+    } else if (mode === 'heavy_stagger') {
+      releaseT = .28;
+      v = [f[0] * .75 * bScale, 1.05 * bScale, f[1] * .75 * bScale];
+      w = [rollAx[0] * 6.8, side * 1.4, rollAx[1] * 6.8];
+    } else {
+      // flank_collapse / zap / burn
+      if (mode === 'zap' || mode === 'burn') releaseT = .24;
+      v = [f[0] * .85 * bScale, 1.10 * bScale, f[1] * .85 * bScale];
+      w = [rollAx[0] * 7.0, side * 1.2, rollAx[1] * 7.0];
+    }
+  } else if (mesh.rig === 'flyer') {
+    if (mode === 'spiral_crash' || mode === 'burn') {
+      v = [f[0] * 1.15 * bScale, .25, f[1] * 1.15 * bScale];
+      w = [rollAx[0] * 6.4, side * 9.0, rollAx[1] * 6.4];
+    } else if (mode === 'wing_fold_drop') {
+      v = [f[0] * .55 * bScale, -.75, f[1] * .55 * bScale];
+      w = [rollAx[0] * 6.8, side * 1.8, rollAx[1] * 6.8];
+    } else if (mode === 'dramatic') {
+      releaseT = .28;
+      v = [f[0] * .65 * bScale, .15, f[1] * .65 * bScale];
+      w = [rollAx[0] * 6.2, side * 4.5, rollAx[1] * 6.2];
+    } else {
+      // glide_skid / zap
+      if (mode === 'zap') releaseT = .22;
+      v = [f[0] * 1.55 * bScale, .25, f[1] * 1.55 * bScale];
+      w = [rollAx[0] * 6.6, side * 2.2, rollAx[1] * 6.6];
+    }
+  } else {
+    // Crawler (Armored Scarabs/Beetles & Spiders)
+    if (mode === 'flip_belly_up') {
+      // Compact vertical pop + crisp 180deg roll onto domed shell RIGHT ON THE ROAD!
+      v = [f[0] * .65 * bScale, 2.75 * bScale, f[1] * .65 * bScale];
+      w = [rollAx[0] * 10.6, side * 2.0, rollAx[1] * 10.6];
+    } else if (mode === 'death_curl') {
+      v = [f[0] * .75 * bScale, 2.15 * bScale, f[1] * .75 * bScale];
+      w = [rollAx[0] * 9.0, side * 1.8, rollAx[1] * 9.0];
+    } else if (mode === 'rearing_queen') {
+      releaseT = .30;
+      v = [f[0] * .65 * bScale, 2.10 * bScale, f[1] * .65 * bScale];
+      w = [rollAx[0] * 8.2 - f[1] * 3.2, side * 1.5, rollAx[1] * 8.2 + f[0] * 3.2];
+    } else if (mode === 'bloat_burst') {
+      // Toxic burst kicks the solid bloated beetle cleanly over onto its flank/back!
+      releaseT = .24;
+      v = [f[0] * .65 * bScale, 1.85 * bScale, f[1] * .65 * bScale];
+      w = [rollAx[0] * 8.4, side * 2.2, rollAx[1] * 8.4];
+    } else if (mode === 'shell_crush') {
+      // Heavy downward slam tilts the armored carapace lopsided (~55deg) into the dirt!
+      v = [f[0] * .45 * bScale, .55 * bScale, f[1] * .45 * bScale];
+      w = [rollAx[0] * 5.6, side * 1.2, rollAx[1] * 5.6];
+    } else {
+      // flank_collapse / curl_collapse / zap / burn
+      if (mode === 'zap' || mode === 'burn') releaseT = .24;
+      v = [f[0] * .70 * bScale, 1.45 * bScale, f[1] * .70 * bScale];
+      w = [rollAx[0] * 8.2, side * 1.6, rollAx[1] * 8.2];
+    }
+  }
+
+  // Anatomically-clamped spring-pendulum limb joints starting seamlessly from last live frame (ZERO snap, ZERO twisted meat!)
+  const limbs = [];
+  const addL = (bi, stiff, damp, lim) => {
+    const lr = lastRot ? lastRot[bi] : [0, 0, 0];
+    limbs.push({ bi, rx: lr[0], ry: lr[1], rz: lr[2], vrx: R_(-1.4, 1.4), vry: R_(-1.0, 1.0), vrz: R_(-1.4, 1.4), stiff, damp, lim });
+  };
+  if (mesh.rig === 'quad') {
+    addL(BEAST_QB.spine, 44, 6.2, [-.22, .24, -.22, .22, -.24, .24]);
+    addL(BEAST_QB.chest, 44, 6.2, [-.22, .24, -.22, .22, -.24, .24]);
+    addL(BEAST_QB.neck,  38, 5.4, [-.42, .45, -.48, .48, -.35, .35]);
+    addL(BEAST_QB.head,  36, 5.2, [-.42, .48, -.55, .55, -.38, .38]);
+    addL(BEAST_QB.jaw,   34, 4.8, [ .02, .68, -.05, .05, -.05, .05]);
+    addL(BEAST_QB.fUpL,  34, 5.0, [-.75, .55, -.20, .20, -.25, .48]);
+    addL(BEAST_QB.fLoL,  32, 4.8, [ .08, 1.05, -.12, .12, -.16, .16]);
+    addL(BEAST_QB.fUpR,  34, 5.0, [-.75, .55, -.20, .20, -.48, .25]);
+    addL(BEAST_QB.fLoR,  32, 4.8, [ .08, 1.05, -.12, .12, -.16, .16]);
+    addL(BEAST_QB.hThL,  34, 5.0, [-.68, .55, -.18, .18, -.22, .42]);
+    addL(BEAST_QB.hShL,  32, 4.8, [ .08, .98, -.12, .12, -.15, .15]);
+    addL(BEAST_QB.hThR,  34, 5.0, [-.68, .55, -.18, .18, -.42, .22]);
+    addL(BEAST_QB.hShR,  32, 4.8, [ .08, .98, -.12, .12, -.15, .15]);
+    addL(BEAST_QB.tail1, 28, 4.4, [-.45, .55, -.65, .65, -.35, .35]);
+    addL(BEAST_QB.tail2, 24, 4.0, [-.45, .55, -.65, .65, -.35, .35]);
+  } else if (mesh.rig === 'flyer') {
+    addL(BEAST_FB.spine, 44, 6.2, [-.22, .26, -.24, .24, -.24, .24]);
+    addL(BEAST_FB.head,  38, 5.4, [-.45, .45, -.48, .48, -.35, .35]);
+    addL(BEAST_FB.jaw,   34, 4.8, [ .05, .68, -.05, .05, -.05, .05]);
+    addL(BEAST_FB.wInL,  30, 4.6, [-.42, .48, -.78, .35, -.72, .45]);
+    addL(BEAST_FB.wMidL, 28, 4.4, [-.30, .35, -.75, .30, -.75, .35]);
+    addL(BEAST_FB.wTipL, 26, 4.2, [-.25, .30, -.45, .30, -.55, .35]);
+    addL(BEAST_FB.wInR,  30, 4.6, [-.42, .48, -.35, .78, -.45, .72]);
+    addL(BEAST_FB.wMidR, 28, 4.4, [-.30, .35, -.30, .75, -.35, .75]);
+    addL(BEAST_FB.wTipR, 26, 4.2, [-.25, .30, -.30, .45, -.35, .55]);
+    addL(BEAST_FB.legL,  32, 4.8, [-.25, .65, -.20, .20, -.20, .30]);
+    addL(BEAST_FB.legR,  32, 4.8, [-.25, .65, -.20, .20, -.30, .20]);
+  } else {
+    const isBeetle = st.kind !== 'spider' && st.kind !== 'drider';
+    // Armored scarabs keep thorax/abdomen 100% rigid; spiders get gentle anatomical abdomen/head flex!
+    if (!isBeetle) {
+      addL(BEAST_CB.abdomen, 42, 5.8, [-.22, .26, -.22, .22, -.22, .22]);
+      addL(BEAST_CB.head,    40, 5.6, [-.30, .38, -.30, .30, -.25, .25]);
+    }
+    addL(BEAST_CB.mandL, 34, 4.8, [-.25, .35, -.10, .45, -.20, .20]);
+    addL(BEAST_CB.mandR, 34, 4.8, [-.25, .35, -.45, .10, -.20, .20]);
+    const pairs = (mesh.meta && mesh.meta.pairs) || [1, 2, 4];
+    const sb = { 1: [6, 7, 8, 9], 2: [10, 11, 12, 13], 3: [14, 15, 16, 17], 4: [18, 19, 20, 21] };
+    for (let pi = 0; pi < pairs.length; pi++) {
+      const pb = sb[pairs[pi]]; if (!pb) continue;
+      // Strict anatomical limits per leg segment so legs curl cleanly without ever twisting inside-out!
+      addL(pb[0], 42, 5.2, [-.55, .55, -.48, .48, -.45, .78]);
+      addL(pb[1], 40, 5.0, [-.55, .55, -.15, .15, -1.25, .55]);
+      addL(pb[2], 42, 5.2, [-.55, .55, -.48, .48, -.78, .45]);
+      addL(pb[3], 40, 5.0, [-.55, .55, -.15, .15, -.55, 1.25]);
+    }
+  }
+
+  const dur = big ? 4.2 : (fx === 'shatter' ? 3.0 : fx === 'dissolve' ? 3.2 : 3.6);
+  return {
+    beastRig: true, c, id, type: c.type, mesh, st, sc, big, isFly,
+    t: t0, dur, fx, mode, side,
+    x: x0, y: y0, z: z0, ox: x0, oz: z0, yaw: yaw0,
+    dir: hitDir, fallDir, rollAx, ok, ph: ph0, phys: phys0, gilded,
+    releaseT, released: releaseT <= 0,
+    pathDist0: pf.dist,
+    maxDrift: isFly ? 1.50 : (mode === 'skid_roll' || mode === 'knockback_slump' ? 1.30 : 1.05),
+    com, he, R, p, v, w, Ii, limbs,
+    slammed: false, bounces: 0, sleep: false, ash: false, settle: 0,
+  };
+}
+
+function _stepBeastRigid(k, h) {
+  if (k.sleep) return 0;
+  const g = (k.isFly && k.mode === 'dramatic') ? 13.5 : (k.isFly ? 17.5 : 22.0);
+  k.v[1] -= g * h;
+  k.p[0] += k.v[0] * h; k.p[1] += k.v[1] * h; k.p[2] += k.v[2] * h;
+  _bR3Step(k.R, k.w[0], k.w[1], k.w[2], h);
+
+  // Strict road-corridor containment on EVERY 120 Hz substep!
+  _bContainToPath(k.p, k.v, .34, k.pathDist0, k.ox, k.oz, k.maxDrift);
+
+  const linD = Math.exp(-.55 * h), angD = Math.exp(-.95 * h);
+  k.v[0] *= linD; k.v[2] *= linD;
+  k.w[0] *= angD; k.w[1] *= angD; k.w[2] *= angD;
+
+  const hx = k.he[0], hy = k.he[1], hz = k.he[2], floorY = .024;
+  let maxPen = 0, cx = 0, cy = 0, cz = 0, nHit = 0;
+  for (let sx = -1; sx <= 1; sx += 2) {
+    for (let sy = -1; sy <= 1; sy += 2) {
+      for (let sz = -1; sz <= 1; sz += 2) {
+        _bR3MulV(k.R, sx * hx, sy * hy, sz * hz, _brA);
+        const py = k.p[1] + _brA[1];
+        if (py < floorY) {
+          const pen = floorY - py;
+          if (pen > maxPen) maxPen = pen;
+          cx += _brA[0]; cy += _brA[1]; cz += _brA[2]; nHit++;
+        }
+      }
+    }
+  }
+
+  let impactSpd = 0;
+  if (nHit > 0) {
+    cx /= nHit; cy /= nHit; cz /= nHit;
+    k.p[1] += maxPen;
+    const upY = k.R[4];
+    const vcx = k.v[0] + (k.w[1] * cz - k.w[2] * cy);
+    const vcy = k.v[1] + (k.w[2] * cx - k.w[0] * cz);
+    const vcz = k.v[2] + (k.w[0] * cy - k.w[1] * cx);
+    if (vcy < 0) {
+      impactSpd = -vcy;
+      _bRagIinv(k.R, k.Ii, -cz, 0, cx, _brB);
+      const denom = 1 + (_brB[2] * cx - _brB[0] * cz);
+      const restit = -vcy > 1.35 ? (k.mode === 'flip_belly_up' ? .26 : k.mode === 'death_curl' ? .22 : .16) : 0;
+      const jn = -(1 + restit) * vcy / Math.max(.2, denom);
+      k.v[1] += jn;
+      k.w[0] += _brB[0] * jn; k.w[1] += _brB[1] * jn; k.w[2] += _brB[2] * jn;
+
+      const vt_ = Math.hypot(vcx, vcz);
+      if (vt_ > 1e-4) {
+        const tx = vcx / vt_, tz = vcz / vt_;
+        _bRagIinv(k.R, k.Ii, cy * tz, cz * tx - cx * tz, -cy * tx, _brC);
+        const dtDen = 1 + (_brC[1] * cz - _brC[2] * cy) * tx + (_brC[0] * cy - _brC[1] * cx) * tz;
+        const fric = (k.mode === 'skid_roll' || k.mode === 'glide_skid') ? .42 : .68;
+        const jt = Math.min(vt_ / Math.max(.2, dtDen), fric * jn);
+        k.v[0] -= tx * jt; k.v[2] -= tz * jt;
+        k.w[0] -= _brC[0] * jt; k.w[1] -= _brC[1] * jt; k.w[2] -= _brC[2] * jt;
+      }
+    }
+
+    const wantTilt = k.mode === 'shell_crush';
+    const wantBelly = k.mode === 'flip_belly_up' || k.mode === 'death_curl' || k.mode === 'bloat_burst';
+    const needsTip = (wantBelly && upY > -.50) || (wantTilt && upY > .52) || (!wantBelly && !wantTilt && upY > .28);
+    if (needsTip) {
+      const tq = wantBelly ? 34 : 26;
+      k.w[0] += k.rollAx[0] * tq * h;
+      k.w[2] += k.rollAx[1] * tq * h;
+      if (upY > .72 && Math.hypot(k.w[0], k.w[2]) < 2.0) k.v[1] = Math.max(k.v[1], .32);
+    } else {
+      const tRel = Math.max(0, k.t - k.releaseT);
+      const gd = Math.exp(-(tRel < .45 ? 3.2 : 6.8) * h);
+      k.v[0] *= gd; k.v[2] *= gd;
+      k.w[0] *= gd; k.w[1] *= gd; k.w[2] *= gd;
+      k.settle = Math.min(1, k.settle + h * 2.4);
+      if (nHit >= 3 && tRel > .55 && Math.hypot(k.v[0], k.v[1], k.v[2]) < .12 && Math.hypot(k.w[0], k.w[1], k.w[2]) < .20) {
+        k.v[0] = k.v[1] = k.v[2] = 0; k.w[0] = k.w[1] = k.w[2] = 0;
+        k.sleep = true; k.settle = 1;
+      }
+    }
+  }
+  return impactSpd;
+}
+
+// Gravity-driven spring-pendulum limb physics with strict anatomical clamps -> 100% solid, natural silhouettes!
+function _stepBeastLimbs(k, dt, slamNow) {
+  const h = Math.min(dt, .033);
+  if (h <= 0) return;
+  _bR3MulTV(k.R, 0, -1, 0, _brA);
+  const gx = _brA[0], gy = _brA[1], gz = _brA[2];
+  const rig = k.mesh.rig, tRel = Math.max(0, k.t - k.releaseT), s = k.side;
+  const curlP = _bsm((tRel - .08) / .52);
+  const kickEnv = Math.exp(-Math.max(0, tRel - .15) * 2.2);
+  const legsMeta = (k.mesh.meta && k.mesh.meta.legs) || {};
+
+  for (let i = 0; i < k.limbs.length; i++) {
+    const L = k.limbs[i];
+    let tx = 0, ty = 0, tz = 0;
+
+    if (rig === 'quad') {
+      if (L.bi === BEAST_QB.spine || L.bi === BEAST_QB.chest) { tx = gz * .14; tz = -gx * .16; }
+      else if (L.bi === BEAST_QB.neck || L.bi === BEAST_QB.head) { tx = gz * .26 + .10 * curlP; ty = s * .34 * curlP; tz = -gx * .22; }
+      else if (L.bi === BEAST_QB.jaw) { tx = .26 + .28 * curlP; }
+      else if (L.bi === BEAST_QB.fUpL || L.bi === BEAST_QB.fUpR) {
+        const sd = L.bi === BEAST_QB.fUpL ? 1 : -1;
+        // Upper (skyward) leg drapes down across lower leg under gravity; lower leg stays cleanly extended on dirt!
+        const isUpper = gx * sd < 0;
+        tx = (isUpper ? -.28 : -.42) * curlP + gz * .22;
+        tz = sd * (isUpper ? .10 : .22) - gx * .20;
+      } else if (L.bi === BEAST_QB.fLoL || L.bi === BEAST_QB.fLoR) {
+        tx = .62 * curlP + Math.sin(k.t * 14 + i) * kickEnv * .14;
+      } else if (L.bi === BEAST_QB.hThL || L.bi === BEAST_QB.hThR) {
+        const sd = L.bi === BEAST_QB.hThL ? 1 : -1;
+        tx = -.24 * curlP + gz * .20; tz = sd * .14 - gx * .18;
+      } else if (L.bi === BEAST_QB.hShL || L.bi === BEAST_QB.hShR) {
+        tx = .58 * curlP + Math.sin(k.t * 12 + i) * kickEnv * .12;
+      } else {
+        // Tail drapes naturally onto dirt
+        tx = .18 * curlP + gz * .22; ty = s * .38 * curlP - gx * .25;
+      }
+    } else if (rig === 'flyer') {
+      const fold = k.mode === 'wing_fold_drop' && !k.slammed ? 1 : 0;
+      if (L.bi === BEAST_FB.spine) { tx = gz * .16; tz = -gx * .16; }
+      else if (L.bi === BEAST_FB.head) { tx = gz * .28; ty = s * .30 * curlP; }
+      else if (L.bi === BEAST_FB.jaw) { tx = .44; }
+      else if (L.bi === BEAST_FB.wInL)  { tx = fold ? .32 : gz * .18; ty = fold ? -.62 : -.18 * curlP; tz = fold ? -.55 : -.22 - gx * .18; }
+      else if (L.bi === BEAST_FB.wMidL) { ty = fold ? -.65 : -.25 * curlP; tz = fold ? -.60 : -.32 * curlP; }
+      else if (L.bi === BEAST_FB.wTipL) { tz = -.28 * curlP; }
+      else if (L.bi === BEAST_FB.wInR)  { tx = fold ? .32 : gz * .18; ty = fold ? .62 : .18 * curlP; tz = fold ? .55 : .22 - gx * .18; }
+      else if (L.bi === BEAST_FB.wMidR) { ty = fold ? .65 : .25 * curlP; tz = fold ? .60 : .32 * curlP; }
+      else if (L.bi === BEAST_FB.wTipR) { tz = .28 * curlP; }
+      else { tx = .32 + gz * .20; }
+    } else {
+      const isSpider = k.st.kind === 'spider' || k.st.kind === 'drider';
+      const isCrush = k.mode === 'shell_crush' || k.mode === 'bloat_burst';
+      const isFlip = k.mode === 'flip_belly_up';
+      const kick = isFlip ? Math.sin(k.t * 24 + i * 1.7) * kickEnv * .38 : Math.sin(k.t * 16 + i * 1.5) * kickEnv * .10;
+      if (L.bi === BEAST_CB.abdomen) { tx = .14 * curlP; }
+      else if (L.bi === BEAST_CB.head) { tx = isCrush ? .22 : .24 * curlP; ty = s * .18 * curlP; }
+      else if (L.bi === BEAST_CB.mandL) { ty = .28; }
+      else if (L.bi === BEAST_CB.mandR) { ty = -.28; }
+      else if (L.bi >= 6 && L.bi <= 21) {
+        const slot = Math.floor((L.bi - 6) / 4) + 1;
+        const off = (L.bi - 6) % 4, isL = off < 2, isFem = (off % 2) === 0, sd = isL ? 1 : -1;
+        const lInfo = legsMeta[String(slot)];
+        const ang = lInfo && lInfo.ang != null ? lInfo.ang : (slot === 1 ? .55 : slot === 4 ? -.65 : 0);
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        let pAng;
+        if (isCrush) {
+          pAng = isFem ? (.38 * curlP) : (.28 * curlP);
+        } else if (isFlip) {
+          // Overturned beetle: legs kick upward in the air, then settle half-curled!
+          pAng = isFem ? (.25 * curlP + kick) : (-.65 * curlP - kick * .75);
+        } else {
+          // Spider / flank-collapse hydraulic leg curl in each leg's true anatomical vertical plane!
+          const ck = isSpider ? 1.0 : .78;
+          pAng = isFem ? (.48 * curlP * ck + kick) : (-1.05 * curlP * ck - kick * .5);
+        }
+        tx = -sa * pAng;
+        tz = sd * ca * pAng;
+      }
+    }
+
+    if (slamNow > 0) {
+      const imp = slamNow * 2.4;
+      L.vrx += R_(-imp, imp); L.vry += R_(-imp * .5, imp * .5); L.vrz += R_(-imp * .6, imp * .6);
+    }
+    L.vrx += ((tx - L.rx) * L.stiff - L.vrx * L.damp) * h;
+    L.vry += ((ty - L.ry) * L.stiff - L.vry * L.damp) * h;
+    L.vrz += ((tz - L.rz) * L.stiff - L.vrz * L.damp) * h;
+    L.rx += L.vrx * h; L.ry += L.vry * h; L.rz += L.vrz * h;
+
+    // Hard anatomical joint clamps -> ZERO inside-out limbs, ZERO flabby distortion!
+    const lm = L.lim;
+    if (L.rx < lm[0]) { L.rx = lm[0]; L.vrx *= -.2; } else if (L.rx > lm[1]) { L.rx = lm[1]; L.vrx *= -.2; }
+    if (L.ry < lm[2]) { L.ry = lm[2]; L.vry *= -.2; } else if (L.ry > lm[3]) { L.ry = lm[3]; L.vry *= -.2; }
+    if (L.rz < lm[4]) { L.rz = lm[4]; L.vrz *= -.2; } else if (L.rz > lm[5]) { L.rz = lm[5]; L.vrz *= -.2; }
+
+    bSetR(L.bi, L.rx, L.ry, L.rz);
+  }
+}
+
+function _poseBeastWindup(k, u) {
+  const rig = k.mesh.rig, s = k.side;
+  clearBeastPose();
+  if (k.mode === 'heavy_stagger' && rig === 'quad') {
+    const p1 = clamp(u * 1.4, 0, 1);
+    bSetO(BEAST_QB.pelvis, 0, -.05 * u, 0);
+    bSetR(BEAST_QB.pelvis, -.26 * p1 + .18 * u, s * .16 * u, s * .14 * u);
+    bSetR(BEAST_QB.spine, -.14 * p1, 0, 0); bSetR(BEAST_QB.head, -.28 * p1, s * .18 * u, 0);
+    bSetR(BEAST_QB.jaw, .62 * p1, 0, 0);
+    bSetR(BEAST_QB.fUpL, -.48 * p1, 0, .12 * p1); bSetR(BEAST_QB.fLoL, .68 * p1, 0, 0);
+    bSetR(BEAST_QB.fUpR, -.40 * p1, 0, -.12 * p1); bSetR(BEAST_QB.fLoR, .60 * p1, 0, 0);
+  } else if (k.mode === 'dramatic' && rig === 'flyer') {
+    bSetR(BEAST_FB.pelvis, -.24 * u, s * .55 * u, 0);
+    bSetR(BEAST_FB.wInL, -.16 * u, .22 * u, .48 * u); bSetR(BEAST_FB.wInR, -.16 * u, -.22 * u, -.48 * u);
+    bSetR(BEAST_FB.head, -.36 * u, 0, 0); bSetR(BEAST_FB.jaw, .58 * u, 0, 0);
+  } else if (k.mode === 'rearing_queen' && rig === 'crawler') {
+    bSetR(BEAST_CB.thorax, -.42 * u, s * .10 * u, 0);
+    bSetR(BEAST_CB.head, -.28 * u, 0, 0);
+    bSetR(BEAST_CB.mandL, -.45 * u, .36 * u, .22 * u); bSetR(BEAST_CB.mandR, -.45 * u, -.36 * u, -.22 * u);
+    bSetR(BEAST_CB.L1f, -.32 * u, -.22 * u, .55 * u); bSetR(BEAST_CB.R1f, -.32 * u, .22 * u, -.55 * u);
+  } else if (k.mode === 'bloat_burst' && rig === 'crawler') {
+    const throb = Math.sin(k.t * 42) * .05;
+    bSetR(BEAST_CB.thorax, -.08 * u + throb, 0, 0);
+  } else if (k.mode === 'zap' || k.mode === 'burn') {
+    const sp = Math.sin(k.t * (k.mode === 'zap' ? 54 : 24));
+    bSetR(0, -.14 + sp * .10, sp * .14, sp * .12);
+  }
+}
+
+function drawBeastCorpse(k, dt) {
+  if (k.t > k.dur) return false;
+
+  clearBeastPose();
+  let slamNow = 0;
+  const inWindup = !k.released && k.t < k.releaseT;
+  const sk = k.dur * .78;
+  const su = clamp((k.t - sk) / Math.max(.01, k.dur - sk), 0, 1);
+  const sink = su * su * (k.sc * .46 + .10);
+  const sc = k.sc;
+
+  if (inWindup) {
+    _poseBeastWindup(k, _beOut(k.t / Math.max(.05, k.releaseT)));
+    if (k.mode === 'zap') slamNow = .28;
+    else if (k.mode === 'bloat_burst') slamNow = .25;
+  } else {
+    if (!k.released) {
+      k.released = true;
+      if (k.mode === 'bloat_burst') slamNow = 1.6;
+    }
+    if (dt > 0) {
+      // 120 Hz substeps for rock-solid rigid-body road bounce, friction skid & roll!
+      const nSub = Math.min(6, Math.max(1, Math.ceil(dt * 120))), hd = Math.min(dt, .05) / nSub;
+      let peakImp = 0;
+      for (let s = 0; s < nSub; s++) {
+        const imp = _stepBeastRigid(k, hd);
+        if (imp > peakImp) peakImp = imp;
+      }
+      if (peakImp > 1.15 && k.bounces < 2) {
+        k.bounces++;
+        slamNow = Math.max(slamNow, Math.min(1.5, peakImp * .42) * (k.big ? 1.25 : 1));
+        if (!k.slammed) {
+          k.slammed = true;
+          const isIchor = k.mesh.rig === 'crawler';
+          if (typeof spawnGnollBloodSplat === 'function' && k.fx !== 'burn' && k.fx !== 'zap' && k.fx !== 'shatter') {
+            const col = isIchor ? (k.st.kind === 'bloat' ? [.16, .34, .06] : [.08, .19, .09]) : [.24, .012, .016];
+            spawnGnollBloodSplat(k.p[0], k.p[2], .09 * sc, col, R_(1.05, 1.28), Math.random() * TAU, (.25 + (k.big ? .10 : 0)) * sc * .82);
+          }
+          if (typeof VLIVE !== 'undefined' && VLIVE && G && G.parts) {
+            const n = k.big ? 12 : 6, r = k.big ? .55 : .28;
+            const dCol = k.mode === 'bloat_burst' ? '#7fd642' : k.fx === 'shatter' ? '#bfe9ff' : '#b8a888';
+            for (let i = 0; i < n; i++) {
+              const a = Math.random() * TAU, v = R_(.5, 1.5) * (k.big ? 1.35 : 1);
+              part({ k: k.fx === 'shatter' ? 'spark' : 'smoke', x: k.p[0] + Math.cos(a) * r * .4, z: k.p[2] + Math.sin(a) * r * .4, h: .06, vx: Math.cos(a) * v, vz: Math.sin(a) * v, vh: R_(.2, .65), drag: 3.5, life: R_(.35, .55), max: .55, size: R_(.10, .18) * (k.big ? 1.4 : 1), col: dCol });
+            }
+            part({ k: 'ring', x: k.p[0], z: k.p[2], h: .04, life: .3, max: .3, size: r * 2.1, col: k.mode === 'bloat_burst' ? '#9be05a' : '#d8c8a0' });
+            if (k.big) { G.shake = Math.max(G.shake || 0, .22); if (typeof decal === 'function') decal('crack', k.p[0], k.p[2], .7, '#2a2016', 3); }
+          }
+        }
+      }
+    }
+    _stepBeastLimbs(k, dt, slamNow);
+  }
+
+  // Subtle impact shudder ONLY (zero flabby dead-muscle squishing!)
+  if (k.st.musc > 0) {
+    stepBeastPhys(k.phys, dt, {
+      rig: k.mesh.rig, ph: k.ph, speed: 0, yaw: k.yaw, hit: 0, relHit: 0, cast: 0, lunge: 0,
+      musc: k.st.musc * .35, sac: k.st.sac || 1, weight: k.st.weight || 1,
+      dead: true, slam: slamNow * .45, flex1: 0, flex2: 0, flexH1: 0, flexH2: 0,
+    });
+    applyBeastMusclePose(k.mesh.rig, k.phys, k.st, true);
+  }
+
+  solveBeastFK(k.mesh, _bBonesScratch);
+
+  if (inWindup) {
+    M4.trs(_m, k.x, k.y, k.z, k.yaw, 0, 0, sc, sc, sc);
+  } else {
+    const R = k.R;
+    _bR3MulV(R, k.com[0] * sc, k.com[1] * sc, k.com[2] * sc, _brA);
+    _m[0] = R[0] * sc; _m[1] = R[1] * sc; _m[2] = R[2] * sc; _m[3] = 0;
+    _m[4] = R[3] * sc; _m[5] = R[4] * sc; _m[6] = R[5] * sc; _m[7] = 0;
+    _m[8] = R[6] * sc; _m[9] = R[7] * sc; _m[10] = R[8] * sc; _m[11] = 0;
+    _m[12] = k.p[0] - _brA[0]; _m[13] = k.p[1] - _brA[1] - sink; _m[14] = k.p[2] - _brA[2]; _m[15] = 1;
+  }
+
+  const shadow = k.t < sk;
+  const f = clamp(1 - k.t / .14, 0, 1), dk = k.t > sk ? 1 - .38 * Math.min(1, (k.t - sk) / .45) : 1;
+  let tint = k.gilded ? [1.45, 1.15, .48, .35] : [(.78 + .25 * f) * dk, (.74 + .22 * f) * dk, (.70 + .20 * f) * dk, .16 * f];
+  if (!k.gilded) {
+    if (k.fx === 'shatter') {
+      tint = [.72 * dk, 1.05 * dk, 1.42 * dk, .20 + .12 * f];
+      if (k.t < .65) rpart(14, { k: 'spark', x: k.p[0] + R_(-.2, .2), z: k.p[2] + R_(-.2, .2), h: Math.max(.06, k.p[1]), vx: R_(-.6, .6), vz: R_(-.6, .6), vh: R_(.2, .8), drag: 2.5, life: .4, max: .4, size: .05, col: '#c8f0ff' });
+    } else if (k.fx === 'dissolve') {
+      tint = [.88 * dk, .66 * dk, 1.25 * dk, .18 + .15 * f];
+      if (k.t < 1.2) rpart(16 * (1 - su), { k: 'wisp', x: k.p[0] + R_(-.22, .22), z: k.p[2] + R_(-.22, .22), h: Math.max(.06, k.p[1]) + R_(0, .2), vh: R_(.4, .9), drag: 1.4, life: .45, max: .45, size: R_(.04, .08), col: '#c890ff' });
+    } else if (k.fx === 'ascend') {
+      tint = [1.18 * dk, 1.10 * dk, .82 * dk, .20 + .15 * f];
+      if (k.t < 1.1) rpart(14 * (1 - su), { k: 'spark', x: k.p[0] + R_(-.2, .2), z: k.p[2] + R_(-.2, .2), h: Math.max(.06, k.p[1]) + R_(0, .25), vh: R_(.5, 1.1), life: .42, max: .42, size: .05, col: '#ffe88a' });
+    } else if (k.fx === 'melt') {
+      tint = [.58 * dk, .95 * dk, .44 * dk, .12 + .12 * f];
+      if (k.t < 1.2) rpart(10 * (1 - su), { k: 'bubble', x: k.p[0] + R_(-.2, .2), z: k.p[2] + R_(-.2, .2), h: .06, vh: R_(.2, .45), life: .38, max: .38, size: R_(.04, .07), col: '#9be05a' });
+    } else if (k.fx === 'burn') {
+      const g = clamp(1 - k.t / .75, 0, 1); tint = [.26 + .40 * f, .15 + .26 * f, .10 + .18 * f, .10 + .35 * g];
+      if (su > 0 && !k.ash) { k.ash = true; for (let q = 0; q < 6; q++) part({ k: 'smoke', x: k.p[0] + R_(-.2, .2), z: k.p[2] + R_(-.2, .2), h: .1, vh: R_(.3, .7), drag: 2, life: .5, max: .5, size: R_(.12, .2), col: '#3a302a' }); }
+      rpart(14 * (1 - su), { k: 'ember', x: k.p[0] + R_(-.15, .15), z: k.p[2] + R_(-.15, .15), h: Math.max(.05, k.p[1]), vh: R_(.35, .85), life: .45, max: .45, size: .05, col: '#ff8a2a' });
+    } else if (k.fx === 'zap') {
+      tint = k.t < .32 ? ((k.t * 28 | 0) & 1 ? [.85, .98, 1.45, .38] : [.35, .36, .42, 0]) : [.55 * dk, .56 * dk, .64 * dk, 0];
+      if (k.t < .40) rpart(24, { k: 'spark', x: k.p[0] + R_(-.15, .15), z: k.p[2] + R_(-.15, .15), h: Math.max(.08, k.p[1]) + R_(0, .25), vx: R_(-.8, .8), vz: R_(-.8, .8), vh: R_(0, .8), drag: 3, life: .18, max: .18, size: .05, col: '#d8ecff' });
+    }
+  }
+  if (k.gilded && k.t < 1.4) QADD.bill(RD, k.p[0], Math.max(.1, k.p[1]) + .2, k.p[2], .7, .7, [1, .8, .3, .3 * (1 - k.t / 1.4)], 1, 0);
+
+  const bit = item(k.mesh, _m, { tint, shadow });
+  bit.bones = itemBones(bit, _bBonesScratch);
+  return true;
+}
+
+/* ================= REGISTER ALL 23 BEASTS NATIVELY INTO MESH & CREEP_EXTRA ================= */
+(() => {
+  if (typeof BEAST_ASSETS === 'undefined') return;
+  preloadBeastAssets();
+  const PATCH = [
+    ['wolf', .80, .70], ['icewolf', .80, .73], ['frostfang', 1.08, .65], ['alpha', .94, .81],
+    ['greyghost', 1.02, .90], ['stalker', .82, .64], ['carrion', .88, .86], ['gorr', 1.06, .79],
+    ['burrower', .82, .71], ['sandmaw', 1.10, .59], ['tunnelking', 1.00, 1.00],
+    ['bat', .68, .85], ['stormbat', .72, .76], ['nightwing', .96, .95],
+    ['beetle', .70, .82], ['mire', .98, .86], ['magma', .72, .88], ['bloat', .74, .84],
+    ['ironshell', 1.00, .86], ['arachnara', 1.92, .92], ['broodmother', 1.80, .94],
+    ['silkweb', .96, .92], ['spider', null, .68],
+  ];
+  for (const [id, scl, ch] of PATCH) {
+    if (typeof CREEPS !== 'undefined' && CREEPS[id]) {
+      delete CREEPS[id].base;
+      delete CREEPS[id].fallback;
+      CREEPS[id].tint = null;
+      if (scl != null) CREEPS[id].scl = scl;
+      else delete CREEPS[id].scl;
+    }
+    if (typeof LEAD_CH !== 'undefined') LEAD_CH[id] = ch;
+    if (typeof CH !== 'undefined' && CH[id] != null) CH[id] = ch;
+  }
+  if (typeof CSC !== 'undefined') CSC.spider = .78;
+
+  for (const type in BEAST_TYPE_MAP) {
+    const id = BEAST_TYPE_MAP[type];
+    const body = getBeastMesh(id);
+    if (!body) continue;
+    const isFly = !!(typeof CREEPS !== 'undefined' && CREEPS[type] && CREEPS[type].fly);
+    const model = {
+      body, limbs: [], bob: 0, fly: isFly, float: false, alpha: 1,
+      bounds: [body.min.slice(), body.max.slice()],
+      rigged: true, beastRig: true, tris: body.count / 3,
+      draw(base, ph, o) { drawBeastLive(type, base, ph, o); },
+      die(k, dt) {
+        if (!k._br) k._br = beastCorpseInit(k);
+        k._br.t = k.t;
+        return drawBeastCorpse(k._br, dt);
+      },
+    };
+    if (typeof MESH !== 'undefined') MESH['c_' + type] = model;
+    if (typeof CREEP_EXTRA !== 'undefined') CREEP_EXTRA[type] = () => model;
+  }
+  if (typeof window !== 'undefined') {
+    window.__BEAST_DEBUG = { meshes: _BEAST_MESH, state: _BEAST_STATE, style: BEAST_STYLE, typeMap: BEAST_TYPE_MAP };
+  }
+})();
+
+/* ================= DIRECT 3D RIVERSIDE BEAST SHOWCASE LAUNCHER =================
+   Works in BOTH:
+   - Live 3D Ember Riverside: http://127.0.0.1:8769/?game=1&map=Riverside&quick=1
+   - Standalone Riverside:    http://127.0.0.1:8769/rk/runehold.html?trymap=riverside&go=1 */
+(() => {
+  try {
+    const q = new URLSearchParams(location.search);
+    const isRiverQuick = q.get('trymap') === 'riverside' && q.get('go') === '1';
+    if (q.get('riverside') !== '1' && q.get('beasts') !== '1' && !isRiverQuick) return;
+    const hero = q.get('hero') || 'cc_arch';
+
+    window.__BEAST_RIVERSIDE_LAUNCH = () => {
+      if (window.__beastRiverDone) return;
+      window.__beastRiverDone = true;
+      const hObj = typeof HEROES !== 'undefined' && HEROES.find(h => h.id === hero);
+      const fId = (hObj && hObj.force) || 'conclave';
+      const fName = typeof FORCES !== 'undefined' && FORCES[fId] ? FORCES[fId].name : 'The Conclave';
+
+      const go = () => {
+        if (typeof twStop === 'function') twStop();
+        if (typeof MAPS !== 'undefined' && MAPS.riverside) { mapPick = 'riverside'; setMap('riverside'); }
+        heroPickId = hero;
+        newGame('normal', null, hero, 0);
+        if (typeof WAVES !== 'undefined') {
+          WAVES[0] = 'wolf*5+icewolf*4+stalker*3+alpha*1+frostfang*1+greyghost*1';
+          WAVES[1] = 'spider*10+beetle*4+magma*3+bloat*3+silkweb*1+ironshell*1';
+          WAVES[2] = 'burrower*4+carrion*3+bat*5+stormbat*4+gorr*1+sandmaw*1+tunnelking*1+nightwing*1';
+          WAVES[3] = 'wolf*3+icewolf*2+stalker*2+spider*6+beetle*2+magma*2+bloat*2+burrower*2+carrion*2+bat*3+stormbat*2+alpha*1+frostfang*1+greyghost*1+gorr*1+sandmaw*1+tunnelking*1+mire*1+ironshell*1+nightwing*1+silkweb*1+broodmother*1+arachnara*1';
+        }
+        G.gold = Math.max(G.gold, 560);
+        G.runId = newRunId(); G.playT = 0;
+        if (typeof afterStart === 'function') {
+          afterStart('Riverside · ' + fName, 'All 23 Beast Minions assault the 3D riverbanks! Weighted strides, muscle physics & 3D ragdoll deaths.');
+        }
+
+        if (typeof document !== 'undefined' && !document.getElementById('beastBar')) {
+          const bar = document.createElement('div');
+          bar.id = 'beastBar';
+          bar.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:999;display:flex;flex-wrap:wrap;gap:5px;max-width:540px;padding:6px 8px;border-radius:10px;border:1px solid rgba(235,196,120,.38);background:rgba(18,16,13,.84);backdrop-filter:blur(6px);box-shadow:0 4px 14px rgba(0,0,0,.48);font:600 11px/1 system-ui,sans-serif';
+          const spawnPack = (types, hpMul) => {
+            if (!G || G.state !== 'play') return;
+            G.phase = 'wave';
+            const t0 = G.waveT || 0;
+            const baseHp = Math.max(45, (G.wave || 1) * 55) * (hpMul || 1);
+            types.forEach((ty, i) => {
+              const d = CREEPS[ty];
+              if (!d) return;
+              G.spawnQ.push({ type: ty, hp: baseHp * (d.hp || 1), bounty: 8, t: t0 + i * .38 });
+            });
+            G.spawnQ.sort((a, b) => a.t - b.t);
+            G.waveLeft = G.creeps.length + G.spawnQ.length;
+          };
+          const killOne = () => {
+            if (!G || !G.creeps || !G.creeps.length) return;
+            const c = G.creeps[0];
+            c.hdx = R_(-1, 1); c.hdz = R_(-1, 1); c.overK = Math.random() < .25 ? 1.1 : .25;
+            const fxs = ['cut', 'cut', 'cut', 'blast', 'burn', 'zap', 'shatter'];
+            c.dieFx = fxs[Math.floor(Math.random() * fxs.length)];
+            if (typeof hurt === 'function') hurt(c, c.hp * 9 + 999, 'phys', null);
+            else c.hp = 0;
+          };
+          const btns = [
+            ['Wolves',   () => spawnPack(['wolf','wolf','icewolf','stalker','alpha','frostfang','greyghost'], .9)],
+            ['Heavy',    () => spawnPack(['carrion','gorr','burrower','sandmaw','tunnelking'], .85)],
+            ['Bats',     () => spawnPack(['bat','bat','stormbat','stormbat','nightwing'], .85)],
+            ['Beetles',  () => spawnPack(['beetle','magma','bloat','mire','ironshell'], .85)],
+            ['Spiders',  () => spawnPack(['spider','spider','spider','spider','silkweb','broodmother','arachnara'], .75)],
+            ['All 23',   () => spawnPack(Object.keys(BEAST_TYPE_MAP), .65)],
+            ['Kill 1 (K)', killOne],
+          ];
+          for (const [label, fn] of btns) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = label;
+            b.style.cssText = 'padding:5px 9px;border-radius:6px;border:1px solid rgba(235,196,120,.32);background:rgba(42,34,24,.9);color:#f3e3be;cursor:pointer;font:inherit';
+            b.onclick = fn;
+            bar.appendChild(b);
+          }
+          document.body.appendChild(bar);
+          window.addEventListener('keydown', e => {
+            if ((e.key === 'k' || e.key === 'K') && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) killOne();
+          });
+        }
+      };
+
       const groups = ['map3d', 'force:' + fId, 'battle', 'items', 'talents:' + fId];
       if (typeof needAssets === 'function') Promise.all(groups.map(g => needAssets(g))).then(go, go);
       else go();
@@ -113112,8 +123639,8 @@ const talArt = {};
 function talIconOf(type, t) {
   // Exact close-up art for all six factions take priority for every node of the force's own trees, spells included (not a
   // classic tree shown in a force run: the flame tower's keeps its classic paintings, whatever a force painted by that name)
-  const gk = FORCE_NOW + ':' + type + ':' + t.name;
-  if ((typeof talForce !== 'function' || talForce(type)) && (FORCE_NOW === 'grove' || FORCE_NOW === 'conclave' || FORCE_NOW === 'ironhold' || FORCE_NOW === 'stormborn' || FORCE_NOW === 'wardbound' || FORCE_NOW === 'silver') && typeof TALENT_PAINT !== 'undefined' && TALENT_PAINT.talents[gk]) return talArt[gk] = TALENT_PAINT.talents[gk];
+  const gk = FORCE_NOW + ':' + type + ':' + (t.paintKey || t.name);
+  if ((typeof talForce !== 'function' || talForce(type)) && (FORCE_NOW === 'grove' || FORCE_NOW === 'conclave' || FORCE_NOW === 'ironhold' || FORCE_NOW === 'stormborn' || FORCE_NOW === 'wardbound' || FORCE_NOW === 'silver') && typeof TALENT_PAINT !== 'undefined' && (TALENT_PAINT.talents[gk] || (t.paintKey && TALENT_PAINT.talents[t.paintKey]))) return talArt[gk] = TALENT_PAINT.talents[gk] || TALENT_PAINT.talents[t.paintKey];
   if (t.spell && typeof ABIL !== 'undefined' && ABIL[t.spell]) {   // a spell talent shows its spell's painting (or its glyph)
     const ab = ABIL[t.spell], k = 'spell:' + ab.id;
     if (typeof UI_ART !== 'undefined' && UI_ART[ab.art || ab.id]) return UI_ART[ab.art || ab.id];
@@ -113123,7 +123650,8 @@ function talIconOf(type, t) {
   }
   const force = talForce(type) ? FORCE_NOW : 'classic';
   const k = force + ':' + type + ':' + t.name;
-  const painted = typeof TALENT_PAINT !== 'undefined' && (TALENT_PAINT.talents[k] || (typeof TAL_ART_ALIAS !== 'undefined' && TAL_ART_ALIAS[t.name] && TALENT_PAINT.talents[force + ':' + type + ':' + TAL_ART_ALIAS[t.name]]));   // (a renamed talent keeps its painting)
+  const alias = t.paintKey || (typeof TAL_ART_ALIAS !== 'undefined' && TAL_ART_ALIAS[t.name]);
+  const painted = typeof TALENT_PAINT !== 'undefined' && (TALENT_PAINT.talents[k] || (alias && (TALENT_PAINT.talents[force + ':' + type + ':' + alias] || TALENT_PAINT.talents[alias])));   // (a renamed talent keeps its painting)
   if (painted) return talArt[k] = painted;
   if (talArt[k]) return talArt[k];
   const X = typeof ARTX_TAL !== 'undefined' && ARTX_TAL[type + ':' + t.name];
@@ -113232,7 +123760,7 @@ function openTalents(type) {
   gridEl.onpointerleave = () => {};
   $('#tTip').onclick = e => { if (e.target.closest('#tLearn')) learnSel(); };
   $('#tFoot').onclick = e => { if (e.target.closest('#tTomeRead')) { tomeSlotTap(); return; } if (e.target.closest('#tTomeGo')) { tomeConfirm(); return; } if (e.target.closest('#tTomeNo')) { talTome = null; talSel = null; sfx('click'); refreshTalents(); return; }
-    if (e.target.closest('#tOpenSch')) { if (openSchool(talTab)) { buildTree(); refreshTalents(); } return; } if (e.target.closest('#tGoPaths')) { talTab = 'paths'; talSel = null; talHover = null; sfx('select'); buildTree(); refreshTalents(); return; } if (e.target.closest('#tReset')) { if (talTab === 'paths' ? resetPaths() : talTab === 'fusion' ? resetFusions() : resetTree(talTab)) { talSel = null; talTome = null; refreshTalents(); } else sfx('error'); } };
+    if (e.target.closest('#tOpenSch')) { if (openSchool(talTab)) { buildTree(); refreshTalents(); } return; } if (e.target.closest('#tGoPaths')) { talTab = 'paths'; talSel = null; talHover = null; sfx('select'); buildTree(); refreshTalents(); return; } if (e.target.closest('#tReset')) { if (talTab === 'paths' ? resetPaths() : talTab === 'fusion' ? resetFusions() : resetTree(talTab)) { talSel = null; talTome = null; talHover = null; if (TALENTS[talTab] && TALENTS[talTab].forgeTrack) { talTrackView[talTab] = 'pick'; buildTree(); } refreshTalents(); } else sfx('error'); } };
   refreshTalents();   // header, card and footer first, so the tree is measured at its final size
   buildTree();
   refreshTalents();
@@ -113244,8 +123772,282 @@ function openTalents(type) {
    state only (greyscale = locked, full colour = can be learned now, a yellow outline = has a point, an orange one = full; a spell talent's art sits in a round
    inner frame); names, tags, "Spell", "pick one" and what a locked talent needs are in the tooltip (talTipHTML). */
 const TW_MAX = 52, TW_MIN = 24, TW_GAP = .62;   // the icon's size range (px) and the space between icons, as a share of the icon
+const talTrackView = {};   // per-unit view state for forgeTrack trees: 'pick' (3-spell picker) or spell id ('ih_longshot', ...)
+let _talTrackRun = null;
+function talCleanForge(tree) {
+  if (!tree) return;
+  tree.classList.remove('ftpick', 'ftrack');
+  tree.style.removeProperty('--fh');
+  for (const el of tree.querySelectorAll('.ft-picker,.ft-top,.ft-bar')) el.remove();
+}
+function talForgeSpec(tl, spId) { return tl && tl.forgeTrack && tl.forgeTrack.specs ? (tl.forgeTrack.specs.find(s => s.spell === spId) || tl.forgeTrack.specs[0]) : null; }
+function talForgeMode(ty) {
+  const tl = TALENTS[ty]; if (!tl || !tl.forgeTrack || oldRules()) return null;
+  const rk = (G && G.runId ? G.runId : '') + ':' + (G && G.heroId ? G.heroId : '');
+  if (_talTrackRun !== rk) { for (const k in talTrackView) delete talTrackView[k]; _talTrackRun = rk; }
+  const ch = typeof talSpellChosen === 'function' ? talSpellChosen(ty, talPicks(ty)) : null;
+  if (talTome && talTome.type === ty && tomeSlotState(ty) === 'choose') return (ch && ch.spell) || tl.forgeTrack.specs[0].spell;
+  const v = talTrackView[ty];
+  if (v === 'pick') return 'pick';
+  if (v && tl.forgeTrack.specs.some(s => s.spell === v)) return v;
+  return ch ? ch.spell : 'pick';
+}
+function buildForgePicker(tree, grid, tl) {
+  const ty = talTab, pk = talPicks(ty), ch = typeof talSpellChosen === 'function' ? talSpellChosen(ty, pk) : null;
+  const specs = tl.forgeTrack.specs || [];
+  tree.classList.add('ftpick');
+  $('#tLinks').innerHTML = '';
+  grid.innerHTML = ''; grid.style.cssText = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'ft-picker';
+  const hdTitle = ch ? `Signature Spell · ${esc(ch.name)}` : 'Choose Your Signature Spell';
+  const hdSub = ch
+    ? 'Your spell path is active. Open its Forge Track to spend points, or inspect the other two tracks.'
+    : 'Pick 1 spell (1 pt) to define this unit, then shape it across 15 points on its Forge Track. Hover any card to read full details.';
+  wrap.innerHTML = `<div class="ft-pk-hd"><h3>${hdTitle}</h3><p>${hdSub}</p></div><div class="ft-pk-cards">${specs.map(s => {
+    const sp = tl.list.find(t => t.spell === s.spell);
+    if (!sp) return '';
+    const capList = (s.caps && s.caps.length ? s.caps : s.cap != null ? [s.cap] : []).map(id => tl.list[id]).filter(Boolean);
+    const isCh = !!ch && ch.id === sp.id, isLk = !!ch && ch.id !== sp.id;
+    const chLk = typeof champTalLocked === 'function' && champTalLocked(ty);
+    const canBuy = !ch && (G.tp || 0) > 0 && talCanLearn(ty, pk, sp.id);
+    const badge = isCh ? '<span class="ft-cbadge on">Active</span>' : isLk ? '<span class="ft-cbadge lock">Locked</span>' : '<span class="ft-cbadge">1 pt</span>';
+    const priLbl = isCh ? 'Open Track ›' : isLk ? 'Locked' : chLk ? `Opens Lv ${typeof CHAMP_LEVEL !== 'undefined' ? CHAMP_LEVEL : 6}` : canBuy ? 'Choose · 1 pt' : 'Needs 1 pt';
+    const priDis = (!isCh && (isLk || !canBuy)) ? ' disabled' : '';
+    const secBtn = isCh ? '' : `<button type="button" class="ft-cbtn sec" data-act="view" data-sp="${s.spell}" data-i="${sp.id}">${isLk ? 'Inspect tree ›' : 'Preview tree ›'}</button>`;
+    const capChip = capList.length > 1
+      ? `<div class="ft-capgrp"><small>12-pt Capstones (Pick 1)</small><div class="ft-caprow">${capList.map(cp => `<div class="ft-capchip mini" data-i="${cp.id}"><img alt="" draggable="false" src="${talIconURL(ty, cp.id)}"><b>${esc(cp.name)}</b></div>`).join('')}</div></div>`
+      : capList.length === 1
+      ? `<div class="ft-capchip" data-i="${capList[0].id}"><img alt="" draggable="false" src="${talIconURL(ty, capList[0].id)}"><span><small>12-pt Capstone</small><b>${esc(capList[0].name)}</b></span></div>` : '';
+    return `<div class="ft-card${isCh ? ' chosen' : ''}${isLk ? ' locked' : ''}" data-i="${sp.id}" data-sp="${s.spell}" style="--fh:${s.hue}">`
+      + `${badge}`
+      + `<div class="ft-ctop"><div class="ft-cicon"><img alt="" draggable="false" src="${talIconURL(ty, sp.id)}"></div><div class="ft-ctit"><h4>${esc(sp.name)}</h4><div class="ft-crole">${esc(s.name)} · ${esc(s.blurb)}</div></div></div>`
+      + `<p class="ft-cpitch">${esc(s.pitch)}</p>`
+      + `${capChip}`
+      + `<div class="ft-cact"><button type="button" class="ft-cbtn pri${isCh ? ' go' : ''}" data-act="pick" data-sp="${s.spell}" data-i="${sp.id}"${priDis}>${priLbl}</button>${secBtn}</div>`
+      + `</div>`;
+  }).join('')}</div>`;
+  wrap.onpointerover = e => {
+    if (!canHover()) return;
+    const chip = e.target.closest('.ft-capchip[data-i]');
+    const card = chip || e.target.closest('.ft-card[data-i]');
+    if (!card) return;
+    const h = +card.dataset.i;
+    if (h !== talHover) { talHover = h; renderTip(); }
+  };
+  wrap.onclick = e => {
+    const btn = e.target.closest('.ft-cbtn');
+    if (btn) {
+      if (btn.disabled) { sfx('error'); return; }
+      const act = btn.dataset.act, spId = btn.dataset.sp, ni = +btn.dataset.i;
+      if (act === 'pick') {
+        const curCh = typeof talSpellChosen === 'function' ? talSpellChosen(ty, talPicks(ty)) : null;
+        if (curCh && curCh.id === ni) {
+          talTrackView[ty] = spId; talSel = { t: ty, i: ni }; talHover = ni; sfx('select'); buildTree(); refreshTalents();
+        } else if (buyTalent(ty, ni)) {
+          talTrackView[ty] = spId; talSel = { t: ty, i: ni }; talHover = ni; buildTree(); refreshTalents();
+        } else sfx('error');
+        return;
+      }
+      if (act === 'view') {
+        talTrackView[ty] = spId; talSel = { t: ty, i: ni }; talHover = ni; sfx('select'); buildTree(); refreshTalents();
+        return;
+      }
+    }
+    const chip = e.target.closest('.ft-capchip[data-i]');
+    if (chip) { talSel = { t: ty, i: +chip.dataset.i }; talHover = +chip.dataset.i; sfx('select'); renderTip(); return; }
+    const card = e.target.closest('.ft-card[data-sp]');
+    if (card) { talSel = { t: ty, i: +card.dataset.i }; talHover = +card.dataset.i; sfx('select'); renderTip(); }
+  };
+  tree.appendChild(wrap);
+  const defNode = ch || tl.list.find(t => t.spell === (specs[0] && specs[0].spell));
+  if (defNode && talHover == null && (!talSel || talSel.t !== ty)) talSel = { t: ty, i: defNode.id };
+}
+function buildForgeTrack(tree, grid, tl, viewSp) {
+  const ty = talTab, pk = talPicks(ty), specs = tl.forgeTrack.specs || [];
+  const spec = talForgeSpec(tl, viewSp) || specs[0];
+  const spNode = tl.list.find(t => t.spell === spec.spell), capNode = tl.list[spec.cap];
+  const ch = typeof talSpellChosen === 'function' ? talSpellChosen(ty, pk) : null;
+  tree.classList.add('ftrack');
+  tree.style.setProperty('--fh', spec.hue || tl.hue || '#e8c468');
+  // Top switcher bar: back to 3-spell picker + direct spell track pills
+  const top = document.createElement('div');
+  top.className = 'ft-top';
+  top.innerHTML = `<button type="button" class="ft-back" id="ftBack">‹ All Spells</button><div class="ft-pills">${specs.map(s => {
+    const n = tl.list.find(t => t.spell === s.spell); if (!n) return '';
+    const isV = s.spell === spec.spell, isC = !!ch && ch.id === n.id, isL = !!ch && ch.id !== n.id;
+    return `<button type="button" class="ft-pill${isV ? ' view' : ''}${isC ? ' chosen' : ''}${isL ? ' locked' : ''}" data-sp="${s.spell}" data-i="${n.id}" style="--ph:${s.hue}"><img alt="" draggable="false" src="${talIconURL(ty, n.id)}"><span>${esc(n.name)}</span>${isC ? '<em>★</em>' : ''}</button>`;
+  }).join('')}</div>`;
+  top.onclick = e => {
+    if (e.target.closest('#ftBack')) {
+      talTrackView[ty] = 'pick'; talHover = null; sfx('select'); buildTree(); refreshTalents(); return;
+    }
+    const p = e.target.closest('.ft-pill[data-sp]');
+    if (p && p.dataset.sp !== spec.spell) {
+      talTrackView[ty] = p.dataset.sp; talSel = { t: ty, i: +p.dataset.i }; talHover = +p.dataset.i; sfx('select'); buildTree(); refreshTalents();
+    }
+  };
+  tree.insertBefore(top, grid);
+  // Visible nodes on this horizontal track:
+  // - perSpell mode: viewed Spell (far left) + every bespoke node belonging to this spell (r=1..5, including dual Capstones!)
+  // - shared-mid mode: viewed Spell + universal mid-tree nodes + matching Capstone
+  const nodes = [];
+  if (spNode) nodes.push({ t: spNode, fx: 9.5, fy: 53, big: 'ft-big ft-sp', lbl: spNode.name });
+  if (tl.forgeTrack.perSpell) {
+    const caps = tl.list.filter(t => t.spellLock === spec.spell && t.r === 5);
+    for (const t of tl.list) {
+      if (t.spell || t.spellLock !== spec.spell) continue;
+      const isCap = t.r === 5;
+      const big = isCap ? (caps.length > 1 ? 'ft-big ft-cap ft-cap2' : 'ft-big ft-cap') : '';
+      const lbl = isCap || t.showLbl ? t.name : '';
+      nodes.push({ t, fx: t.fx != null ? t.fx : 50, fy: t.fy != null ? t.fy : 53, big, lbl });
+    }
+  } else {
+    for (const t of tl.list) {
+      if (t.spell || t.spellLock) continue;
+      nodes.push({ t, fx: t.fx != null ? t.fx : 50, fy: t.fy != null ? t.fy : 50, big: '', lbl: '' });
+    }
+    if (capNode) nodes.push({ t: capNode, fx: 90, fy: 53, big: 'ft-big ft-cap', lbl: capNode.name });
+  }
+  // Guarantee 13 visually distinct icons on every Forge Track (even if two TALENT_PAINT keys share identical art)
+  if (typeof TALENT_PAINT !== 'undefined' && TALENT_PAINT.talents) {
+    const seenUrl = new Set();
+    let altKeys = null;
+    for (const o of nodes) {
+      const url = talIconURL(ty, o.t.id);
+      if (!seenUrl.has(url)) { seenUrl.add(url); continue; }
+      if (o.t.spell) continue;
+      if (!altKeys) {
+        const P = TALENT_PAINT.talents, prefSlot = FORCE_NOW + ':' + ty + ':', prefForce = FORCE_NOW + ':';
+        altKeys = [...Object.keys(P).filter(k => k.startsWith(prefSlot)), ...Object.keys(P).filter(k => k.startsWith(prefForce) && !k.startsWith(prefSlot))];
+      }
+      for (const ak of altKeys) {
+        const u = TALENT_PAINT.talents[ak];
+        if (u && !seenUrl.has(u)) { o.t.paintKey = ak; seenUrl.add(u); break; }
+      }
+    }
+  }
+  grid.style.cssText = '';
+  grid.innerHTML = nodes.map(o => `<button type="button" class="tn${o.big ? ' ' + o.big : ''}" data-i="${o.t.id}" style="left:${o.fx}%;top:${o.fy}%"><img alt="" draggable="false" src="${talIconURL(ty, o.t.id)}"><span class="pl"></span><span class="rk"></span><span class="tb" aria-hidden="true">${TOME_SVG}</span>${o.lbl ? `<span class="ft-lbl">${esc(o.lbl)}</span>` : ''}</button>`).join('');
+  // Size nodes responsively
+  const stageH = Math.max(240, tree.clientHeight - 86), stageW = Math.max(360, tree.clientWidth - 20);
+  const n = Math.floor(clamp(Math.min(stageH * (tl.forgeTrack.perSpell ? .15 : .135), stageW * .078), 28, 48));
+  grid.classList.toggle('tight', n < 34);
+  grid.style.setProperty('--n', n + 'px');
+  // Bottom 0 -> 15 progress bar
+  const cap = typeof talTreeCap === 'function' ? (talTreeCap(ty) || 15) : 15;
+  const ticks = [
+    { p: 1, lbl: '1 · Spell' }, { p: 3, lbl: '3' }, { p: 6, lbl: '6' }, { p: 9, lbl: '9' }, { p: 12, lbl: '12 · Cap' }, { p: cap, lbl: `${cap}` }
+  ];
+  const bar = document.createElement('div');
+  bar.className = 'ft-bar';
+  bar.innerHTML = `<div class="ft-btrack"><div class="ft-bfill"></div>${ticks.map(k => `<span class="ft-tick" data-p="${k.p}" style="left:${(k.p / cap * 100).toFixed(1)}%"><i></i><b>${k.lbl}</b></span>`).join('')}</div><span class="ft-bcnt"></span>`;
+  tree.appendChild(bar);
+  if (spNode && talHover == null && (!talSel || talSel.t !== ty)) talSel = { t: ty, i: spNode.id };
+  placeArrows(); requestAnimationFrame(() => { if (talOpen) placeArrows(); });
+  if (!tree._ro && typeof ResizeObserver !== 'undefined') { tree._ro = new ResizeObserver(() => { if (talOpen && talTab !== 'fusion') placeArrows(); }); tree._ro.observe(tree); }
+}
+function placeForgeArrows() {
+  const grid = $('#tGrid'), svg = $('#tLinks'), tree = $('#tTree'); if (!grid || !svg || !tree) return;
+  const tl = TALENTS[talTab], pk = talPicks(talTab), spent = talTierPts(pk);
+  const ch = typeof talSpellChosen === 'function' ? talSpellChosen(talTab, pk) : null;
+  const viewSp = talForgeMode(talTab), spec = talForgeSpec(tl, viewSp);
+  const tr = tree.getBoundingClientRect(), gr = grid.getBoundingClientRect();
+  const W = tree.clientWidth, H = tree.clientHeight, r1 = v => Math.round(v * 10) / 10;
+  if (!W || !H) return;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('width', W); svg.setAttribute('height', H);
+  const ox = gr.left - tr.left, oy = gr.top - tr.top, gw = gr.width || W, gh = gr.height || H;
+  const mid = el => { const r = el.getBoundingClientRect(); return [r.left - tr.left + r.width / 2, r.top - tr.top + r.height / 2, r.width / 2, r.height / 2]; };
+  const tiers = talTierOf(talTab);
+  const visEls = [...grid.querySelectorAll('.tn')];
+  const visByRow = r => visEls.filter(el => { const t = tl.list[+el.dataset.i]; return t && t.r === r; });
+  const cols = [
+    { r: 0, x: 9.5, lbl: '1. SPELL', need: 0, ok: !!ch && ch.spell === spec.spell },
+    { r: 1, x: 26.5, lbl: `${tiers[1] || 1} PT`, need: tiers[1] || 1, ok: !!ch && (!tl.forgeTrack.perSpell || ch.spell === spec.spell) && spent >= (tiers[1] || 1) },
+    { r: 2, x: 42.5, lbl: `${tiers[2] || 3} PTS`, need: tiers[2] || 3, ok: !!ch && (!tl.forgeTrack.perSpell || ch.spell === spec.spell) && spent >= (tiers[2] || 3) },
+    { r: 3, x: 58, lbl: `${tiers[3] || 6} PTS`, need: tiers[3] || 6, ok: !!ch && (!tl.forgeTrack.perSpell || ch.spell === spec.spell) && spent >= (tiers[3] || 6) },
+    { r: 4, x: 73.5, lbl: `${tiers[4] || 9} PTS`, need: tiers[4] || 9, ok: !!ch && (!tl.forgeTrack.perSpell || ch.spell === spec.spell) && spent >= (tiers[4] || 9) },
+    { r: 5, x: 89.5, lbl: `${tiers[5] || 12} · CAPSTONE`, need: tiers[5] || 12, ok: !!ch && ch.spell === spec.spell && spent >= (tiers[5] || 12) },
+  ];
+  let h = '';
+  const yTop = oy + 20, yBot = oy + gh - 6;
+  for (const col of cols) {
+    const rEls = visByRow(col.r);
+    const hasFork = rEls.length > 1 && rEls.some(el => tl.list[+el.dataset.i] && tl.list[+el.dataset.i].fork);
+    const cx = r1(rEls.length ? mid(rEls[0])[0] : (ox + gw * col.x / 100));
+    h += `<line class="ft-rail${col.ok ? ' ok' : ''}" x1="${cx}" y1="${r1(yTop + (hasFork ? 14 : 6))}" x2="${cx}" y2="${r1(yBot)}"/>`;
+    h += `<text class="ft-colhdr${col.ok ? ' ok' : ''}" x="${cx}" y="${r1(yTop - 3)}" text-anchor="middle">${col.lbl}</text>`;
+    if (hasFork) h += `<text class="ft-colsub${col.ok ? ' ok' : ''}" x="${cx}" y="${r1(yTop + 8)}" text-anchor="middle">PICK 1</text>`;
+  }
+  const spEl = grid.querySelector('.tn.ft-sp'), capEls = [...grid.querySelectorAll('.tn.ft-cap')];
+  const isChosen = !!ch && spec && ch.spell === spec.spell;
+  const isLocked = !!ch && spec && ch.spell !== spec.spell;
+  const rankOf = el => talRankOf(pk, +el.dataset.i);
+  const exclOf = el => el.classList.contains('excl');
+  // Soft energy channels from Left Spell -> Tier 1 nodes
+  if (spEl) {
+    const [sx, sy, sr] = mid(spEl);
+    for (const B of visByRow(1)) {
+      const [bx, by, br] = mid(B);
+      const lit = isChosen && (!tl.forgeTrack.perSpell || rankOf(B) > 0 || visByRow(1).every(e => rankOf(e) === 0));
+      const dim = isLocked || exclOf(B);
+      const x1 = sx + sr + 3, x2 = bx - br - 4, cx1 = x1 + (x2 - x1) * .48, cx2 = x2 - (x2 - x1) * .35;
+      h += `<path class="ft-flow${lit ? ' lit' : dim ? ' dim' : ''}" d="M${r1(x1)} ${r1(sy)}C${r1(cx1)} ${r1(sy)} ${r1(cx2)} ${r1(by)} ${r1(x2)} ${r1(by)}"/>`;
+    }
+  }
+  // In perSpell fork mode, draw clean horizontal progression channels from each tier to the next (lighting up the player's chosen path!)
+  if (tl.forgeTrack.perSpell) {
+    for (let r = 1; r <= 3; r++) {
+      const froms = visByRow(r), tos = visByRow(r + 1);
+      if (!froms.length || !tos.length) continue;
+      const pickedFrom = froms.filter(e => rankOf(e) > 0);
+      const pickedTo = tos.filter(e => rankOf(e) > 0);
+      if (pickedFrom.length) {
+        const targets = pickedTo.length ? pickedTo : tos.filter(e => !exclOf(e));
+        for (const A of pickedFrom) {
+          const [ax, ay, ar] = mid(A);
+          for (const B of targets) {
+            const [bx, by, br] = mid(B);
+            const lit = isChosen && (pickedTo.length ? true : spent >= (tiers[r + 1] || 0));
+            const x1 = ax + ar + 4, x2 = bx - br - 4, mx1 = x1 + (x2 - x1) * .45, mx2 = x2 - (x2 - x1) * .45;
+            h += `<path class="ft-flow${lit ? ' lit' : ''}" d="M${r1(x1)} ${r1(ay)}C${r1(mx1)} ${r1(ay)} ${r1(mx2)} ${r1(by)} ${r1(x2)} ${r1(by)}"/>`;
+          }
+        }
+      }
+    }
+  }
+  // Convergence channels from Tier 4 nodes -> Right Capstone(s)
+  if (capEls.length) {
+    const t4Els = visByRow(4);
+    const pickedT4 = t4Els.filter(e => rankOf(e) > 0);
+    const srcT4 = (tl.forgeTrack.perSpell && pickedT4.length) ? pickedT4 : t4Els;
+    for (const capEl of capEls) {
+      const [cx, cy, cr] = mid(capEl);
+      const capPicked = rankOf(capEl) > 0;
+      const capDim = isLocked || exclOf(capEl);
+      const capLit = isChosen && !capDim && (capPicked || (spent >= (tiers[5] || 12) && !capEls.some(e => rankOf(e) > 0)));
+      for (const A of srcT4) {
+        const [ax, ay, ar] = mid(A);
+        const x1 = ax + ar + 4, x2 = cx - cr - 3, mx1 = x1 + (x2 - x1) * .42, mx2 = x2 - (x2 - x1) * .42;
+        h += `<path class="ft-flow cap${capLit ? ' lit' : capDim ? ' dim' : ''}" d="M${r1(x1)} ${r1(ay)}C${r1(mx1)} ${r1(ay)} ${r1(mx2)} ${r1(cy)} ${r1(x2)} ${r1(cy)}"/>`;
+      }
+    }
+  }
+  // Crisp horizontal prerequisite arrows (e.g. True Aim -> Deadeye, Plate-Splitter -> Case-Hardened)
+  for (const t of tl.list) for (const [qr, qc] of talReqs(t)) {
+    const q = talAt(talTab, qr, qc), A = q && grid.querySelector(`.tn[data-i="${q.id}"]`), B = grid.querySelector(`.tn[data-i="${t.id}"]`); if (!A || !B) continue;
+    const [ax, ay, ar] = mid(A), [bx, by, br] = mid(B), dx = bx - ax, dy = by - ay, m = Math.max(Math.abs(dx), Math.abs(dy)), L = Math.hypot(dx, dy); if (!m) continue;
+    const ka = (ar + 2) / m, kb = (br + 3) / m, x1 = ax + dx * ka, y1 = ay + dy * ka, x2 = bx - dx * kb, y2 = by - dy * kb, len = L * (1 - ka - kb);
+    if (len < 5) continue;
+    const ux = dx / L, uy = dy / L, s = clamp(len * .22, 3.5, 6), hx = x2 - ux * s * 1.5, hy = y2 - uy * s * 1.5;
+    const d = `M${r1(x1)} ${r1(y1)}L${r1(hx)} ${r1(hy)}`, hd = `M${r1(hx - uy * s)} ${r1(hy + ux * s)}L${r1(x2)} ${r1(y2)}L${r1(hx + uy * s)} ${r1(hy - ux * s)}Z`;
+    h += `<g class="lkg${talRankOf(pk, q.id) >= q.max ? ' lit' : ''}" data-i="${t.id}" data-q="${q.id}"><path class="lk o" d="${d}"/><path class="lk f" d="${d}"/><path class="hd" d="${hd}"/></g>`;
+  }
+  svg.innerHTML = h;
+}
 function buildTree() {
   const tree = $('#tTree'), grid = $('#tGrid'); if (!tree) return;
+  talCleanForge(tree);
   const isTree = talTab !== 'fusion' && talTab !== 'paths';
   tree.classList.toggle('fz', talTab === 'fusion'); tree.classList.toggle('pt', talTab === 'paths'); tree.classList.toggle('wow', isTree);
   if (!isTree) { tree.classList.remove('art'); grid.classList.remove('tight'); grid.style.columnGap = ''; }
@@ -113257,9 +124059,13 @@ function buildTree() {
   const pc = $('#tPort'), ps = Math.round((pc.clientWidth || 56) * sc); pc.width = pc.height = ps; pc.getContext('2d').drawImage(talIcon(talTab), 0, 0, ps, ps);
   tree.classList.toggle('art', !!talBgURL(talTab));   // (the owner's painting: quiet in the middle, so it is dimmed evenly)
   $('#tBg').style.backgroundImage = `url(${talSceneURL(talTab, true)})`;
+  const fmode = talForgeMode(talTab);
+  if (fmode === 'pick') { buildForgePicker(tree, grid, tl); return; }
+  if (fmode) { buildForgeTrack(tree, grid, tl, fmode); return; }
   const rows = talRowsOf(talTab);   // (a force's trees have six rows, the towers' four)
   const cols0 = tl.list.some(t => t.spell) ? TAL_COLS : Math.max(TAL_COLS, ...tl.list.map(t => t.c + 1));
   const cols = cols0;
+  grid.style.cssText = '';
   grid.innerHTML = tl.list.map(t => `<button type="button" class="tn" data-i="${t.id}" style="grid-row:${t.r + 1};grid-column:${t.c + 1}"><img alt="" draggable="false" src="${talIconURL(talTab, t.id)}"><span class="pl"></span><span class="rk"></span><span class="tb" aria-hidden="true">${TOME_SVG}</span></button>`).join('');
   grid.style.gridTemplateColumns = `repeat(${cols}, var(--n))`; grid.style.gridTemplateRows = `repeat(${rows}, var(--n))`;
   // one size for every icon, as big as the room allows up to TW_MAX; the same space across and down, so arrows read alike
@@ -113293,6 +124099,8 @@ function buildFusion() {
 function placeArrows() {
   const grid = $('#tGrid'), svg = $('#tLinks'), tree = $('#tTree'); if (!grid || !svg || talTab === 'fusion') return;
   if (talTab === 'paths') return placePathLinks();
+  if (tree && tree.classList.contains('ftpick')) { svg.innerHTML = ''; return; }
+  if (tree && tree.classList.contains('ftrack')) return placeForgeArrows();
   const tl = TALENTS[talTab], pk = talPicks(talTab), W = tree.clientWidth, H = tree.clientHeight, r1 = v => Math.round(v * 10) / 10;
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('width', W); svg.setAttribute('height', H);
   const mid = el => [grid.offsetLeft + el.offsetLeft + el.offsetWidth / 2, grid.offsetTop + el.offsetTop + el.offsetHeight / 2];
@@ -113305,7 +124113,8 @@ function placeArrows() {
     if (len < 5) continue;
     const ux = dx / L, uy = dy / L, s = clamp(len * .3, 3, 6), hx = x2 - ux * s * 1.5, hy = y2 - uy * s * 1.5;   // the head: s wide each side, 1.5 s long
     const d = `M${r1(x1)} ${r1(y1)}L${r1(hx)} ${r1(hy)}`, hd = `M${r1(hx - uy * s)} ${r1(hy + ux * s)}L${r1(x2)} ${r1(y2)}L${r1(hx + uy * s)} ${r1(hy - ux * s)}Z`;
-    h += `<g class="lkg${talRankOf(pk, q.id) >= q.max ? ' lit' : ''}" data-i="${t.id}" data-q="${q.id}"><path class="lk o" d="${d}"/><path class="lk f" d="${d}"/><path class="hd" d="${hd}"/></g>`;
+    const dim = typeof talSpellTaken === 'function' && talSpellTaken(talTab, pk, t.id) ? ' dim' : '';
+    h += `<g class="lkg${talRankOf(pk, q.id) >= q.max ? ' lit' : ''}${dim}" data-i="${t.id}" data-q="${q.id}"><path class="lk o" d="${d}"/><path class="lk f" d="${d}"/><path class="hd" d="${hd}"/></g>`;
   }
   svg.innerHTML = h;
 }
@@ -113334,6 +124143,7 @@ function learnSel() {
   if (!talSel || !(G.tp > 0 && talCanLearn(talSel.t, talPicks(talSel.t), talSel.i))) { sfx('error'); return; }
   const { t, i } = talSel;
   if (!buyTalent(t, i)) return;
+  if (TALENTS[t] && TALENTS[t].forgeTrack && TALENTS[t].list[i] && TALENTS[t].list[i].spell) talTrackView[t] = TALENTS[t].list[i].spell;
   refreshTalents();
   const nd = ovp.querySelector(`.tn[data-i="${i}"]`);
   if (nd) { nd.classList.remove('pop'); void nd.offsetWidth; nd.classList.add('pop'); }
@@ -113348,19 +124158,52 @@ function refreshTalents() {
   if (ty === 'fusion') return refreshFusion();
   if (ty === 'paths') return refreshPaths();
   const tl = TALENTS[ty], pk = talPicks(ty), spent = talSpent(pk), shut = !schoolOpen(ty);
-  $('#tSub').innerHTML = shut ? (oldRules() ? `${TOWERS[ty].name} · school not open yet` : `${TOWERS[ty].name} · locked`) : `${TOWERS[ty].name} · <b>${spent}</b> point${spent === 1 ? '' : 's'} spent`;
+  const cap = typeof talTreeCap === 'function' ? talTreeCap(ty) : 0;
+  const spCh = typeof talSpellChosen === 'function' ? talSpellChosen(ty, pk) : null;
+  const ptsTxt = cap ? `<b>${spent}</b> / ${cap} points` : `<b>${spent}</b> point${spent === 1 ? '' : 's'} spent`;
+  $('#tSub').innerHTML = shut ? (oldRules() ? `${TOWERS[ty].name} · school not open yet` : `${TOWERS[ty].name} · locked`)
+    : `${TOWERS[ty].name}${spCh ? ` · <b style="color:${spCh.hue || '#ffd76a'}">${spCh.name}</b>` : ''} · ${ptsTxt}`;
   const tmOn = !!talTome && talTome.type === ty && tomeSlotState(ty) === 'choose', tmOpts = tmOn ? tomeOpts(ty) : []; if (talTome && !tmOn) talTome = null;
+  { const tr = $('#tTree'); if (tmOn && tr && tr.classList.contains('ftpick')) { buildTree(); } }
   { const g = $('#tGrid'); if (g) g.classList.toggle('tome-choose', tmOn); }
   for (const n of ovp.querySelectorAll('.tn')) {
     const i = +n.dataset.i, t = tl.list[i], s = talState(ty, i), on = !!talSel && talSel.t === ty && talSel.i === i, tm = tomeHas(ty, i), r = tm ? t.max : talRankOf(pk, i);   // (tm: learned from a Tome of Mastery, no point spent)
+    const big = n.classList.contains('ft-big') ? (' ft-big' + (n.classList.contains('ft-sp') ? ' ft-sp' : '') + (n.classList.contains('ft-cap') ? ' ft-cap' : '') + (n.classList.contains('ft-cap2') ? ' ft-cap2' : '')) : '';
     // state only: locked | req | excl (greyscale), open (no point to spend), avail (full colour, plain frame), has (ranks in it: yellow outline), maxed (orange outline)
-    n.className = `tn ${s}${r > 0 ? ' has' : ''}${tm ? ' tome' : ''}${tmOpts.includes(i) ? ' tpick' : ''}${tmOn && talTome.sel === i ? ' tsel' : ''}${on ? ' sel' : ''}${planWant(ty, i) > r ? ' plan' : ''}${t.spell ? ' spell' : ''}`;
+    n.className = `tn ${s}${r > 0 ? ' has' : ''}${tm ? ' tome' : ''}${tmOpts.includes(i) ? ' tpick' : ''}${tmOn && talTome.sel === i ? ' tsel' : ''}${on ? ' sel' : ''}${planWant(ty, i) > r ? ' plan' : ''}${t.spell ? ' spell' : ''}${big}`;
     n.querySelector('.rk').textContent = `${r}/${t.max}`;   // the rank in the corner: grey at 0, gold while it can be learned, orange when full
     const why = tm ? 'learned from a Tome of Mastery' : tmOpts.includes(i) ? 'your Tome of Mastery can teach it' : s === 'locked' || s === 'req' ? 'locked' : s === 'excl' ? 'closed by your capstone' : s.includes('avail') ? 'can be learned' : s === 'maxed' ? 'full' : '';
     n.setAttribute('aria-label', `${t.name}${t.spell ? ', spell' : talTagOf(t) ? ', ' + talTagOf(t) : ''}, rank ${r} of ${t.max}${why ? ', ' + why : ''}. ${t.pro(Math.max(1, r))}`);
     n.setAttribute('aria-pressed', on);
   }
-  for (const a of ovp.querySelectorAll('.lkg')) { const q = tl.list[+a.dataset.q]; a.classList.toggle('lit', !!q && talRankOf(pk, q.id) >= q.max); }
+  { const tr = $('#tTree');
+    if (tr && tr.classList.contains('ftrack')) {
+      for (const p of tr.querySelectorAll('.ft-pill')) {
+        const nid = +p.dataset.i, isC = !!spCh && spCh.id === nid, isL = !!spCh && spCh.id !== nid;
+        p.classList.toggle('chosen', isC); p.classList.toggle('locked', isL);
+        let em = p.querySelector('em');
+        if (isC && !em) { em = document.createElement('em'); em.textContent = '★'; p.appendChild(em); }
+        else if (!isC && em) em.remove();
+      }
+      const bfill = tr.querySelector('.ft-bfill'), bcnt = tr.querySelector('.ft-bcnt'), maxC = cap || 15;
+      if (bfill) bfill.style.width = `${Math.min(100, spent / maxC * 100).toFixed(1)}%`;
+      if (bcnt) bcnt.innerHTML = `<b>${spent}</b> / ${maxC} pts`;
+      for (const tk of tr.querySelectorAll('.ft-tick')) tk.classList.toggle('hit', spent >= +tk.dataset.p);
+      placeForgeArrows();
+    } else if (tr && tr.classList.contains('ftpick')) {
+      for (const card of tr.querySelectorAll('.ft-card')) {
+        const nid = +card.dataset.i, isC = !!spCh && spCh.id === nid, isL = !!spCh && spCh.id !== nid;
+        const chLk = typeof champTalLocked === 'function' && champTalLocked(ty);
+        const canB = !spCh && tp > 0 && talCanLearn(ty, pk, nid);
+        card.classList.toggle('chosen', isC); card.classList.toggle('locked', isL);
+        const bd = card.querySelector('.ft-cbadge');
+        if (bd) { bd.className = `ft-cbadge${isC ? ' on' : isL ? ' lock' : ''}`; bd.textContent = isC ? 'Active' : isL ? 'Locked' : '1 pt'; }
+        const pri = card.querySelector('.ft-cbtn.pri');
+        if (pri) { pri.classList.toggle('go', isC); pri.disabled = !isC && (isL || !canB); pri.textContent = isC ? 'Open Track ›' : isL ? 'Locked' : chLk ? `Opens Lv ${typeof CHAMP_LEVEL !== 'undefined' ? CHAMP_LEVEL : 6}` : canB ? 'Choose · 1 pt' : 'Needs 1 pt'; }
+      }
+    }
+  }
+  for (const a of ovp.querySelectorAll('.lkg')) { const q = tl.list[+a.dataset.q]; a.classList.toggle('lit', !!q && talRankOf(pk, q.id) >= q.max); a.classList.toggle('dim', typeof talSpellTaken === 'function' && !!talSpellTaken(ty, pk, +a.dataset.i)); }
   const tmSt = tomeSlotOn(ty) ? tomeSlotState(ty) : '';   // (a tome held for this tree: the footer offers to read it)
   const cost = respecCost(ty), canReset = spent > 0 && G.phase === 'build' && G.gold >= cost;
   if (tmOn) {   // reading a Tome of Mastery: the footer names the choice and confirms it
@@ -113539,18 +124382,34 @@ function talTipState(ty, ci) {
   if (n < t.max) {
     if (typeof schoolOpen === 'function' && !schoolOpen(ty)) need.push(oldRules() ? 'This school is not open yet' : 'This unit is locked');
     else if (typeof champTalLocked === 'function' && champTalLocked(ty)) need.push(`Opens with your Champion${typeof CHAMP_LEVEL !== 'undefined' ? ` (level ${CHAMP_LEVEL})` : ''}`);
-    const tier = talTierOf(ty)[t.r] || 0, have = talTierPts(pk);
+    const cap = typeof talTreeCap === 'function' ? talTreeCap(ty) : 0;
+    if (cap && talSpent(pk) >= cap) need.push(`Unit cap reached (${cap}/${cap} points — Reset to respec)`);
+    const tier = typeof talNeedOf === 'function' ? talNeedOf(ty, t) : (talTierOf(ty)[t.r] || 0), have = talTierPts(pk);
     if (have < tier) need.push(`Requires ${tier} points in ${tl.name} (${have} now)`);
-    for (const [r, c] of talReqs(t)) { const q = talAt(ty, r, c); if (q && talRankOf(pk, q.id) < q.max) need.push(`Requires ${q.name}${q.max > 1 ? ` at rank ${q.max}` : ''}`); }
-    const ex = talCapTaken(ty, pk, ci); if (ex) need.push(`Closed: you chose ${ex.name}`);
+    const sx = typeof talSpellTaken === 'function' ? talSpellTaken(ty, pk, ci) : null;
+    if (sx) need.push(`Closed: you chose ${sx.name} (Reset to switch)`);
+    else {
+      const sn = typeof talSpellNeed === 'function' ? talSpellNeed(ty, pk, t) : null;
+      if (sn && !talReqs(t).some(([r, c]) => { const q = talAt(ty, r, c); return q && q.id === sn.id; })) need.push(`Requires ${sn.name}`);
+      for (const [r, c] of talReqs(t)) { const q = talAt(ty, r, c); if (q && talRankOf(pk, q.id) < q.max) need.push(`Requires ${q.name}${q.max > 1 ? ` at rank ${q.max}` : ''}`); }
+      const fk = typeof talForkTaken === 'function' ? talForkTaken(ty, pk, ci) : null;
+      if (fk) need.push(`Closed: you chose ${fk.name} (Reset to switch)`);
+      else {
+        const ex = talCapTaken(ty, pk, ci); if (ex) need.push(`Closed: you chose ${ex.name}`);
+      }
+    }
     if (t.spell && oldRules()) need.push('Force runs only');
   }
   const two = typeof pathOn === 'function' && pathOn('sch', 5);
+  const spPick = !oldRules() && t.spell && tl.list.filter(q => q.spell).length > 1 && !(typeof talSpellChosen === 'function' && talSpellChosen(ty, pk));
   const capRow = t.r === rows - 1 && tl.list.filter(q => q.r === t.r).length > 1;
+  const forkPick = !oldRules() && !!t.fork && !t.spell && t.r < rows - 1 && !(typeof talForkTaken === 'function' && talForkTaken(ty, pk, ci)) && n === 0;
   const up = talUpgrades(tl, t).filter(q => talRankOf(pk, q.id) > 0).map(q => q.name);   // spells the player knows that it improves
   const can = G.tp > 0 && talCanLearn(ty, pk, ci);
   return need.map(s => `<div class="wt-need">${s}</div>`).join('')
     + (up.length && n < t.max ? `<div class="wt-up">Improves ${up.join(' and ')}, which you know</div>` : '')
+    + (spPick ? `<div class="wt-cap">Spell · pick one (locks other spell paths)</div>` : '')
+    + (forkPick ? `<div class="wt-cap">Tradeoff fork · pick one in this tier</div>` : '')
     + (capRow ? `<div class="wt-cap">Capstone · pick ${two ? 'two' : 'one'}</div>` : '')
     + (planWant(ty, ci) > n ? '<div class="wt-plan">In your plan</div>' : '')
     + (can ? `<div class="wt-go">${canHover() ? 'Click to learn' : 'Tap again to learn'}</div>` : !need.length && n < t.max ? '<div class="wt-t">No talent point to spend</div>' : '');
@@ -113593,7 +124452,7 @@ function talPaneWhich(ty) {
 function renderTip() {
   if (!talOpen) return;
   const ty = talTab, ci = talPaneWhich(ty);
-  const node = ci == null ? null : ovp.querySelector(`.tn[data-i="${ci}"], .fc[data-i="${ci}"]`);
+  const node = ci == null ? null : ovp.querySelector(`.tn[data-i="${ci}"], .fc[data-i="${ci}"], .ft-card[data-i="${ci}"], .ft-capchip[data-i="${ci}"]`);
   let html = '';
   if (node) try {
     if (ty === 'fusion' || ty === 'paths') { const d = document.createElement('div'); (ty === 'fusion' ? renderFusionTip : renderPathTip)(d, ci); html = `<div class="tal-old">${d.innerHTML}</div>`; }
@@ -113851,8 +124710,9 @@ function startUp(data) {
     restore(data.save);
     if (typeof data.speed === 'number') G.speed = data.speed;
     afterStart(`Wave ${G.wave}`, 'Back at your post.');
+  } else if (typeof window.__BEAST_RIVERSIDE_LAUNCH === 'function') {
+    window.__BEAST_RIVERSIDE_LAUNCH();
   } else if (typeof window.__GNOLL_ALPINE_LAUNCH === 'function') {
-    titleScreen();
     window.__GNOLL_ALPINE_LAUNCH();
   } else titleScreen();
   if (window.__bootDone) window.__bootDone();
@@ -138028,7 +148888,7 @@ if (typeof applyLight === 'function') {
    Notes brings it back. Copied settings carry the light they were made on, so pasting them says the same.
    Closed, it does nothing: it is built when it is first opened, and looks at the map only when the map's light is set.
    Checks: node tools/check_lightpanel.js, sim/lightpanel_test.py. */
-function empAllowed() { try { return ptUnlocked(); } catch (e) { return false; } }
+function empAllowed() { try { return ptUnlocked() || (typeof emberPanelAllowed === 'function' && !!TH && emberPanelAllowed(TH.id)); } catch (e) { return false; } }
 const emp = (() => {
   let root = null, box = null, map = null, H = null, cmp = false, D = [], low = false, hue = 'red', now = null, seen = null;   // (hue: the single colour whose sliders are shown; H holds { a, base })
   const $ = s => root.querySelector(s), esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -145285,6 +156145,7 @@ if (typeof setInterval === 'function' && typeof document !== 'undefined') setInt
    - Foes: the Greatroot's (the warlord Grakk, the same families and boss rules, the forest factions on the same roles). Set a
      region's `lord`, `faction`, `pools` or a place's `faction` to give it its own.
    - Battle fields: the Greatroot's (Ironhold's first battle, Frostgap Pass, is the Snowy Pass). A place's `map` is its field.
+     The Silver Order's two opening battles are the owner's Ember maps (6 Dec 2026): Wenford Bridge is Riverside, Larkspur Mill is Alpine.
    - Art. The region map: a plain tinted ground (region.css .rg-mapin[data-f]) until assets/regionmap/<force>.webp exists
      (tools/make_regionmapart.py -> src/regionmapart_<force>.js; build.sh picks every one up). A place's banner: its field's
      still until assets/placeart/<place id>.webp exists (tools/make_placeart.py -> src/placeart_<id>.js). A place's glyph: its
@@ -145318,8 +156179,8 @@ RG_REGIONS.silver = rgHomeland('silver', {
   shrine: 'A roadside reliquary of the Order, its candle still burning.',
 }, [
   ['start', 'candlemere', 'Candlemere', 100, 250, 'A river town under the Order’s chapter house. Where the host musters.'],
-  ['first', 'wenford', 'Wenford Bridge', 265, 140, 'Raiders hold the old stone bridge, and every barge on the river with it.'],
-  ['second', 'larkspur', 'Larkspur Mill', 175, 410, 'The mill wheel has stopped. Something has moved into the mill race.'],
+  ['first', 'wenford', 'Wenford Bridge', 265, 140, 'Raiders hold the old stone bridge, and every barge on the river with it.', { map: 'riverside' }],
+  ['second', 'larkspur', 'Larkspur Mill', 175, 410, 'The mill wheel has stopped. Something has moved into the mill race.', { map: 'alpine' }],
   ['town2', 'vespermouth', 'Vespermouth', 330, 315, 'A market town where two rivers meet. It fell in the first week. Free it and its stores feed the host.'],
   ['barrow', 'chantry', 'The Drowned Chantry', 470, 180, 'A chantry the floods took a century ago. Its crypts have opened.'],
   ['water', 'osier', 'Osier Locks', 290, 525, 'The locks hold the river’s level. Whoever holds them holds the lowland farms.'],
@@ -160203,6 +171064,7 @@ function ftkUnsky() {
 }
 function ftBuildGrid() {
   const tree = $('#tTree'), grid = $('#tGrid'), T = ftTree(); if (!tree || !grid || !T) return;
+  if (typeof talCleanForge === 'function') talCleanForge(tree);
   ftkUnsky();
   tree.classList.remove('art', 'fz', 'pt', 'ftsky'); tree.classList.add('wow', 'fttree');
   tree.style.setProperty('--fth', T.hue); hueVars(ovp, 'hue', T.hue);
@@ -160295,6 +171157,7 @@ function ftkRole(T, n, b) {
 function ftkRidx(T) { const m = Math.max(0, ...T.nodes.map(n => n.r)); return r => m ? r / m : 0; }
 function ftBuild() {
   const tree = $('#tTree'), grid = $('#tGrid'), T = ftTree(); if (!tree || !grid || !T) return;
+  if (typeof talCleanForge === 'function') talCleanForge(tree);
   if (!(T.blocks && T.blocks.length)) return ftBuildGrid();
   const top = tree.classList.contains('ftsky') ? grid.scrollTop : 0;
   tree.classList.remove('art', 'fz', 'pt', 'wow'); tree.classList.add('fttree', 'ftsky');
