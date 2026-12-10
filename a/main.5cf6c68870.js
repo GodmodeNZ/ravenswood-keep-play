@@ -1,4 +1,4 @@
-const BUILD_TAG = '93edcd83+@2026-12-10';   // the play log's build version (playlog.js)
+const BUILD_TAG = '59bd04ac+@2026-12-11';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -95523,12 +95523,14 @@ LOOK_DEF.snowpass = JSON.parse(JSON.stringify(LOOK_DEF.greatroot)); Object.assig
 const EMBER_PAINTED = {
   riverside: { name: 'Riverside', blurb: 'A clearing beside a rushing river', under: '#5a7a3a' },
   alpine: { name: 'Alpine', blurb: 'A mossy shelf high among the spruces', under: '#4f6e3c' },
+  bellows: { name: 'Bellows Tarn', blurb: 'Frosted dwarven flagstones beside an icy forge-tarn', under: '#2c3642', snow: true },
 };
 const emberGlobal = n => { try { return (0, eval)('typeof ' + n + " !== 'undefined' ? " + n + ' : null'); } catch (e) { return null; } };
 for (const id in EMBER_PAINTED) {
-  LIGHT_DEF[id] = Object.assign({}, LIGHT_DEF.greatroot, { rays: 0 });
-  MAP_MOOD[id] = Object.assign({}, MAP_MOOD.greatroot || MAP_MOOD.meadow);
-  LOOK_DEF[id] = JSON.parse(JSON.stringify(LOOK_DEF.greatroot));
+  const E = EMBER_PAINTED[id];
+  LIGHT_DEF[id] = Object.assign({}, E.snow ? LIGHT_DEF.snowpass : LIGHT_DEF.greatroot, { rays: 0 });
+  MAP_MOOD[id] = Object.assign({}, E.snow ? MAP_MOOD.snowpass : (MAP_MOOD.greatroot || MAP_MOOD.meadow));
+  LOOK_DEF[id] = JSON.parse(JSON.stringify(E.snow ? LOOK_DEF.snowpass : LOOK_DEF.greatroot));
 }
 /* Greatroot Way in full 3D (?map3d=greatroot): a late-morning sun slanting in from the upper left through the canopy (dap*: its dapple on everything the
    sun lights, gl.js shadowAt uCookie: strength, the pools' size in world units, their sway, the edge's softness), warm amber
@@ -95976,16 +95978,21 @@ const THEMES = {
 };
 // the owner's other Ember maps (EMBER_PAINTED): framed and fogged as the Snowy Pass is; green and sunlit, no snow
 function emberPaintedTheme(id) {
-  const ID = id.toUpperCase(), PAINT = emberGlobal(ID + '_PAINT'), FOG = emberGlobal(ID + '_FOG'), R = emberGlobal(ID + '_PAINT_RECT') || [-18.3, -5.6, 47.6, 22.7];
+  const E = EMBER_PAINTED[id], ID = id.toUpperCase(), PAINT = emberGlobal(ID + '_PAINT'), FOG = emberGlobal(ID + '_FOG'), R = emberGlobal(ID + '_PAINT_RECT') || [-18.3, -5.6, 47.6, 22.7];
   const M = emberGlobal(ID + '_FOG_MOTION') || { drift: [0, 0], noise: .1 };
   return {
-    id, sunDir: nrm3([-.54, .73, -.42]), sunCol: [1.6, 1.25, .8], sky: [.2, .3, .3], gnd: [.14, .16, .09], fogHex: '#24463e',
+    id, snow: !!E.snow,
+    sunDir: E.snow ? nrm3([-.52, .72, .47]) : nrm3([-.54, .73, -.42]),
+    sunCol: E.snow ? [1.4, 1.34, 1.24] : [1.6, 1.25, .8],
+    sky: E.snow ? [.3, .36, .5] : [.2, .3, .3],
+    gnd: E.snow ? [.3, .32, .36] : [.14, .16, .09],
+    fogHex: E.snow ? '#2a3448' : '#24463e',
     pitch: 57, fitTop: R[1] + .1, fitBot: R[1] + R[3] - .1, fitOut: 1.08, noKeep: true, h: () => 0, fly: [.85, 1, .45],
     camX: R[0] + R[2] / 2, viewW: R[2],
-    bendR: 1e5, shafts: 'none', amb: 'forest', ward: [.6, .95, .8], wardBare: true, inShade: 1, walkUpright: true, walkTilt: 0, walkRise: 0,
+    bendR: 1e5, shafts: 'none', amb: E.snow ? undefined : 'forest', ward: E.snow ? [.55, .82, 1] : [.6, .95, .8], wardBare: true, inShade: 1, walkUpright: true, walkTilt: 0, walkRise: 0,
     painted: PAINT ? { src: PAINT, rect: R, edge: 2.5, glint: false,
       fog: FOG ? { src: FOG, drift: M.drift.map(v => v * .25), noise: M.noise, clear: [-.6, R[1] - 1, COLS + .6, ROWS + 1, 1.4, .32] } : null } : null,
-    build: () => buildEmberPainted(R, EMBER_PAINTED[id].under),
+    build: () => buildEmberPainted(R, E.under),
     emberL: emberGlobal(ID + '_LIGHT'),   // (the map's own light, <id>light.js: never written to)
   };
 }
@@ -97499,6 +97506,7 @@ function grPaintBack(cv, C) {
      life      `sway` plants move in the breeze; the theme's mist drifts (`mistAt`); the forest's motes and leaves.
    Not carried over from a scene: normal, roughness and emissive maps, its lights, its alpha cards. */
 const SCENE3D_ON = (() => { try { const q = new URLSearchParams(location.search); return q.get('scene3d') !== '0' && q.get('hive') !== 'paint'; } catch (e) { return true; } })();
+const SCENE3D_FORCE = (() => { try { return new URLSearchParams(location.search).get('scene3d') === '1'; } catch (e) { return false; } })();
 const scene3dWanted = () => { try { return SCENE3D_ON && typeof deskHud === 'function' && deskHud(); } catch (e) { return false; } };   // (before view.js has run, as when test.html's eager assets are here before the main script ends, deskHud is not yet declared: typeof throws)
 /* (C.refit: { DZ, DX, entry } lays a packed scene somewhere else on the field without packing it again: the data's fit, its baked
    floor's rect and its way in (entry: scene x, z) are moved once, here) */
@@ -97715,7 +97723,7 @@ function scene3dApply() {
     const C = SCENE3D_MAPS[id]; C.id = id;
     try { scene3dPaint(C); } catch (e) { if (typeof console !== 'undefined') console.warn('3D map ' + id + ' backdrop: ' + e.message); }
     const D = scene3dData(C);
-    if (!scene3dWanted() || !D || !THEMES[id] || THEMES[id].is3d) continue;
+    if (!scene3dWanted() || (C.preferPaint && !SCENE3D_FORCE) || !D || !THEMES[id] || THEMES[id].is3d) continue;
     const P = THEMES[id]; THEMES[id + '_paint'] = P;
     THEMES[id] = Object.assign({}, P, {
       is3d: id, painted: null, perch: null, shadowBox: [5.5, 5, 23],
@@ -97772,7 +97780,7 @@ const SCENE3D_MAPS = {
      (region.js RG_FIRST_FIELD): its painted map (maps.js, snowpasspaint.js) is the fallback on phones and until this loads.
      The view is the painted one's (the Ember frame, top edge to foot). */
   snowpass: {
-    data: 'SNOWPASS3D', asset: 'snowpass3ddata', ember: true,   // (made in Ember: the Light Lab opens it in 3D, lightlab.js)
+    data: 'SNOWPASS3D', asset: 'snowpass3ddata', ember: true, preferPaint: true,   // (use the crisp 3072x1229 PBR painted Frostgap Pass on web/online by default; ?scene3d=1 opts into the baked 3D mesh)
     fwd: { shSoft: 1.6 },
     // (down the snow-filled cleft behind the dwarven gate, through its arch over the stone sill, and out onto the field)
     way: [[4.9, -12.7, .64], [4.9, -10, .5], [4.9, -8, .46], [4.9, -7, .35], [4.9, -6, .29], [4.9, -4.75, .27], [4.9, -4.45, .42], [4.9, -2.75, .44], [4.95, -2.4, 0], [5, -1, 0], [5, -.1, 0]],
@@ -97849,12 +97857,12 @@ if (typeof setTimeout === 'function') setTimeout(() => { try { scene3dApply(); }
   const C = SCENE3D_MAPS[id], go = q.get('go') === '1'; if (!C && !go) return;
   let asked = false, tries = 0, done = false;
   const ask = () => { asked = true; if (!C || typeof needAssets !== 'function') return;
-    let want3 = false; try { want3 = scene3dWanted(); } catch (e) {}
+    let want3 = false; try { want3 = scene3dWanted() && (!C.preferPaint || SCENE3D_FORCE); } catch (e) {}
     const ns = [C.paint && C.paint.asset, id === 'thornhive' ? 'hivepaint' : null, want3 ? C.asset : null].filter(n => n && typeof LAZY !== 'undefined' && LAZY.state[n] != null && LAZY.state[n] < 2);
     if (ns.length) needAssets(ns, { show: 'Loading ' + (C.name || (typeof MAPS !== 'undefined' && MAPS[id] && MAPS[id].name) || 'the map') }).then(scene3dSoon, scene3dSoon); };
   const ready = () => { if (C) { try { scene3dApply(); } catch (e) {} }
     if (typeof MAPS === 'undefined' || !MAPS[id] || !THEMES[id]) return false;
-    let want3 = false; try { want3 = !!C && scene3dWanted(); } catch (e) {}
+    let want3 = false; try { want3 = !!C && scene3dWanted() && (!C.preferPaint || SCENE3D_FORCE); } catch (e) {}
     if (want3 && !THEMES[id].is3d && typeof LAZY !== 'undefined' && LAZY.state[C.asset] != null && LAZY.state[C.asset] < 3 && tries < 400) return false;   // (its 3D scene still on the way)
     MAP_TRY = id; return true; };
   const iv = setInterval(() => {
@@ -112595,11 +112603,14 @@ const _RAG_NIM    = [1 / 3.4, 1 / 3.2, 1 / 1.1, 1 / 1.0, 1 / .55, 1 / .35, 1 / 1
 const _RAG_NN     = 13;
 
 // Project any world (x, z) onto the active Alpine/maze path polyline G.path.pts so corpses & weapons stay IN the path!
+// (one shared record: it is read straight away by every caller, so nothing is made per call)
+const _gnPF = { px: 0, pz: 0, tx: 0, tz: 1, dist: 0 };
 function _gnPathFrame(x, z, yawFallback) {
+  const o = _gnPF;
   const pts = typeof G !== 'undefined' && G && G.path && G.path.pts && G.path.pts.length >= 2 ? G.path.pts : null;
   if (!pts) {
     const sy = Math.sin(yawFallback || 0), cy = Math.cos(yawFallback || 0);
-    return { px: x, pz: z, tx: sy, tz: cy, dist: 0 };
+    o.px = x; o.pz = z; o.tx = sy; o.tz = cy; o.dist = 0; return o;
   }
   let bestD2 = Infinity, bx = x, bz = z, btx = 0, btz = 1;
   for (let i = 0; i < pts.length - 1; i++) {
@@ -112615,7 +112626,7 @@ function _gnPathFrame(x, z, yawFallback) {
       btx = sx * inv; btz = sz * inv;
     }
   }
-  return { px: bx, pz: bz, tx: btx, tz: btz, dist: Math.sqrt(bestD2) };
+  o.px = bx; o.pz = bz; o.tx = btx; o.tz = btz; o.dist = Math.sqrt(bestD2); return o;
 }
 
 function _gnCellBlocked(x, z) {
@@ -112629,7 +112640,9 @@ function _gnCellBlocked(x, z) {
 function _gnContainToPath(pos, vel, halfW, pathRef) {
   const pf = _gnPathFrame(pos[0], pos[2], 0);
   const blocked = _gnCellBlocked(pos[0], pos[2]);
-  const lim = blocked ? Math.min(halfW * .75, .28) : halfW;
+  let lim = blocked ? Math.min(halfW * .75, .28) : halfW;
+  // one that died out near the kerb is not dragged back in: it only may not go further out
+  if (pathRef != null && pathRef + .22 > lim) lim = pathRef + .22;
   // Only enforce corridor containment if the corpse actually died near/on the path (not far off-map!)
   if (pf.dist > lim && (pathRef == null || pf.dist < 1.85)) {
     const dx = pos[0] - pf.px, dz = pos[2] - pf.pz, d = pf.dist || 1;
@@ -112819,6 +112832,12 @@ function _gnApplyDeathImpulse(k) {
     addV(9,  fxW * .95 + rx * .4, -.25, fzW * .95 + rz * .4);
     addV(11, fxW * .85 - rx * .4, -.25, fzW * .85 - rz * .4);
   }
+  // The body as a whole goes along the road: take out whatever sideways speed the kicks above add up to.
+  // Each part keeps its speed relative to the rest, so the twist and the flop of the limbs are untouched.
+  let mx = 0, mz = 0, mm = 0;
+  for (let i = 0; i < _RAG_NN; i++) { const m = 1 / nodes[i].im; mx += nodes[i].v[0] * m; mz += nodes[i].v[2] * m; mm += m; }
+  const al = (mx * f[0] + mz * f[1]) / mm, sx = mx / mm - f[0] * al, sz = mz / mm - f[1] * al;
+  for (let i = 0; i < _RAG_NN; i++) { nodes[i].v[0] -= sx; nodes[i].v[2] -= sz; }
 }
 
 function gnollCorpseInit(k) {
@@ -112833,20 +112852,17 @@ function gnollCorpseInit(k) {
   const hitDir = hasDir ? [c.hdx, c.hdz] : [Math.sin(k.yaw), Math.cos(k.yaw)];
   const dl = Math.hypot(hitDir[0], hitDir[1]) || 1; hitDir[0] /= dl; hitDir[1] /= dl;
   const ok = Math.min(1.6, c.overK || 0);
-  const side = Math.random() < .5 ? 1 : -1;
+  const pf0 = _gnPathFrame(k.x, k.z, k.yaw), crossHit = hitDir[0] * pf0.tz - hitDir[1] * pf0.tx;
+  let side = Math.random() < .5 ? 1 : -1;
 
   // Align fall momentum strongly ALONG the walkable path so Gnolls fall & rest naturally IN the lane!
   const pf = _gnPathFrame(k.x, k.z, k.yaw);
   const dotP = hitDir[0] * pf.tx + hitDir[1] * pf.tz;
   const signAlong = Math.abs(dotP) > .18 ? (dotP >= 0 ? 1 : -1) : (mode === 'faceplant' ? 1 : -1);
-  // 85% along path tangent + 15% subtle hit/organic cross-lane angle (never flung sideways off the road!)
-  const jitter = R_(-.24, .24);
-  const cs = Math.cos(jitter), sn = Math.sin(jitter);
-  const rawX = pf.tx * signAlong * .85 + hitDir[0] * .15;
-  const rawZ = pf.tz * signAlong * .85 + hitDir[1] * .15;
-  const rl = Math.hypot(rawX, rawZ) || 1;
-  const f0x = rawX / rl, f0z = rawZ / rl;
-  const fallDir = [f0x * cs - f0z * sn, f0x * sn + f0z * cs];
+  // The body falls and travels along the road only: forward or back, never across it. Which side the blow came from
+  // still shows in how it twists (side, below), not in where it goes.
+  const fallDir = [pf.tx * signAlong, pf.tz * signAlong];
+  if (Math.abs(crossHit) > .2) side = (crossHit > 0 ? 1 : -1) * signAlong;   // twists away from the blow
 
   // Linger naturally on the path so players see the full physical collapse, settle & resting pose!
   const dur = big ? 4.2 : (fx === 'shatter' ? 2.9 : fx === 'dissolve' ? 3.1 : 3.5);
@@ -112949,6 +112965,15 @@ function _stepRagdollPBD(k, h) {
   const stancePhase = k.t - k.releaseT < .26;
   const isFrozen = k.fx === 'shatter';
 
+  // The body as a whole travels along the road, not across it: sideways drift of the whole body (a topple to the side,
+  // a kick) is bled off all parts alike, so it comes down where it stands and its parts keep their own motion.
+  {
+    const f = k.fallDir; let mx = 0, mz = 0, mm = 0;
+    for (let i = 0; i < _RAG_NN; i++) { const nd = nodes[i], m = 1 / nd.im; mx += nd.v[0] * m; mz += nd.v[2] * m; mm += m; }
+    const al = (mx * f[0] + mz * f[1]) / mm, q = 1 - Math.exp(-12 * h), sx = (mx / mm - f[0] * al) * q, sz = (mz / mm - f[1] * al) * q;
+    for (let i = 0; i < _RAG_NN; i++) { nodes[i].v[0] -= sx; nodes[i].v[2] -= sz; }
+  }
+
   // 1. Symplectic velocity + predicted position integration
   for (let i = 0; i < _RAG_NN; i++) {
     const nd = nodes[i];
@@ -112965,7 +112990,7 @@ function _stepRagdollPBD(k, h) {
   for (let it = 0; it < iters; it++) {
     // Exact bone lengths & solid ribcage tetrahedron
     for (let c = 0; c < distC.length; c++) {
-      const [ia, ib, target, stiff] = distC[c];
+      const C = distC[c], ia = C[0], ib = C[1], target = C[2], stiff = C[3];
       const a = nodes[ia], b = nodes[ib];
       const dx = b.p[0] - a.p[0], dy = b.p[1] - a.p[1], dz = b.p[2] - a.p[2];
       const d = Math.hypot(dx, dy, dz) || 1e-5;
@@ -112976,7 +113001,7 @@ function _stepRagdollPBD(k, h) {
     }
     // Min-distance anti-fold constraints (prevent head/elbows/knees folding through body or merging)
     for (let c = 0; c < minC.length; c++) {
-      const [ia, ib, minL] = minC[c];
+      const C = minC[c], ia = C[0], ib = C[1], minL = C[2];
       const a = nodes[ia], b = nodes[ib];
       const dx = b.p[0] - a.p[0], dy = b.p[1] - a.p[1], dz = b.p[2] - a.p[2];
       const d = Math.hypot(dx, dy, dz) || 1e-5;
@@ -112992,7 +113017,8 @@ function _stepRagdollPBD(k, h) {
       _gnComputeTorsoBasis(nodes, k.R);
       const zx = k.R[6], zy = k.R[7], zz = k.R[8]; // Gnoll torso forward +Z
       // Knees (9, 11) must bend forward along +Z_torso (never flamingo-backward!)
-      for (const [ik, ift] of [[9, 10], [11, 12]]) {
+      for (let q = 0; q < 2; q++) {
+        const ik = q ? 11 : 9, ift = ik + 1;
         const p0 = nodes[0].p, pk = nodes[ik].p, pf = nodes[ift].p;
         const bx = pk[0] - (p0[0] + pf[0]) * .5, by = pk[1] - (p0[1] + pf[1]) * .5, bz = pk[2] - (p0[2] + pf[2]) * .5;
         const fwd = bx * zx + by * zy + bz * zz;
@@ -113003,7 +113029,8 @@ function _stepRagdollPBD(k, h) {
         }
       }
       // Elbows (4, 7) bend naturally backward (-Z_torso), never hyperextended forward!
-      for (const [is, ie, ih] of [[3, 4, 5], [6, 7, 8]]) {
+      for (let q = 0; q < 2; q++) {
+        const is = q ? 6 : 3, ie = is + 1, ih = is + 2;
         const ps = nodes[is].p, pe = nodes[ie].p, ph = nodes[ih].p;
         const bx = pe[0] - (ps[0] + ph[0]) * .5, by = pe[1] - (ps[1] + ph[1]) * .5, bz = pe[2] - (ps[2] + ph[2]) * .5;
         const fwd = bx * zx + by * zy + bz * zz;
@@ -115666,7 +115693,9 @@ function beastCorpseInit(k) {
   // it hangs from, a little leftover tension that drains away, and the limits a real joint has.
   // lim = [pitch min, max, yaw min, max, roll min, max]; gs scales how strongly weight acts; lag how freely it trails.
   const limbs = [];
-  const addL = (bi, lm, gs, lag, rad) => {
+  // rad = thickness (keeps it that far off the ground); cone = most it may turn in all, whatever the axis (0: no cap);
+  // noG = the ground is not its business (parts of the trunk itself)
+  const addL = (bi, lm, gs, lag, rad, cone, noG) => {
     const lr = lastRot ? lastRot[bi] : null, a = mesh.rest[bi], tl = mesh.tails[bi];
     let dx = tl[0] - a[0], dy = tl[1] - a[1], dz = tl[2] - a[2];
     const len = Math.hypot(dx, dy, dz);
@@ -115676,26 +115705,26 @@ function beastCorpseInit(k) {
       dx, dy, dz, lx: tl[0] - a[0], ly: tl[1] - a[1], lz: tl[2] - a[2], lenW: Math.max(.03, len * sc),
       gk: len > 1e-4 ? Math.min(5, 1.5 / Math.max(.03, len * sc)) * (gs == null ? 1 : gs) : 0, lag: lag == null ? .7 : lag,
       px: 0, py: 0, pz: 0, pvx: 0, pvy: 0, pvz: 0, ax: 0, ay: 0, az: 0, hist: 0, gnd: false, still: false, slack: 0,
-      rad: (rad == null ? .03 : rad) * sc, lift: 0, pi: -1,
+      rad: (rad == null ? .03 : rad) * sc, lift: 0, pi: -1, cone: cone || 0, noG: !!noG,
     });
     const L = limbs[limbs.length - 1];
     L.slack = Math.max(0, lm[0] - L.rx, L.rx - lm[1], lm[2] - L.ry, L.ry - lm[3], lm[4] - L.rz, L.rz - lm[5]);
-    for (let q = limbs.length - 2; q >= 0; q--) if (limbs[q].bi === mesh.par[bi]) { L.pi = q; break; }
+    for (let q = limbs.length - 2; q >= 0; q--) if (limbs[q].bi === mesh.par[bi]) { if (!limbs[q].noG) L.pi = q; break; }
   };
   if (mesh.rig === 'quad') {
     const Q = BEAST_QB;
-    addL(Q.spine, [-.30, .30, -.30, .30, -.36, .36], .35, .45, .11);
-    addL(Q.chest, [-.30, .30, -.30, .30, -.36, .36], .35, .45, .10);
-    addL(Q.neck,  [-.75, .75, -.75, .75, -.50, .50], 1, .8, .075);
-    addL(Q.head,  [-.65, .65, -.65, .65, -.50, .50], 1, .8, .07);
-    addL(Q.jaw,   [ .00, .72, -.05, .05, -.05, .05], .5, .3);
-    addL(Q.earL,  [-.50, .50, -.30, .30, -.50, .50], .4, .5);
-    addL(Q.earR,  [-.50, .50, -.30, .30, -.50, .50], .4, .5);
-    addL(Q.fShL,  [-.25, .25, -.15, .15, -.20, .30], .3, .3);
+    addL(Q.spine, [-.20, .20, -.20, .20, -.24, .24], .3, .45, .11, .26, true);
+    addL(Q.chest, [-.20, .20, -.20, .20, -.24, .24], .3, .45, .10, .26, true);
+    addL(Q.neck,  [-.65, .65, -.65, .65, -.40, .40], 1, .8, .075, .75);
+    addL(Q.head,  [-.60, .60, -.60, .60, -.40, .40], 1, .8, .07, .70);
+    addL(Q.jaw,   [ .00, .72, -.05, .05, -.05, .05], .5, .3, .03, 0, true);
+    addL(Q.earL,  [-.22, .22, -.15, .15, -.22, .22], .25, .5, .03, .26, true);
+    addL(Q.earR,  [-.22, .22, -.15, .15, -.22, .22], .25, .5, .03, .26, true);
+    addL(Q.fShL,  [-.20, .20, -.12, .12, -.15, .22], .3, .3, .03, .28, true);
     addL(Q.fUpL,  [-1.15, .95, -.28, .28, -.35, .80]);
     addL(Q.fLoL,  [-.10, 1.50, -.15, .15, -.20, .20]);
     addL(Q.fPawL, [-.95, .95, -.20, .20, -.25, .25], .8);
-    addL(Q.fShR,  [-.25, .25, -.15, .15, -.30, .20], .3, .3);
+    addL(Q.fShR,  [-.20, .20, -.12, .12, -.22, .15], .3, .3, .03, .28, true);
     addL(Q.fUpR,  [-1.15, .95, -.28, .28, -.80, .35]);
     addL(Q.fLoR,  [-.10, 1.50, -.15, .15, -.20, .20]);
     addL(Q.fPawR, [-.95, .95, -.20, .20, -.25, .25], .8);
@@ -115705,15 +115734,15 @@ function beastCorpseInit(k) {
     addL(Q.hThR,  [-.95, .85, -.25, .25, -.65, .30]);
     addL(Q.hShR,  [-.15, 1.40, -.15, .15, -.18, .18]);
     addL(Q.hPawR, [-.95, .95, -.20, .20, -.25, .25], .8);
-    addL(Q.tail1, [-.95, .95, -.95, .95, -.40, .40], 1, .85);
-    addL(Q.tail2, [-.95, .95, -.95, .95, -.40, .40], 1, .85);
+    addL(Q.tail1, [-.95, .95, -.95, .95, -.40, .40], 1, .85, .03, 1.05);
+    addL(Q.tail2, [-.95, .95, -.95, .95, -.40, .40], 1, .85, .03, 1.05);
   } else if (mesh.rig === 'flyer') {
     const F = BEAST_FB;
-    addL(F.spine, [-.28, .30, -.28, .28, -.30, .30], .35, .45);
-    addL(F.chest, [-.24, .26, -.24, .24, -.28, .28], .35, .45);
-    addL(F.neck,  [-.60, .60, -.60, .60, -.40, .40], 1, .8, .06);
-    addL(F.head,  [-.60, .60, -.60, .60, -.45, .45], 1, .8, .06);
-    addL(F.jaw,   [ .00, .72, -.05, .05, -.05, .05], .5, .3);
+    addL(F.spine, [-.20, .22, -.20, .20, -.22, .22], .3, .45, .08, .26, true);
+    addL(F.chest, [-.18, .20, -.18, .18, -.20, .20], .3, .45, .08, .24, true);
+    addL(F.neck,  [-.55, .55, -.55, .55, -.38, .38], 1, .8, .06, .65);
+    addL(F.head,  [-.55, .55, -.55, .55, -.40, .40], 1, .8, .06, .65);
+    addL(F.jaw,   [ .00, .72, -.05, .05, -.05, .05], .5, .3, .03, 0, true);
     addL(F.wInL,  [-.55, .60, -.95, .45, -.90, .60], .8, .85);
     addL(F.wMidL, [-.40, .45, -.90, .40, -.95, .45], .8, .85);
     addL(F.wTipL, [-.35, .40, -.60, .40, -.70, .45], .8, .85);
@@ -115724,25 +115753,25 @@ function beastCorpseInit(k) {
     addL(F.footL, [-.80, .80, -.20, .20, -.25, .25], .8);
     addL(F.legR,  [-.45, .85, -.25, .25, -.40, .25]);
     addL(F.footR, [-.80, .80, -.20, .20, -.25, .25], .8);
-    addL(F.tail1, [-.80, .80, -.80, .80, -.35, .35], 1, .85);
-    addL(F.tail2, [-.80, .80, -.80, .80, -.35, .35], 1, .85);
+    addL(F.tail1, [-.80, .80, -.80, .80, -.35, .35], 1, .85, .03, .9);
+    addL(F.tail2, [-.80, .80, -.80, .80, -.35, .35], 1, .85, .03, .9);
   } else {
     const isBeetle = st.kind !== 'spider' && st.kind !== 'drider';
     // Armored scarabs keep thorax/abdomen rigid; spiders get a sagging abdomen and head.
     if (!isBeetle) {
-      addL(BEAST_CB.abdomen, [-.30, .34, -.28, .28, -.28, .28], .35, .5, .12);
-      addL(BEAST_CB.head,    [-.38, .45, -.36, .36, -.30, .30], .6, .6, .06);
+      addL(BEAST_CB.abdomen, [-.24, .28, -.22, .22, -.22, .22], .3, .5, .12, .30, true);
+      addL(BEAST_CB.head,    [-.32, .38, -.30, .30, -.25, .25], .6, .6, .06, .42, true);
     }
-    addL(BEAST_CB.mandL, [-.30, .40, -.12, .50, -.22, .22], .5, .4);
-    addL(BEAST_CB.mandR, [-.30, .40, -.50, .12, -.22, .22], .5, .4);
+    addL(BEAST_CB.mandL, [-.30, .40, -.12, .50, -.22, .22], .5, .4, .03, 0, true);
+    addL(BEAST_CB.mandR, [-.30, .40, -.50, .12, -.22, .22], .5, .4, .03, 0, true);
     const pairs = (mesh.meta && mesh.meta.pairs) || [1, 2, 4];
     const sb = { 1: [6, 7, 8, 9], 2: [10, 11, 12, 13], 3: [14, 15, 16, 17], 4: [18, 19, 20, 21] };
     for (let pi = 0; pi < pairs.length; pi++) {
       const pb = sb[pairs[pi]]; if (!pb) continue;
-      addL(pb[0], [-.70, .70, -.70, .70, -.65, 1.45]);
-      addL(pb[1], [-.65, .65, -.18, .18, -1.40, 1.10]);
-      addL(pb[2], [-.70, .70, -.70, .70, -1.45, .65]);
-      addL(pb[3], [-.65, .65, -.18, .18, -1.10, 1.40]);
+      addL(pb[0], [-.70, .70, -.70, .70, -.65, 1.45], .55);
+      addL(pb[1], [-.65, .65, -.18, .18, -1.40, 1.10], .55);
+      addL(pb[2], [-.70, .70, -.70, .70, -1.45, .65], .55);
+      addL(pb[3], [-.65, .65, -.18, .18, -1.10, 1.40], .55);
     }
   }
 
@@ -115951,15 +115980,15 @@ function _stepBeastLimbs(k, dt, M, sink) {
         const lInfo = legsMeta ? legsMeta[slot] : null;
         const ang = lInfo && lInfo.ang != null ? lInfo.ang : (slot === 1 ? .55 : slot === 4 ? -.65 : 0);
         let pAng;
-        if (isCrush) { pAng = isFem ? .38 * curlP : .28 * curlP; ks += 4 * curlP; }
+        if (isCrush) { pAng = isFem ? .38 * curlP : .28 * curlP; ks += 24 * curlP; }
         else if (isFlip) {
           // overturned beetle: the legs kick at the air, then stop half-curled
           const kick = Math.sin(k.t * 24 + i * 1.7) * kickEnv * .38;
-          pAng = isFem ? .25 * curlP + kick : -.65 * curlP - kick * .75; ks += 5 * curlP + 16 * kickEnv;
+          pAng = isFem ? .25 * curlP + kick : -.65 * curlP - kick * .75; ks += 30 * curlP + 16 * kickEnv;
         } else {
           // a dead spider's legs draw in under it as the pressure in them goes
           const ck = isSpider ? 1.0 : .78, kick = Math.sin(k.t * 16 + i * 1.5) * kickEnv * .10;
-          pAng = isFem ? .48 * curlP * ck + kick : -1.05 * curlP * ck - kick * .5; ks += (isSpider ? 11 : 6) * curlP + 6 * kickEnv;
+          pAng = isFem ? .48 * curlP * ck + kick : -1.05 * curlP * ck - kick * .5; ks += (isSpider ? 70 : 34) * curlP + 6 * kickEnv;
         }
         tx = -Math.sin(ang) * pAng; tz = sd * Math.cos(ang) * pAng;
       }
@@ -115993,9 +116022,9 @@ function _stepBeastLimbs(k, dt, M, sink) {
     const tip0 = M[1] * tmx + M[5] * tmy + M[9] * tmz + M[13] + sink, fl = floorY + L.rad;
     const tipY = tip0 + L.lenW * (gUx * dx + gUy * dy + gUz * dz) - L.lift;
     // a tip this joint has not been able to clear (it points straight down, or is at its limit) is its parent's to lift
-    if (L.pi >= 0) { const P = k.limbs[L.pi]; if (tip0 < fl - .006) P.lift = Math.min(P.lift + (fl - tip0) * .5, P.lenW); else if (tip0 > fl + .02) P.lift *= .94; }
+    if (L.pi >= 0 && !L.noG) { const P = k.limbs[L.pi]; if (tip0 < fl - .006) P.lift = Math.min(P.lift + (fl - tip0) * .5, P.lenW); else if (tip0 > fl + .02) P.lift *= .94; }
     const g2 = gUx * gUx + gUy * gUy + gUz * gUz;
-    if (tipY < fl && g2 > 1e-4) {
+    if (tipY < fl && g2 > 1e-4 && !L.noG) {
       let lam = (fl - tipY) / (L.lenW * g2);
       const cap = .45 / Math.sqrt(g2); if (lam > cap) lam = cap;
       dx += lam * gUx; dy += lam * gUy; dz += lam * gUz;
@@ -116007,6 +116036,8 @@ function _stepBeastLimbs(k, dt, M, sink) {
 
     L.rx += dx; L.ry += dy; L.rz += dz;
     L.vrx = vx; L.vry = vy; L.vrz = vz;
+    // a spine, neck or tail bends so far in all, not that far on every axis at once
+    if (L.cone > 0) { const m2 = L.rx * L.rx + L.ry * L.ry + L.rz * L.rz, cn = L.cone + sl; if (m2 > cn * cn) { const q = cn / Math.sqrt(m2); L.rx *= q; L.ry *= q; L.rz *= q; L.vrx *= .6; L.vry *= .6; L.vrz *= .6; } }
     // nothing bends further than this, whatever is pushing it
     const hm = .15 + sl;
     if (L.rx < lm[0] - hm) { L.rx = lm[0] - hm; if (L.vrx < 0) L.vrx = 0; } else if (L.rx > lm[1] + hm) { L.rx = lm[1] + hm; if (L.vrx > 0) L.vrx = 0; }
@@ -122166,204 +122197,94 @@ if (typeof window !== 'undefined' && window.addEventListener) window.addEventLis
   dmapToggle();
 });
 
-/* ---------- Top scores, the standalone web version: Discord sign-in through Supabase ----------
-   Used instead of board.js when the game is built for its own website (./build_web.sh). The server does the
-   counting (see web/supabase/schema.sql): a run is opened there when a game starts, each cleared wave is reported as
-   it happens, and the server checks every report against its own clock before a wave counts. The board only shows
-   waves the server counted. Nothing here can write a score directly.
-   Talks to Supabase over plain fetch (its Auth, REST and RPC endpoints), no library: the page's security policy
-   allows scripts from this site only. Works without it all: no config, offline or signed out, the game plays as
-   ever and your best stays on this device. */
-const RKC = (typeof window !== 'undefined' && window.RK_CONFIG) || {};
-const SB = { url: String(RKC.supabaseUrl || '').trim().replace(/\/+$/, ''), key: String(RKC.supabaseAnonKey || '').trim() };
-SB.on = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/.test(SB.url) && SB.key.length > 30;
-const GAME_VERSION = 3;   // raise it when the rules change; the server's min_version setting turns older copies away
-const BOARD = { tried: false, rows: {}, rowsAt: {}, err: '', me: null, tab: 'normal', last: null, back: null };
+/* ---------- Top scores: everyone's best wave, signed in with claude.ai ----------
+   Each player's best wave on each difficulty sits in one shared document, scores/<their claude.ai id>. The page's
+   rules let each player write only their own, and the keep's owner tidy any of them. Names come from the claude.ai
+   profile, or a name the player sets for the board. Standard runs count; challenges and Tower Wars don't.
+   Where the page can't reach the store (signed out, opened outside claude.ai, or a viewer who may only read), the
+   board says so, and your best stays on this device as before. */
+const BOARD = { tried: false, db: null, user: null, me: null, rows: null, fresh: false, slow: false, err: '', canPost: null, tab: 'normal', wq: Promise.resolve(), live: null, last: null };
 const BOARD_NICK_MAX = 20;
-const lsJ = (k, v) => { if (v === undefined) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } } try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
-/* the mode a score was set in. 'campaign': a force run (Begin, or a location on the Chronicles map); 'classic': the
-   elemental towers. A score from before the board kept modes (web/supabase/mode.sql) reads its build's force when it has
-   one, else Campaign: the main mode for the whole life of the online board. */
-const BOARD_MODES = { campaign: 'Campaign', classic: 'Classic', chronicles: 'Chronicles' };
-const boardModeNow = () => G && G.force ? 'campaign' : 'classic';
-const lbMode = x => x && BOARD_MODES[x.mode] ? x.mode : x && x.build && x.build.force ? (x.build.force === 'Classic' ? 'classic' : 'campaign') : 'campaign';
-const lbModeTip = (m, r) => BOARD_MODES[m] + (r ? ` · ${riteName(r)}: ${RITES[r - 1].name}` : '');
-const b64u = a => btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-
-/* --- signing in (Discord, through Supabase Auth with PKCE) --- */
-let SESS = lsJ('rk.auth'), refreshing = null;
-async function sbSignIn() {
-  if (!SB.on) return;
-  const v = b64u(crypto.getRandomValues(new Uint8Array(48)));
-  const ch = b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))));
-  lsJ('rk.pkce', { v, at: Date.now() });
-  const back = location.origin + location.pathname;
-  location.assign(`${SB.url}/auth/v1/authorize?provider=discord&redirect_to=${encodeURIComponent(back)}&code_challenge=${ch}&code_challenge_method=s256&scopes=identify`);
-}
-function sbKeep(s) {
-  if (!s || !s.access_token || !s.refresh_token) return null;
-  SESS = { access_token: s.access_token, refresh_token: s.refresh_token, expires_at: s.expires_at || Math.floor(Date.now() / 1000) + (s.expires_in || 3600), uid: (s.user && s.user.id) || (SESS && SESS.uid) || null };
-  lsJ('rk.auth', SESS); return SESS;
-}
-async function sbAuthPost(grant, body) {
-  const r = await fetch(`${SB.url}/auth/v1/token?grant_type=${grant}`, { method: 'POST', headers: { apikey: SB.key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error_description || j.msg || ('auth ' + r.status)), { status: r.status });
-  return j;
-}
-// back from Discord: swap the one-time code for a session, and tidy the address bar
-async function sbCallback() {
-  const q = new URLSearchParams(location.search), code = q.get('code'), err = q.get('error_description') || q.get('error');
-  if (!code && !err) return;
-  history.replaceState(null, '', location.pathname + location.hash);
-  if (err) { BOARD.signinErr = err; return; }
-  const pk = lsJ('rk.pkce'); lsJ('rk.pkce', null);
-  if (!pk || Date.now() - pk.at > 15 * 60 * 1000) { BOARD.signinErr = 'The sign-in took too long. Please try again.'; return; }
-  try { sbKeep(await sbAuthPost('pkce', { auth_code: code, code_verifier: pk.v })); BOARD.justIn = true; }
-  catch (e) { BOARD.signinErr = 'Sign-in didn’t complete. Please try again.'; }
-}
-// a fresh access token, renewed a minute before it runs out (one renewal at a time)
-async function sbToken() {
-  if (!SESS) return null;
-  if (SESS.expires_at - Date.now() / 1000 > 60) return SESS.access_token;
-  if (!refreshing) refreshing = sbAuthPost('refresh_token', { refresh_token: SESS.refresh_token }).then(sbKeep)
-    .catch(e => { if (e.status >= 400 && e.status < 500) { SESS = null; lsJ('rk.auth', null); BOARD.me = null; } return null; })
-    .finally(() => { refreshing = null; });
-  const s = await refreshing; return s ? s.access_token : null;
-}
-async function sbSignOut() {
-  const t = SESS && SESS.access_token;
-  SESS = null; lsJ('rk.auth', null); BOARD.me = null; RUN = null; lsJ('rk.run', null);
-  if (t) fetch(`${SB.url}/auth/v1/logout`, { method: 'POST', headers: { apikey: SB.key, Authorization: 'Bearer ' + t } }).catch(() => {});
-  boardPaint();
-}
-// the REST and RPC calls: signed in, as the player; otherwise with the public key (reading the board only)
-async function sbCall(path, body, asUser) {
-  const tok = asUser ? await sbToken() : null;
-  if (asUser && !tok) throw Object.assign(new Error('signed out'), { status: 401 });
-  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 12000);
-  try {
-    // the public key goes only in `apikey`: the new sb_publishable_ keys aren't JWTs and are refused as a Bearer token
-    const h = { apikey: SB.key, 'Content-Type': 'application/json' };
-    if (tok) h.Authorization = 'Bearer ' + tok;
-    const r = await fetch(SB.url + path, { method: body ? 'POST' : 'GET', signal: ctl.signal, headers: h, body: body ? JSON.stringify(body) : undefined });
-    if (!r.ok) throw Object.assign(new Error('http ' + r.status), { status: r.status });
-    return r.status === 204 ? null : await r.json();
-  } finally { clearTimeout(tm); }
-}
-const sbRpc = (fn, args) => sbCall('/rest/v1/rpc/' + fn, args || {}, true);
-
-/* --- start-up --- */
 function boardInit() {
   if (BOARD.tried) return BOARD.ready;
   BOARD.tried = true;
   return BOARD.ready = (async () => {
-    if (!SB.on) { BOARD.err = 'off'; boardPaint(); return; }
-    await sbCallback();
-    if (SESS) await boardLoadMe();
-    if (BOARD.signinErr) toast(BOARD.signinErr); else if (BOARD.justIn && BOARD.me) toast(`Signed in as ${BOARD.me.name}. Your runs now count on the scoreboard.`);
-    RUN = lsJ('rk.run'); if (RUN && (!SESS || RUN.uid !== SESS.uid)) RUN = null;
-    if (RUN && RUN.q && RUN.q.length) runFlush();
-    boardFetch(DIFFS[diffPick] ? diffPick : 'normal');
+    const use = window.claude && typeof window.claude.use === 'function' ? n => window.claude.use(n).catch(() => null) : null;
+    if (!use) { BOARD.rows = []; BOARD.err = 'outside'; boardPaint(); return; }
+    const [db, user] = await Promise.all([use('db'), use('user')]);
+    BOARD.db = db; BOARD.user = user;
+    if (user) { try { BOARD.me = await user.me(); } catch (e) {} try { BOARD.canPost = await user.can('data.write'); } catch (e) {} }
+    if (!db) { BOARD.rows = []; BOARD.err = 'nodb'; boardPaint(); return; }
+    const t = setTimeout(() => { BOARD.slow = true; boardPaint(); }, 10000);   // the store not answering yet: say so, keep listening
+    try {
+      db.collection('scores').limit(500).onSnapshot(snap => {
+        BOARD.rows = snap.docs.filter(d => d.exists).map(d => Object.assign({ id: d.id }, d.data()));
+        if (!snap.metadata.fromCache) { BOARD.fresh = true; BOARD.slow = false; clearTimeout(t); }
+        boardPaint();
+      }, e => { clearTimeout(t); BOARD.err = e && e.code === 'revoked' ? 'nodb' : 'down'; if (!BOARD.rows) BOARD.rows = []; boardPaint(); });
+    } catch (e) { clearTimeout(t); BOARD.rows = []; BOARD.err = 'down'; boardPaint(); }
   })();
 }
-async function boardLoadMe() {
-  try {
-    const tok = await sbToken(); if (!tok) return;
-    if (!SESS.uid) { const u = await fetch(`${SB.url}/auth/v1/user`, { headers: { apikey: SB.key, Authorization: 'Bearer ' + tok } }).then(r => r.ok ? r.json() : null); if (u && u.id) { SESS.uid = u.id; lsJ('rk.auth', SESS); } }
-    if (!SESS.uid) return;
-    const rows = await sbCall(`/rest/v1/profiles?select=display_name,banned&id=eq.${encodeURIComponent(SESS.uid)}`, null, true);
-    BOARD.me = rows && rows[0] ? { id: SESS.uid, name: rows[0].display_name, banned: !!rows[0].banned } : { id: SESS.uid, name: '', banned: false };
-  } catch (e) { if (SESS) BOARD.me = BOARD.me || { id: SESS.uid, name: '', banned: false }; }
-  boardPaint();
+const boardMyId = () => (BOARD.me && BOARD.me.id) || null;
+const boardMine = () => { const id = boardMyId(); return id && BOARD.rows ? BOARD.rows.find(r => r.id === id) || null : null; };
+const boardEntry = (r, diff) => { const e = r && r[diff]; return e && typeof e === 'object' && Number.isFinite(+e.w) && +e.w > 0 ? e : null; };
+// the standings: the highest Rite of Passage first, then the best wave, the earlier one ahead on a tie
+const boardKey = e => (e.r | 0) * 100000 + +e.w;
+function boardRank(diff) {
+  return (BOARD.rows || []).map(r => ({ r, e: boardEntry(r, diff) })).filter(x => x.e)
+    .sort((a, b) => (boardKey(b.e) - boardKey(a.e)) || (Date.parse(a.e.at) || 0) - (Date.parse(b.e.at) || 0));
 }
-// the standings on one difficulty, from the server's public view (kept a minute)
-async function boardFetch(diff, force) {
-  if (!SB.on) return;
-  if (!force && BOARD.rowsAt[diff] && Date.now() - BOARD.rowsAt[diff] < 60000) return;
-  BOARD.rowsAt[diff] = Date.now();
-  try {
-    const q = c => sbCall(`/rest/v1/leaderboard?select=${c}wave,won,map,run_seconds,achieved_at,user_id,display_name,rank&diff=eq.${diff}&order=rank.asc,achieved_at.asc&limit=50`);
-    let rows = null;   // ask for the newest columns first; a server not yet given mode.sql (or the rites) answers 400 to them
-    for (const c of ['mode,rite,', 'rite,', '']) { try { rows = await q(c); break; } catch (e) { if (e.status !== 400 || !c) throw e; } }
-    BOARD.rows[diff] = rows;
-    BOARD.err = '';
-  } catch (e) { BOARD.err = 'down'; BOARD.rowsAt[diff] = 0; if (!BOARD.rows[diff]) BOARD.rows[diff] = null; }
-  boardPaint();
+/* the mode each best was set in (the entry's m): 'campaign', a force run (Begin, or a location on the Chronicles map);
+   'classic', the elemental towers. An entry from before the board kept modes has none and reads as Campaign, the main
+   mode the whole time this board has stood. */
+const BOARD_MODES = { campaign: 'Campaign', classic: 'Classic', chronicles: 'Chronicles' };
+const boardModeNow = () => G && G.force ? 'campaign' : 'classic';
+const lbMode = e => e && BOARD_MODES[e.m] ? e.m : 'campaign';
+const lbModeTip = (m, r) => BOARD_MODES[m] + (r ? ` · ${riteName(r)}: ${RITES[r - 1].name}` : '');
+const boardNick = r => r && typeof r.nick === 'string' ? r.nick.replace(/[\u0000-\u001f]/g, '').trim().slice(0, BOARD_NICK_MAX) : '';
+// write my own document (one write at a time; it is whole, so it carries my other difficulties along)
+function boardWrite(patch) {
+  const id = boardMyId(); if (!BOARD.db || !id) return Promise.resolve(false);
+  return BOARD.wq = BOARD.wq.then(async () => {
+    const cur = boardMine(), body = Object.assign({ v: 1 }, cur ? Object.fromEntries(Object.entries(cur).filter(([k]) => k !== 'id')) : {}, patch);
+    try { await BOARD.db.doc('scores/' + id).set(body); BOARD.canPost = true;
+      if (BOARD.rows) BOARD.rows = BOARD.rows.filter(r => r.id !== id).concat([Object.assign({ id }, body)]);   // ours, right away (the live update follows)
+      boardPaint(); return true; }
+    catch (e) { if (e && e.code === 'invalid_argument') BOARD.canPost = false; else BOARD.err = e && e.code === 'quota_exceeded' ? 'full' : BOARD.err; boardPaint(); return false; }
+  });
 }
-
-/* --- the run: opened on the server at the start, each cleared wave reported as it happens --- */
-let RUN = null, flushing = false, flushWait = 0;
-function runSave() { lsJ('rk.run', RUN); }
-async function boardRunStart() {
-  RUN = null; lsJ('rk.run', null);
-  if (!SB.on || !SESS || G.chal || G.vs || (typeof TW !== 'undefined' && TW) || !DIFFS[G.diff]) return;
-  const mine = RUN = { id: null, uid: SESS.uid, diff: G.diff, ack: 0, q: [], dead: '', best: 0, rank: 0 };
-  try {
-    const args = { p_diff: G.diff, p_map: G.map || 'meadow', p_version: GAME_VERSION };
-    let r; try { r = await sbRpc('run_start', Object.assign({ p_rite: G.rite | 0 }, args)); }
-    catch (e) { if (e.status !== 404 && e.status !== 400) throw e; r = await sbRpc('run_start', args); }   // a server from before the rites: the run counts without one
-    if (RUN !== mine) return;
-    if (r && r.ok) { mine.id = r.run; runSave(); if (mine.q.length) runFlush();
-      sbRpc('run_mode', { p_run: r.run, p_mode: boardModeNow() }).catch(() => {}); }   // (a server without mode.sql says no; the score still counts)
-    else mine.dead = (r && r.why) || 'start';
-  } catch (e) { if (RUN === mine) mine.dead = e.status === 401 ? 'signin' : 'offline'; }
-}
-function boardWaveCleared(ws) {
-  if (!RUN || RUN.dead || !ws || !ws.length) return;
-  RUN.q.push({ first: Math.min.apply(null, ws), last: Math.max.apply(null, ws), kills: G.stats.kills | 0 }); runSave();
-  runFlush();
-}
-// send what's waiting, in order: everything not yet counted goes as one stretch of waves (at most 10 at a time),
-// starting right after the last wave the server counted. A lost connection waits and tries again.
-async function runFlush() {
-  if (flushing || !RUN || !RUN.id || RUN.dead) return;
-  flushing = true; const run = RUN;
-  try {
-    while (run === RUN && run.q.length && !run.dead) {
-      const last = Math.max.apply(null, run.q.map(x => x.last)), kills = run.q[run.q.length - 1].kills, first = run.ack + 1;
-      if (last < first) { run.q = []; break; }
-      const upto = Math.min(last, first + 9);
-      let r;
-      try { r = await sbRpc('run_clear', { p_run: run.id, p_first: first, p_last: upto, p_kills: kills }); }
-      catch (e) { if (e.status === 401) { run.dead = 'signin'; break; } flushWait = Math.min(60000, (flushWait || 2000) * 2); setTimeout(runFlush, flushWait); break; }
-      flushWait = 0;
-      if (r && r.ok) { run.ack = r.wave; if (r.best) { run.best = r.best; run.rank = r.rank; } if (r.new_best) BOARD.rowsAt[run.diff] = 0; run.q = run.q.filter(x => x.last > run.ack); }
-      else { run.dead = (r && (r.reason || r.why)) || 'rejected'; run.q = []; }
-      runSave();
-    }
-  } finally { flushing = false; }
-}
-// a run has ended: send what's left, close it, and say where it stands
+// a run has ended: post it if it beats my best on that difficulty
 async function boardPost(w, won) {
-  if (!SB.on) return { why: 'off' };
-  if (G.chal || (typeof TW !== 'undefined' && TW)) return { why: 'skip' };
-  if (!SESS) return { why: 'signin' };
-  const run = RUN;
-  if (!run) return { why: 'unranked' };
-  for (let k = 0; k < 20 && (flushing || (run.q.length && !run.dead && run.id)); k++) { if (!flushing) runFlush(); await new Promise(r => setTimeout(r, 300)); }
-  if (run.id && !run.dead) sbRpc('run_end', { p_run: run.id }).catch(() => {});
-  if (RUN === run) { RUN = null; lsJ('rk.run', null); }
-  if (run.dead) return { why: 'dead', reason: run.dead };
-  if (run.q.length) return { why: 'pending' };
-  boardFetch(run.diff, true);
-  return run.ack >= w && run.best ? { why: run.best === run.ack ? 'posted' : 'notbest', best: run.best, rank: run.rank, wave: run.ack } : { why: run.best ? 'notbest' : 'unranked', best: run.best, rank: run.rank };
+  if (!(w > 0) || G.chal || (typeof TW !== 'undefined' && TW) || !DIFFS[G.diff]) return { why: 'skip' };
+  await boardInit();
+  if (!BOARD.db || !boardMyId()) return { why: BOARD.err || 'signin' };
+  if (BOARD.canPost === false) return { why: 'readonly' };
+  if (!BOARD.fresh) await new Promise(r => { const t0 = Date.now(), k = setInterval(() => { if (BOARD.fresh || Date.now() - t0 > 6000) { clearInterval(k); r(); } }, 200); });
+  const diff = G.diff, prev = boardEntry(boardMine(), diff), rite = G.rite | 0;
+  if (prev && boardKey(prev) >= boardKey({ r: rite, w })) return { why: 'notbest', best: +prev.w, rite: prev.r | 0, mode: lbMode(prev), rank: boardRank(diff).findIndex(x => x.r.id === boardMyId()) + 1 };
+  const ok = await boardWrite({ [diff]: { w, won: !!won, map: G.map || 'meadow', r: rite, m: boardModeNow(), at: new Date().toISOString() } });
+  if (!ok) return { why: BOARD.canPost === false ? 'readonly' : 'down' };
+  const rank = boardRank(diff).findIndex(x => x.r.id === boardMyId()) + 1;
+  return { why: 'posted', best: w, rank, prev: prev ? +prev.w : 0 };
 }
+// the line under a finished run
 function boardEndLine(res) {
-  switch (res.why) {
-    case 'posted': return res.rank === 1 ? `New best, wave ${res.best}, and top of the board!` : `New best: wave ${res.best}, #${res.rank} on the board.`;
-    case 'notbest': return `Your best on the board stays as it was${res.rank ? ` (#${res.rank})` : ''}.`;
-    case 'skip': return G.chal ? 'Challenge runs keep their own best; the board is for standard runs.' : '';
-    case 'signin': return 'Sign in with Discord (Top scores, on the title screen) before your next run to post your score.';
-    case 'pending': return 'Your last waves are still on their way to the scoreboard; they’ll count when the connection is back.';
-    case 'dead': return { offline: 'This run wasn’t counted: the scoreboard couldn’t be reached when it began.', old_version: 'This copy of the game is out of date: refresh the page to post scores again.', banned: 'This account can’t post scores.', rate_limited: 'Too many runs started in the last hour: this one wasn’t counted.', expired: 'This run went on too long (over a day and a half) to count.', signin: 'You were signed out during this run, so it wasn’t counted.' }[res.reason] || 'This run wasn’t counted: it didn’t pass the scoreboard’s checks.';
-    case 'off': return '';
-    default: return 'This run wasn’t counted on the scoreboard.';
-  }
+  if (res.why === 'posted') return res.rank === 1 ? 'New best, and top of the board!' : `New best posted: you're #${res.rank} on the board.`;
+  if (res.why === 'notbest') return `Your best on the board stays wave ${res.best} (${BOARD_MODES[res.mode] || 'Campaign'}${res.rite ? ', ' + riteName(res.rite) : ''})${res.rank ? `, #${res.rank}` : ''}.`;
+  if (res.why === 'skip') return G.chal ? 'Challenge runs keep their own best; the board is for standard runs.' : '';
+  if (res.why === 'readonly') return 'You can see the top scores, but this view can’t post to them.';
+  if (res.why === 'outside' || res.why === 'nodb' || res.why === 'signin') return 'Sign in to claude.ai and open the game there to post your score.';
+  return 'The scoreboard can’t be reached right now.';
 }
-function boardLeader(diff) { const r = BOARD.rows[diff]; return r && r.length ? r[0] : null; }
+// the leader on a difficulty, for the title screen
+function boardLeader(diff) { const top = boardRank(diff)[0]; return top ? top : null; }
+async function boardNames(ids) {
+  const out = {}; for (const id of ids) out[id] = { name: '', avatarUrl: '' };
+  if (BOARD.user && ids.length) { try { Object.assign(out, await BOARD.user.profiles(ids)); } catch (e) {} }
+  return out;
+}
 
-/* --- the board itself, an overlay like the others --- */
+/* the board itself, an overlay like the others */
 function openBoard(back) {
   boardInit(); BOARD.back = back || titleScreen; BOARD.tab = 'normal';
   showOverlay(`
@@ -122372,207 +122293,75 @@ function openBoard(back) {
     <ol class="lb" id="lbList" aria-live="polite"><li class="lb-note">Loading the board…</li></ol>
     <div class="lb-me" id="lbMe"></div>
     <button class="btn ghost" id="lbBack">Back</button>`, 'board');
-  for (const b of ovp.querySelectorAll('[data-lbd]')) b.onclick = () => { BOARD.tab = b.dataset.lbd; for (const o of ovp.querySelectorAll('[data-lbd]')) o.setAttribute('aria-pressed', o === b); sfx('click'); boardPaint(); boardFetch(BOARD.tab); };
+  for (const b of ovp.querySelectorAll('[data-lbd]')) b.onclick = () => { BOARD.tab = b.dataset.lbd; for (const o of ovp.querySelectorAll('[data-lbd]')) o.setAttribute('aria-pressed', o === b); sfx('click'); boardPaint(); };
   $('#lbBack').onclick = () => { sfx('click'); BOARD.back(); };
-  boardPaint(); boardFetch(BOARD.tab, true);
+  boardPaint();
 }
-const lbDate = s => { const t = Date.parse(s); return t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : ''; };
-const lbDur = s => { s = +s || 0; const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h} h ${m} min` : `${Math.max(1, m)} min`; };
-function boardPaint() {
-  titleBoardLine();
+const lbDate = s => { const t = Date.parse(s); if (!t) return ''; const d = new Date(t); return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }); };
+let lbPaintN = 0;
+async function boardPaint() {
   const list = document.getElementById('lbList'), meBox = document.getElementById('lbMe');
+  titleBoardLine();
   if (!list || !meBox) return;
-  const diff = BOARD.tab, rows = BOARD.rows[diff], my = BOARD.me && BOARD.me.id;
+  const n = ++lbPaintN, diff = BOARD.tab, rows = BOARD.rows ? boardRank(diff).slice(0, 25) : null, my = boardMyId();
+  const ids = rows ? rows.map(x => x.r.id) : [];
+  const ps = await boardNames(ids.concat(my ? [my] : []));
+  if (n !== lbPaintN) return;   // a newer paint is on its way
   list.textContent = '';
   const note = t => { const li = document.createElement('li'); li.className = 'lb-note'; li.textContent = t; list.appendChild(li); };
-  if (BOARD.err === 'off') note('Online scores aren’t switched on for this copy of the game.');
-  else if (rows === undefined) note('Loading the board…');
-  else if (rows === null) note('The scoreboard can’t be reached right now.');
-  else if (!rows.length) note('No scores yet. Hold the keep and claim the top spot.');
-  else rows.slice(0, 25).forEach(x => {
-    const li = document.createElement('li'); li.className = 'lb-row' + (x.user_id === my ? ' me' : '') + (x.rank <= 3 ? ' top' + x.rank : '');
-    const rk = document.createElement('b'); rk.className = 'lb-rk'; rk.textContent = x.rank;
-    const av = document.createElement('span'); av.className = 'lb-av lb-ini'; av.textContent = (String(x.display_name || '?').trim()[0] || '?').toUpperCase();
-    const who = document.createElement('span'); who.className = 'lb-who'; who.textContent = (x.display_name || 'A defender') + (x.user_id === my ? ' (you)' : '');
-    const sm = document.createElement('small'); sm.textContent = [MAPS[x.map] ? MAPS[x.map].name : '', lbDate(x.achieved_at), x.run_seconds ? lbDur(x.run_seconds) : ''].filter(Boolean).join(' · '); who.appendChild(sm);
-    const md = lbMode(x), rt = document.createElement('span'); rt.className = 'lb-rt'; rt.textContent = BOARD_MODES[md]; rt.title = lbModeTip(md, x.rite | 0);
-    if (x.rite) { const rs = document.createElement('small'); rs.textContent = riteName(x.rite | 0); rt.appendChild(rs); }
-    const wv = document.createElement('span'); wv.className = 'lb-w'; wv.textContent = 'Wave ' + x.wave; if (x.won) { const s = document.createElement('i'); s.textContent = ' ★'; s.title = 'Held all ' + MAX_WAVE + ' waves'; wv.appendChild(s); }
+  if (!rows) note(BOARD.slow ? 'The board can’t be reached yet. Still trying…' : 'Loading the board…');
+  else if (!rows.length) note(BOARD.err === 'outside' || BOARD.err === 'nodb' ? 'Top scores are on the online version: godmodenz.github.io/ravenswood-keep-play/online' : 'No scores yet. Hold the keep and claim the top spot.');
+  else rows.forEach((x, i) => {
+    const li = document.createElement('li'); li.className = 'lb-row' + (x.r.id === my ? ' me' : '') + (i < 3 ? ' top' + (i + 1) : '');
+    const p = ps[x.r.id] || {}, nm = boardNick(x.r) || p.name || 'A defender';
+    const rk = document.createElement('b'); rk.className = 'lb-rk'; rk.textContent = i + 1;
+    const av = document.createElement('img'); av.className = 'lb-av'; av.alt = ''; if (p.avatarUrl) av.src = p.avatarUrl; else av.style.visibility = 'hidden';
+    const who = document.createElement('span'); who.className = 'lb-who'; who.textContent = nm + (x.r.id === my ? ' (you)' : '');
+    const sm = document.createElement('small'); sm.textContent = [MAPS[x.e.map] ? MAPS[x.e.map].name : '', lbDate(x.e.at)].filter(Boolean).join(' · '); who.appendChild(sm);
+    const md = lbMode(x.e), rt = document.createElement('span'); rt.className = 'lb-rt'; rt.textContent = BOARD_MODES[md]; rt.title = lbModeTip(md, x.e.r | 0);
+    if (x.e.r) { const rs = document.createElement('small'); rs.textContent = riteName(x.e.r | 0); rt.appendChild(rs); }
+    const wv = document.createElement('span'); wv.className = 'lb-w'; wv.textContent = 'Wave ' + Math.round(+x.e.w); if (x.e.won) { const s = document.createElement('i'); s.textContent = ' ★'; s.title = 'Held all ' + MAX_WAVE + ' waves'; wv.appendChild(s); }
     li.append(rk, av, who, rt, wv); list.appendChild(li);
   });
-  if (BOARD.err === 'down' && rows && rows.length) note('This may be out of date: the scoreboard isn’t answering right now.');
+  if (BOARD.slow && rows && rows.length) note('This may be out of date: the board isn’t answering right now.');
+  // who you are on the board
   meBox.textContent = '';
-  const p = (t, cls) => { const e = document.createElement('p'); if (cls) e.className = cls; e.textContent = t; meBox.appendChild(e); return e; };
-  if (!SB.on) { const local = bestWave(); if (local) p(`Your best on this device: wave ${local}.`, 'lb-sm'); return; }
-  if (!SESS) {
-    const b = document.createElement('button'); b.type = 'button'; b.className = 'btn lb-discord'; b.textContent = 'Sign in with Discord'; b.onclick = () => { sfx('click'); sbSignIn(); };
-    meBox.appendChild(b);
-    p('Sign in before a run and it counts: the scoreboard only uses your Discord name, and you can change how it shows.', 'lb-sm');
-    const local = bestWave(); if (local) p(`Your best on this device: wave ${local}.`, 'lb-sm');
+  const p = document.createElement('p'), local = bestWave();
+  if (!my) {
+    p.textContent = BOARD.err === 'outside' ? 'Scores are shared through claude.ai: open the game there, signed in, to post yours.' : 'Sign in to claude.ai to put your name on the board.';
+    meBox.appendChild(p);
+    if (local) { const q = document.createElement('p'); q.className = 'lb-sm'; q.textContent = `Your best on this device: wave ${local}.`; meBox.appendChild(q); }
     return;
   }
-  const me = BOARD.me || { name: '' };
-  p('Signed in' + (me.name ? ' as ' + me.name : ''), 'lb-sig');
-  if (me.banned) { p('This account can’t post scores.', 'lb-sm'); }
-  else {
-    const mine = rows && rows.find(x => x.user_id === my);
-    p(mine ? `Your best: wave ${mine.wave} (${BOARD_MODES[lbMode(mine)]}${mine.rite ? ', ' + riteName(mine.rite | 0) : ''}), #${mine.rank}.` : 'No score from you yet: finish a run to post one.', 'lb-sm');
-    if (RUN && RUN.id && !RUN.dead && G.state === 'play') p(`This run is being counted (wave ${RUN.ack} so far).`, 'lb-sm');
-    const f = document.createElement('form'); f.className = 'lb-nick';
-    const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = BOARD_NICK_MAX; inp.value = me.name || ''; inp.placeholder = 'Name on the board'; inp.setAttribute('aria-label', 'Name on the board');
-    const bt = document.createElement('button'); bt.type = 'submit'; bt.className = 'btn ghost sm'; bt.textContent = 'Save name';
-    f.append(inp, bt); meBox.appendChild(f);
-    f.onsubmit = async ev => {
-      ev.preventDefault(); const v = inp.value.trim(); if (!v || v === me.name) return; bt.disabled = true;
-      try { const r = await sbRpc('set_display_name', { new_name: v });
-        if (r && r.ok) { BOARD.me.name = r.name; BOARD.rowsAt[diff] = 0; boardFetch(diff); toast(`You're "${r.name}" on the board.`); }
-        else toast({ taken: 'That name is taken.', wait: 'Wait a minute before changing your name again.', bad: 'That name can’t be used. Try another (2 to 20 characters).', banned: 'This account can’t change its name.' }[r && r.why] || 'Couldn’t save your name.'); }
-      catch (e) { toast('Couldn’t save your name just now.'); }
-      bt.disabled = false; boardPaint();
-    };
-  }
-  const so = document.createElement('button'); so.type = 'button'; so.className = 'lb-link'; so.textContent = 'Sign out'; so.onclick = () => { sfx('click'); sbSignOut(); };
-  meBox.appendChild(so);
+  const mine = boardMine(), shown = boardNick(mine) || (ps[my] && ps[my].name) || '';
+  const av = document.createElement('img'), au = BOARD.me && BOARD.me.avatarUrl; av.className = 'lb-av'; av.alt = ''; if (au) av.src = au; else av.hidden = true;
+  const t = document.createElement('span'); t.textContent = 'Signed in' + (shown ? ' as ' + shown : '');
+  p.className = 'lb-sig'; p.append(av, t); meBox.appendChild(p);
+  const e = boardEntry(mine, diff), rk = e ? boardRank(diff).findIndex(x => x.r.id === my) + 1 : 0;
+  const q = document.createElement('p'); q.className = 'lb-sm';
+  q.textContent = e ? `Your best: wave ${Math.round(+e.w)} (${BOARD_MODES[lbMode(e)]}${e.r ? ', ' + riteName(e.r | 0) : ''}), #${rk}.` : 'No score from you yet: finish a run to post one.';
+  meBox.appendChild(q);
+  if (BOARD.canPost === false) { const r = document.createElement('p'); r.className = 'lb-sm'; r.textContent = 'This view can read the board but not post to it. The keep’s owner can give you access from the Share menu.'; meBox.appendChild(r); return; }
+  // the name shown on the board (yours to choose; blank uses your claude.ai name)
+  const f = document.createElement('form'); f.className = 'lb-nick';
+  const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = BOARD_NICK_MAX; inp.placeholder = (ps[my] && ps[my].name) || 'Name on the board'; inp.value = boardNick(mine); inp.setAttribute('aria-label', 'Name on the board');
+  const bt = document.createElement('button'); bt.type = 'submit'; bt.className = 'btn ghost sm'; bt.textContent = 'Save name';
+  f.append(inp, bt); meBox.appendChild(f);
+  f.onsubmit = async ev => { ev.preventDefault(); const v = inp.value.replace(/[\u0000-\u001f]/g, '').trim().slice(0, BOARD_NICK_MAX); if (v === boardNick(mine)) return; bt.disabled = true; const ok = await boardWrite({ nick: v }); bt.disabled = false; toast(ok ? (v ? `You're "${v}" on the board.` : 'The board shows your claude.ai name.') : 'Couldn’t save your name just now.'); };
 }
 // the title screen's top scores panel: the first few on the board
 function titleBoardLine() {
-  const el = document.getElementById('tScores'); if (!el) return;
-  const rows = BOARD.rows.normal, my = BOARD.me && BOARD.me.id;
-  if (!SB.on) { const b = bestWave(); el.innerHTML = `<li class="t2-note">${b ? `Your best on this device: wave ${b}.` : 'Scores are kept on this device.'}</li>`; return; }
-  if (!rows || !rows.length) el.innerHTML = `<li class="t2-note">${rows === null ? 'The scoreboard can’t be reached right now.' : rows ? 'No scores yet. Hold the keep and claim the top spot.' : 'Loading…'}</li>`;
-  else el.innerHTML = rows.slice(0, 8).map(x => `<li class="${x.user_id === my ? 'me' : ''}"><b>${x.rank}</b><span class="t2-nm">${esc(x.display_name || 'A defender')}</span><i title="${esc(lbModeTip(lbMode(x), x.rite | 0))}">${BOARD_MODES[lbMode(x)]}${x.rite ? ' · Rite ' + RITE_ROMAN[x.rite | 0] : ''}</i><em>${x.wave}${x.won ? '★' : ''}</em></li>`).join('');
-  if (rows === undefined && BOARD.tried) boardFetch('normal');
+  const el = document.getElementById('tScores'); if (!el) return false;
+  const rows = BOARD.rows ? boardRank('normal').slice(0, 8) : null, my = boardMyId();
+  if (!rows || !rows.length) { el.innerHTML = `<li class="t2-note">${!rows ? (BOARD.slow ? 'The board can’t be reached yet.' : 'Loading…') : BOARD.err === 'outside' || BOARD.err === 'nodb' ? 'Top scores are on the online version: godmodenz.github.io/ravenswood-keep-play/online' : 'No scores yet. Hold the keep and claim the top spot.'}</li>`; return true; }
+  boardNames(rows.map(x => x.r.id)).then(ps => { if (!el.isConnected) return;
+    el.innerHTML = rows.map((x, i) => `<li class="${x.r.id === my ? 'me' : ''}"><b>${i + 1}</b><span class="t2-nm">${esc(boardNick(x.r) || (ps[x.r.id] && ps[x.r.id].name) || 'A defender')}</span><i title="${esc(lbModeTip(lbMode(x.e), x.e.r | 0))}">${BOARD_MODES[lbMode(x.e)]}${x.e.r ? ' · Rite ' + RITE_ROMAN[x.e.r | 0] : ''}</i><em>${Math.round(+x.e.w)}${x.e.won ? '★' : ''}</em></li>`).join(''); });
+  return true;
 }
 
-/* --- the owner's private run log (web/supabase/tracking.sql): who plays, with what, where they die. Notes go through
-   run_note on the player's own run; nothing here is readable from the game. A server without tracking.sql just says
-   no and the game carries on. --- */
-const TRK = { notes: [], sending: false, leaks: {}, off: false };
-function trkArmy() {
-  const by = {};
-  for (const t of G.towers || []) { if (!t.def || t.type === 'wall' || t.wrecked) continue; const k = (t.def.name || t.type) + ' ' + (ROMAN[t.tier | 0] || 'I'); by[k] = (by[k] || 0) + 1; }
-  return by;
-}
-function trkNote(kind, wave, data) {
-  if (TRK.off || !SB.on || !SESS || !RUN || RUN.dead) return;
-  TRK.notes.push({ run: RUN, kind, wave: wave | 0, data }); trkSend();
-}
-async function trkSend() {
-  if (TRK.sending) return; TRK.sending = true;
-  try {
-    for (let guard = 0; TRK.notes.length && guard < 60; guard++) {
-      const n = TRK.notes[0];
-      if (!n.run.id) { if (n.run.dead || n.run !== RUN) { TRK.notes.shift(); continue; } await new Promise(r => setTimeout(r, 1500)); continue; }
-      try { const r = await sbRpc('run_note', { p_run: n.run.id, p_kind: n.kind, p_wave: n.wave, p_data: n.data }); if (r && r.why === 'bad') TRK.off = true; }
-      catch (e) { if (e.status === 404) { TRK.off = true; TRK.notes = []; break; } if (e.status !== 400) { await new Promise(r => setTimeout(r, 4000)); continue; } }
-      TRK.notes.shift();
-    }
-  } finally { TRK.sending = false; }
-}
-{
-  const s0 = boardRunStart;
-  boardRunStart = async function () {
-    TRK.leaks = {}; const r = await s0.apply(this, arguments);
-    trkNote('start', G.wave | 0, { force: G.force || 'classic', hero: G.hero || '', map: G.map || '', diff: G.diff, rite: G.rite | 0 });
-    return r;
-  };
-  const c0 = boardWaveCleared;
-  boardWaveCleared = function (ws) {
-    const r = c0.apply(this, arguments);
-    for (const w of ws || []) { const L = TRK.leaks[w]; if (L) { trkNote('leak', w, { foes: L.foes, lives_lost: L.lost, lives_left: G.lives | 0 }); delete TRK.leaks[w]; } }
-    return r;
-  };
-  const p0 = boardPost;
-  boardPost = async function (w, won) {
-    const recent = {}; for (const k of Object.keys(TRK.leaks)) for (const [f, n] of Object.entries(TRK.leaks[k].foes)) recent[f] = (recent[f] || 0) + n;
-    trkNote('end', w | 0, { won: !!won, force: G.force || 'classic', hero: G.hero || '', lives_left: G.lives | 0, killers: recent, army: trkArmy(), kills: (G.stats && G.stats.kills) | 0 });
-    for (let k = 0; k < 15 && TRK.notes.length; k++) { trkSend(); await new Promise(r => setTimeout(r, 300)); }
-    return p0.apply(this, arguments);
-  };
-}
-if (typeof leak === 'function') {
-  const l0 = leak;
-  leak = function (c) {
-    const lives0 = G.lives, r = l0.apply(this, arguments);
-    try {
-      const lost = (lives0 | 0) - (G.lives | 0);
-      if (lost > 0 && RUN && !G.vs) { const w = (c && c.wv) || G.wave, L = TRK.leaks[w] || (TRK.leaks[w] = { foes: {}, lost: 0 }), nm = (c && c.def && c.def.name) || 'foe'; L.foes[nm] = (L.foes[nm] || 0) + 1; L.lost += lost; }
-    } catch (e) { /* never in the way of the game */ }
-    return r;
-  };
-}
-
-/* --- sign in on opening (owner): a player who isn't signed in is asked straight away, before the title. "Play without
-   signing in" is remembered on this device, so they're not asked again (the Top scores panel can still sign them in). --- */
-function signGate() {
-  if (!SB.on || SESS || document.getElementById('signGate')) return;
-  try { if (localStorage.getItem('rk.noSignin') === '1') return; } catch (e) {}
-  const d = document.createElement('div'); d.id = 'signGate';
-  d.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(8,10,16,.82);font-family:inherit';
-  d.innerHTML = `<div style="max-width:360px;margin:16px;padding:26px 24px;border-radius:14px;background:#141a24;border:1px solid #3a4560;color:#e8e2d0;text-align:center;box-shadow:0 10px 40px #000a">
-    <div style="font-size:22px;margin-bottom:8px">Ravenswood Keep</div>
-    <div style="font-size:14px;color:#b8b2a0;margin-bottom:18px">Sign in with Discord so your runs count on the scoreboard.</div>
-    <button id="sgIn" style="width:100%;padding:12px;border:0;border-radius:8px;background:#5865f2;color:#fff;font-size:16px;cursor:pointer">Sign in with Discord</button>
-    <button id="sgSkip" style="width:100%;margin-top:10px;padding:9px;border:0;border-radius:8px;background:transparent;color:#9aa3b8;font-size:13px;cursor:pointer;text-decoration:underline">Play without signing in</button></div>`;
-  document.body.appendChild(d);
-  d.querySelector('#sgIn').onclick = () => { sbSignIn(); };
-  d.querySelector('#sgSkip').onclick = () => { try { localStorage.setItem('rk.noSignin', '1'); } catch (e) {} d.remove(); };
-}
-{
-  const i0 = boardInit;
-  boardInit = function () { const p = i0.apply(this, arguments); Promise.resolve(p).then(signGate, signGate); return p; };
-}
-
-/* --- the build on the board (web/supabase/build.sql): each run tells the server what it plays with (force, commander,
-   its strongest units), and the board shows the build of each player's best run. --- */
-const BLD = { last: '' };
-function bldNow() {
-  const F = G.force && typeof FORCES !== 'undefined' ? FORCES[G.force] : null;
-  let hero = '';
-  try { const h = (typeof FORCE_HEROES !== 'undefined' && FORCE_HEROES.find(x => x.id === G.hero)) || (typeof HEROES !== 'undefined' && (Array.isArray(HEROES) ? HEROES.find(x => x.id === G.hero) : HEROES[G.hero])); hero = (h && h.name) || ''; } catch (e) {}
-  const by = {};
-  for (const t of G.towers || []) { if (!t.def || t.type === 'wall' || t.wrecked) continue; const k = t.def.name || t.type; by[k] = (by[k] || 0) + 1 + (t.tier | 0); }
-  const units = Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 4).map(e => e[0]);
-  return { force: F ? F.name : 'Classic', hero: String(hero).slice(0, 40), units };
-}
-function bldSend() {
-  if (!SB.on || !SESS || !RUN || !RUN.id || RUN.dead) return;
-  const b = bldNow(), s = JSON.stringify(b); if (s === BLD.last) return; BLD.last = s;
-  sbRpc('run_build', { p_run: RUN.id, p_build: b }).catch(() => {});
-}
-{
-  const s1 = boardRunStart;
-  boardRunStart = async function () { BLD.last = ''; const r = await s1.apply(this, arguments); bldSend(); return r; };
-  const c1 = boardWaveCleared;
-  boardWaveCleared = function (ws) { const r = c1.apply(this, arguments); bldSend(); return r; };
-  const f0 = boardFetch;   // ask the board for the build column; a server without build.sql still answers without it
-  boardFetch = async function (diff, force) {
-    const r = await f0.apply(this, arguments);
-    try {
-      const rows = BOARD.rows[diff];
-      if (rows && rows.length && !('build' in rows[0])) {
-        const b = await sbCall(`/rest/v1/leaderboard?select=user_id,build&diff=eq.${diff}&limit=50`);
-        const m = new Map((b || []).map(x => [x.user_id, x.build])); for (const x of rows) x.build = m.get(x.user_id) || null;
-        boardPaint();
-      }
-    } catch (e) { /* no build column yet */ }
-    return r;
-  };
-  const p1 = boardPaint;
-  boardPaint = function () {
-    const r = p1.apply(this, arguments);
-    try {
-      const list = document.getElementById('lbList'), rows = BOARD.rows[BOARD.tab];
-      if (list && rows) [...list.querySelectorAll('li.lb-row')].forEach((li, i) => {
-        const x = rows[i], b = x && x.build; if (!b || li.querySelector('.lb-bld')) return;
-        const e = document.createElement('small'); e.className = 'lb-bld'; e.style.cssText = 'display:block;opacity:.8';
-        e.textContent = [b.force, b.hero].filter(Boolean).join(' · ') + (b.units && b.units.length ? ': ' + b.units.join(', ') : '');
-        const who = li.querySelector('.lb-who'); if (who) who.appendChild(e);
-      });
-    } catch (e) {}
-    return r;
-  };
-}
+// (the web version's board counts runs on its server as they go; here a run posts when it ends)
+function boardRunStart() {}
+function boardWaveCleared() {}
 
 /* ================= UI: HUD, command card, input, screens ================= */
 const $ = s => document.querySelector(s);
@@ -156931,7 +156720,7 @@ RG_REGIONS.ironhold = rgHomeland('ironhold', {
 }, [
   ['start', 'hearthdelve', 'Hearthdelve', 890, 525, 'The last open hold-gate below the snows. Where the host musters.'],
   ['first', 'frostgap', 'Frostgap Pass', 745, 500, 'Raiders hold the pass, and the road down to the valley with it.', { map: 'snowpass' }],
-  ['second', 'bellows', 'Bellows Tarn', 880, 360, 'The tarn that cools the hold’s forges has gone quiet. Something holds it.'],
+  ['second', 'bellows', 'Bellows Tarn', 880, 360, 'The tarn that cools the hold’s forges has gone quiet. Something holds it.', { map: 'bellows' }],
   ['town2', 'gearholm', 'Gearholm', 690, 345, 'A town of cranes and winches on the cliff. It fell in the first week. Free it and its stores feed the host.'],
   ['barrow', 'cairnfield', 'The Cairnfield', 585, 465, 'The old kings’ cairns, broken open from below.'],
   ['water', 'rimewater', 'Rimewater Sluice', 770, 210, 'The sluice drives the hold’s great hammers. Whoever holds it holds the forges below.'],
