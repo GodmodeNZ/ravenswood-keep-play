@@ -1,4 +1,4 @@
-const BUILD_TAG = '29075e97+@2026-12-10';   // the play log's build version (playlog.js)
+const BUILD_TAG = '93edcd83+@2026-12-10';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -114171,6 +114171,47 @@ function _bB64(s) {
 const _BEAST_MESH = {};
 const _BEAST_STATE = new WeakMap();
 
+/* Crawler skin repair. The asset weights were made by nearest-bone, so parts that are not legs (the drider's
+   skirt and back spines, a belly, legs the rig has no bones for) were tied to leg bones and got dragged about by
+   every step. A leg bone only keeps the vertices that lie along that leg; the rest go back to the body. */
+function _bSegDist(a, t, x, y, z) {
+  const sx = t[0] - a[0], sy = t[1] - a[1], sz = t[2] - a[2], l2 = sx * sx + sy * sy + sz * sz || 1e-9;
+  let u = ((x - a[0]) * sx + (y - a[1]) * sy + (z - a[2]) * sz) / l2;
+  u = u < 0 ? 0 : u > 1 ? 1 : u;
+  const dx = x - a[0] - sx * u, dy = y - a[1] - sy * u, dz = z - a[2] - sz * u;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+function _bFixCrawlerSkin(rest, tails, pos, bone, bw, nc) {
+  const R0 = .15, R1 = .24; // full leg weight inside R0 of the leg's bones, none beyond R1 (model is ~1 unit across)
+  const keepOf = (b, x, y, z) => {
+    if (b < 6 || b > 21) return 1;
+    const f = 6 + (((b - 6) >> 1) << 1);
+    const d = Math.min(_bSegDist(rest[f], tails[f], x, y, z), _bSegDist(rest[f + 1], tails[f + 1], x, y, z));
+    const u = clamp((d - R0) / (R1 - R0), 0, 1);
+    // nothing well above the knee belongs to a leg (back spines and crests sit right over the knees)
+    const h = clamp((y - Math.max(rest[f][1], tails[f][1]) - .06) / .08, 0, 1);
+    return (1 - u * u * (3 - 2 * u)) * (1 - h * h * (3 - 2 * h));
+  };
+  for (let k = 0; k < nc; k++) {
+    const k2 = k * 2, b0 = bone[k2], b1 = bone[k2 + 1], w0 = bw[k], w1 = 1 - w0;
+    const leg0 = b0 >= 6 && b0 <= 21 && w0 > 0, leg1 = b1 >= 6 && b1 <= 21 && w1 > 0;
+    if (!leg0 && !leg1) continue;
+    const x = pos[k * 3], y = pos[k * 3 + 1], z = pos[k * 3 + 2];
+    const k0 = leg0 ? keepOf(b0, x, y, z) : 1, k1 = leg1 ? keepOf(b1, x, y, z) : 1;
+    if (k0 >= 1 && k1 >= 1) continue;
+    if (leg0 && leg1) { // both slots are leg bones: keep the stronger one, give the body the share that was let go
+      const legW = w0 * k0 + w1 * k1, d0 = _bSegDist(rest[0], tails[0], x, y, z), d1 = _bSegDist(rest[1], tails[1], x, y, z);
+      bone[k2] = w0 * k0 >= w1 * k1 ? b0 : b1; bone[k2 + 1] = d0 <= d1 ? 0 : 1; bw[k] = legW;
+    } else if (leg0) {
+      if (w1 <= 0) bone[k2 + 1] = _bSegDist(rest[0], tails[0], x, y, z) <= _bSegDist(rest[1], tails[1], x, y, z) ? 0 : 1;
+      bw[k] = w0 * k0;
+    } else {
+      if (w0 <= 0) bone[k2] = _bSegDist(rest[0], tails[0], x, y, z) <= _bSegDist(rest[1], tails[1], x, y, z) ? 0 : 1;
+      bw[k] = 1 - w1 * k1;
+    }
+  }
+}
+
 function getBeastMesh(id) {
   if (_BEAST_MESH[id]) return _BEAST_MESH[id];
   if (typeof BEAST_ASSETS === 'undefined' || !BEAST_ASSETS.beasts[id]) return null;
@@ -114216,6 +114257,7 @@ function getBeastMesh(id) {
   }
 
   const par = rigInfo.parents, rest = a.rest, tails = a.tails;
+  if (a.rig === 'crawler') _bFixCrawlerSkin(rest, tails, pos, bone, bw, nc);
   const dOff = new Array(BEAST_NB);
   for (let i = 0; i < BEAST_NB; i++) {
     const p = par[i];
@@ -115281,7 +115323,7 @@ function drawBeastLive(defaultType, baseMat, phIn, o) {
   bit.bones = itemBones(bit, _bBonesScratch);
 }
 
-/* ================= 120 HZ ROAD-CONTAINED 3D RIGID-BODY + CLAMPED LIMB-PENDULUM PHYSICS ================= */
+/* ================= DEATHS: 120 HZ RIGID TRUNK ON THE ROAD + LOOSE, WEIGHTED JOINTS ================= */
 const _brA = [0, 0, 0], _brB = [0, 0, 0], _brC = [0, 0, 0], _brD = [0, 0, 0];
 const _bsm = x => { const u = clamp(x, 0, 1); return u * u * (3 - 2 * u); };
 const _beOut = x => { const u = clamp(x, 0, 1); return 1 - (1 - u) * (1 - u); };
@@ -115330,14 +115372,18 @@ function _bRagIinv(R, Ii, ux, uy, uz, out) {
   return _bR3MulV(R, _brD[0], _brD[1], _brD[2], out);
 }
 
-// Project any world (x, z) onto the active walkable road polyline G.path.pts!
+// Project any world (x, z) onto the active walkable road polyline G.path.pts. Fills and returns one shared
+// record (no allocation): read what you need from it before the next call.
+// end: the nearest point is a corner or an end of the road; (ax, az) then points along the road's next stretch.
+const _bPF = { px: 0, pz: 0, tx: 0, tz: 1, dist: 0, hasPath: false, end: false, ax: 0, az: 0 };
 function _bPathFrame(x, z, yawFallback) {
   const pts = typeof G !== 'undefined' && G && G.path && G.path.pts && G.path.pts.length >= 2 ? G.path.pts : null;
+  const o = _bPF;
   if (!pts) {
-    const sy = Math.sin(yawFallback || 0), cy = Math.cos(yawFallback || 0);
-    return { px: x, pz: z, tx: sy, tz: cy, dist: 0, hasPath: false };
+    o.px = x; o.pz = z; o.tx = Math.sin(yawFallback || 0); o.tz = Math.cos(yawFallback || 0); o.dist = 0; o.hasPath = false; o.end = false;
+    return o;
   }
-  let bestD2 = Infinity, bx = x, bz = z, btx = 0, btz = 1;
+  let bestD2 = Infinity, bx = x, bz = z, btx = 0, btz = 1, bi = 0, bt = .5;
   for (let i = 0; i < pts.length - 1; i++) {
     const ax = pts[i][0], az = pts[i][1], ex = pts[i + 1][0], ez = pts[i + 1][1];
     const sx = ex - ax, sz = ez - az, l2 = sx * sx + sz * sz;
@@ -115346,12 +115392,22 @@ function _bPathFrame(x, z, yawFallback) {
     const px = ax + sx * t, pz = az + sz * t;
     const dx = x - px, dz = z - pz, d2 = dx * dx + dz * dz;
     if (d2 < bestD2) {
-      bestD2 = d2; bx = px; bz = pz;
+      bestD2 = d2; bx = px; bz = pz; bi = i; bt = t;
       const inv = 1 / Math.sqrt(l2);
       btx = sx * inv; btz = sz * inv;
     }
   }
-  return { px: bx, pz: bz, tx: btx, tz: btz, dist: Math.sqrt(bestD2), hasPath: true };
+  o.px = bx; o.pz = bz; o.tx = btx; o.tz = btz; o.dist = Math.sqrt(bestD2); o.hasPath = true;
+  o.end = bt <= 0 || bt >= 1; o.ax = 0; o.az = 0;
+  if (o.end) {
+    // which way the road goes on from this corner (nothing at the very ends of the road)
+    const j = bt <= 0 ? bi - 1 : bi + 1;
+    if (j >= 0 && j < pts.length - 1) {
+      const sx = pts[j + 1][0] - pts[j][0], sz = pts[j + 1][1] - pts[j][1], l = Math.sqrt(sx * sx + sz * sz) || 1, sg = bt <= 0 ? -1 : 1;
+      o.ax = sx / l * sg; o.az = sz / l * sg;
+    }
+  }
+  return o;
 }
 
 function _bCellBlocked(x, z) {
@@ -115361,42 +115417,54 @@ function _bCellBlocked(x, z) {
   return !!G.blk[cj * COLS + ci];
 }
 
-// Strict Road-Corridor Containment: corpses NEVER fly off the road, never enter walls/towers, never clip off-map!
-function _bContainToPath(pos, vel, halfW, pathRef, ox, oz, maxDrift) {
-  if (typeof inIcon !== 'undefined' && inIcon) return;
-  const pf = _bPathFrame(pos[0], pos[2], 0);
-  if (pf.hasPath) {
-    const blocked = _bCellBlocked(pos[0], pos[2]);
-    const baseLim = pathRef < 1.35 ? halfW : Math.max(halfW, Math.min(pathRef + .14, 1.85));
-    const lim = blocked ? Math.min(halfW * .65, .24) : baseLim;
-    if (pf.dist > lim && pf.dist < 3.6) {
-      const dx = pos[0] - pf.px, dz = pos[2] - pf.pz, d = pf.dist || 1;
-      const nx = dx / d, nz = dz / d;
-      const pull = blocked || (d - lim > .06) ? 1.0 : .88;
-      const over = d - lim;
-      pos[0] -= nx * over * pull;
-      pos[2] -= nz * over * pull;
-      if (vel) {
-        const vn = vel[0] * nx + vel[2] * nz;
-        if (vn > 0) {
-          vel[0] -= nx * vn * 1.15;
-          vel[2] -= nz * vn * 1.15;
-          vel[0] *= .82; vel[2] *= .82;
-        }
+/* A body only travels ALONG the road. Once a frame the road under the body is looked up (_bRoadRefresh); every
+   physics substep then steers the body's speed (_bRoadSteer): sideways speed is turned into speed along the road,
+   the kerb takes away outward speed, and the slide runs out of room gradually. Only speed is changed, never the
+   position, so a body is never snapped or pulled back. */
+function _bRoadRefresh(k) {
+  if (typeof inIcon !== 'undefined' && inIcon) { k.rHas = false; return; }
+  const pf = _bPathFrame(k.p[0], k.p[2], k.yaw);
+  k.rHas = pf.hasPath && (pf.dist < 3.6 || k.glide > 0);
+  k.rtx = pf.tx; k.rtz = pf.tz; k.rpx = pf.px; k.rpz = pf.pz; k.rEnd = pf.end && (pf.ax !== 0 || pf.az !== 0); k.rax = pf.ax; k.raz = pf.az;
+  k.rLim = _bCellBlocked(k.p[0], k.p[2]) ? Math.min(k.lim, .24) : k.lim;
+}
+function _bRoadSteer(k, h, air) {
+  const v = k.v, p = k.p;
+  if (k.rHas) {
+    // n points from the middle of the road out through the body, t is the way the road runs there. Past a corner the
+    // nearest point is the corner itself, so n swings round it and t follows the road's next stretch.
+    let nx = p[0] - k.rpx, nz = p[2] - k.rpz, d = Math.sqrt(nx * nx + nz * nz);
+    if (d > .02) { nx /= d; nz /= d; } else { nx = -k.rtz; nz = k.rtx; d = 0; }
+    let tx = -nz, tz = nx;
+    if ((k.rEnd && d > 0 ? tx * k.rax + tz * k.raz : tx * k.rtx + tz * k.rtz) < 0) { tx = -tx; tz = -tz; }
+    const over = d - k.rLim;
+    let vt = v[0] * tx + v[2] * tz, vn = v[0] * nx + v[2] * nz;
+    if (air && k.glide > 0) {
+      // a flyer shot down over the grass glides in to the road instead of dropping where it was
+      const left = Math.max(.12, k.glide - Math.max(0, k.t - k.releaseT));
+      const want = d > .5 * k.rLim ? -(d - k.rLim * .5) / left : 0;
+      vn += (want - vn) * (1 - Math.exp(-10 * h));
+    } else {
+      // sideways speed is turned along the road, not thrown away
+      const dv = vn * (1 - Math.exp(-9 * h));
+      vn -= dv; vt += (vt > 0 ? 1 : vt < 0 ? -1 : k.along) * Math.abs(dv) * .7;
+      if (over > 0) {
+        if (vn > 0) { vt += (vt > 0 ? 1 : vt < 0 ? -1 : k.along) * vn * .7; vn = 0; }
+        // past the kerb by more than it was when it died: let it slide back in, slowly
+        if (over > k.over0 + .01) { const back = -Math.min(.7, (over - k.over0) * 6); if (vn > back) vn += (back - vn) * (1 - Math.exp(-12 * h)); }
       }
     }
-    if (typeof COLS !== 'undefined' && typeof ROWS !== 'undefined') {
-      pos[0] = clamp(pos[0], .55, COLS - .55);
-      pos[2] = clamp(pos[2], .55, ROWS - .55);
+    // the slide runs out of room: more and more drag, then no speed away from where it fell
+    const rx = p[0] - k.ox, rz = p[2] - k.oz, rd = Math.sqrt(rx * rx + rz * rz), u = rd / k.maxDrift;
+    if (u > .55 && !(air && k.glide > 0)) {
+      const out = (rx * tx + rz * tz) * vt;
+      if (out > 0) { if (u >= 1) vt = 0; else vt *= Math.exp(-16 * _bsm((u - .55) / .45) * h); }
     }
+    v[0] = tx * vt + nx * vn; v[2] = tz * vt + nz * vn;
   }
-  if (maxDrift > 0 && ox != null && oz != null) {
-    const rx = pos[0] - ox, rz = pos[2] - oz, rd = Math.hypot(rx, rz);
-    if (rd > maxDrift) {
-      const s = maxDrift / rd;
-      pos[0] = ox + rx * s; pos[2] = oz + rz * s;
-      if (vel) { vel[0] *= .4; vel[2] *= .4; }
-    }
+  if (typeof COLS !== 'undefined' && typeof ROWS !== 'undefined') {
+    if ((p[0] < .22 && v[0] < 0) || (p[0] > COLS - .22 && v[0] > 0)) v[0] = 0;
+    if ((p[2] < .22 && v[2] < 0) || (p[2] > ROWS - .22 && v[2] > 0)) v[2] = 0;
   }
 }
 
@@ -115447,36 +115515,44 @@ function beastCorpseInit(k) {
   const hitDir = hasDir ? [c.hdx, c.hdz] : [Math.sin(yaw0), Math.cos(yaw0)];
   const dl = Math.hypot(hitDir[0], hitDir[1]) || 1; hitDir[0] /= dl; hitDir[1] /= dl;
   const ok = Math.min(1.6, c.overK || 0);
-  const side = Math.random() < .5 ? 1 : -1;
   const isFly = mesh.rig === 'flyer';
   const bScale = big ? .76 : 1;
+  const fwdX = Math.sin(yaw0), fwdZ = Math.cos(yaw0);
+  const softBody = fx !== 'shatter' && (mesh.rig === 'quad' || st.kind === 'spider' || st.kind === 'drider');
 
-  // Align fall momentum 88% ALONG the walkable road polyline so beasts NEVER fly off the road!
+  // The hit shows in which flank goes down and how the body twists: it tips away from the blow.
+  const latHit = hasDir ? hitDir[1] * fwdX - hitDir[0] * fwdZ : 0;
+  const side = Math.abs(latHit) > .25 ? (latHit > 0 ? 1 : -1) : (Math.random() < .5 ? 1 : -1);
+
+  // The body travels along the road and nowhere else: on with its own momentum, or back from the hit.
   const pf = _bPathFrame(x0, z0, yaw0);
-  const dotP = hitDir[0] * pf.tx + hitDir[1] * pf.tz;
+  const ptx = pf.tx, ptz = pf.tz, pDist = pf.dist, hasPath = pf.hasPath;
+  const dotP = hitDir[0] * ptx + hitDir[1] * ptz;
   const fwdMode = mode === 'leg_buckle' || mode === 'skid_roll' || mode === 'glide_skid';
-  const signAlong = Math.abs(dotP) > .18 ? (dotP >= 0 ? 1 : -1) : (fwdMode ? 1 : -1);
-  const jitter = R_(-.18, .18), cs = Math.cos(jitter), sn = Math.sin(jitter);
-  const rawX = pf.tx * signAlong * .88 + hitDir[0] * .12, rawZ = pf.tz * signAlong * .88 + hitDir[1] * .12;
-  const rl = Math.hypot(rawX, rawZ) || 1, f0x = rawX / rl, f0z = rawZ / rl;
-  const fallDir = [f0x * cs - f0z * sn, f0x * sn + f0z * cs];
+  const heading = fwdX * ptx + fwdZ * ptz >= 0 ? 1 : -1;
+  const signAlong = Math.abs(dotP) > .18 ? (dotP >= 0 ? 1 : -1) : (fwdMode ? heading : -heading);
+  const fallDir = [ptx * signAlong, ptz * signAlong];
 
-  // Exact solid torso-core bounding box COM & inertia tensor -> 100% rigid volume preservation (ZERO flabby squishing!)
-  // Width uses torso/carapace core (not splayed wings/spider legs) so wide flyers & crawlers tip cleanly onto their side/back!
+  // The trunk is one solid box (the legs, neck, head and tail hang off it as loose joints, see the limb list below).
+  // For soft-bodied beasts the box is only the trunk itself, so the body really drops onto its folding legs.
   const b0 = mesh.min, b1 = mesh.max;
   const com = [(b0[0] + b1[0]) * .5, (b0[1] + b1[1]) * .5, (b0[2] + b1[2]) * .5];
   const wxF = mesh.rig === 'flyer' ? .20 : (mesh.rig === 'crawler' ? .26 : .34);
-  const wyF = mode === 'shell_crush' ? .26 : (mesh.rig === 'flyer' ? .32 : (mesh.rig === 'crawler' ? .34 : .40));
+  let wyF = mode === 'shell_crush' ? .26 : (mesh.rig === 'flyer' ? .32 : (mesh.rig === 'crawler' ? .34 : .40));
   const wzF = mesh.rig === 'crawler' ? .34 : .38;
+  if (softBody && mesh.rig === 'quad') { com[1] = (mesh.rest[0][1] + mesh.rest[1][1] + mesh.rest[2][1]) / 3; wyF = .22; }
+  else if (softBody) { com[1] = (mesh.rest[0][1] + mesh.rest[1][1]) * .5; wyF = .20; }
   const he = [
     Math.max(.06, (b1[0] - b0[0]) * wxF * sc),
     Math.max(.06, (b1[1] - b0[1]) * wyF * sc),
     Math.max(.06, (b1[2] - b0[2]) * wzF * sc),
   ];
+  // how hard it is to turn is that of the whole animal, legs and all, not of the trunk box alone
+  const iy = Math.max(he[1], (b1[1] - b0[1]) * (mesh.rig === 'flyer' ? .32 : mesh.rig === 'crawler' ? .34 : .40) * sc);
   const Ii = [
-    1 / Math.max(.01, (he[1] * he[1] + he[2] * he[2]) / 3),
+    1 / Math.max(.01, (iy * iy + he[2] * he[2]) / 3),
     1 / Math.max(.01, (he[0] * he[0] + he[2] * he[2]) / 3),
-    1 / Math.max(.01, (he[0] * he[0] + he[1] * he[1]) / 3),
+    1 / Math.max(.01, (he[0] * he[0] + iy * iy) / 3),
   ];
 
   const R = new Float32Array(9);
@@ -115485,7 +115561,6 @@ function beastCorpseInit(k) {
   const p = [x0 + _brA[0], y0 + _brA[1], z0 + _brA[2]];
 
   // Roll axis aligned cleanly with the beast's body forward axis (so beasts tip onto their flank or domed shell!)
-  const fwdX = Math.sin(yaw0), fwdZ = Math.cos(yaw0);
   const rollAx = [fwdX * side, fwdZ * side];
   const f = fallDir;
 
@@ -115563,84 +115638,140 @@ function beastCorpseInit(k) {
     }
   }
 
-  // Anatomically-clamped spring-pendulum limb joints starting seamlessly from last live frame (ZERO snap, ZERO twisted meat!)
+  // A carcass has no spring left in it. It is not thrown up and spun over: it gives way, drops and tips under its own
+  // weight (the tip itself is the gravity-paced torque in _stepBeastRigid). A hard hit still throws it further.
+  if (!isFly) {
+    const pops = mode === 'flip_belly_up' || mode === 'death_curl' || mode === 'bloat_burst' || mode === 'rearing_queen';
+    v[1] = v[1] * (pops ? .62 : .38) + .45 * ok;
+    const spin = pops ? .5 : .3;
+    w[0] *= spin; w[2] *= spin; w[1] = w[1] * .8 + side * .9 * ok;
+    v[0] *= 1 + .3 * ok; v[2] *= 1 + .3 * ok;
+  } else { w[0] *= .55; w[2] *= .55; }
+
+  // How far from the middle of the road the body may lie, and how far along the road it may slide.
+  const lim = pDist < 1.35 || isFly ? .34 : Math.max(.34, Math.min(pDist + .14, 1.85));
+  let maxDrift = (isFly ? 1.50 : (mode === 'skid_roll' || mode === 'knockback_slump' ? 1.30 : 1.05)) * (1 + .25 * ok);
+  // A flyer over the grass glides down to the road: the fall is stretched just enough to reach it.
+  const g0 = isFly ? (mode === 'dramatic' ? 13.5 : 17.5) : 22.0;
+  let gFall = g0, glide = 0;
+  if (isFly && hasPath && pDist > lim) {
+    const drop = Math.max(.05, p[1] - he[1]), need = (pDist - lim * .5) / 4.2;
+    const tf = (v[1] + Math.sqrt(v[1] * v[1] + 2 * g0 * drop)) / g0;
+    glide = Math.max(tf, need);
+    if (need > tf) { v[1] = Math.min(v[1], 0); gFall = Math.max(.6, 2 * (drop + v[1] * glide) / (glide * glide)); w[1] *= .45; }
+    maxDrift += pDist;
+  }
+
+  // Loose joints: every one starts from the last live pose and then only has its own weight, the pull of the trunk
+  // it hangs from, a little leftover tension that drains away, and the limits a real joint has.
+  // lim = [pitch min, max, yaw min, max, roll min, max]; gs scales how strongly weight acts; lag how freely it trails.
   const limbs = [];
-  const addL = (bi, stiff, damp, lim) => {
-    const lr = lastRot ? lastRot[bi] : [0, 0, 0];
-    limbs.push({ bi, rx: lr[0], ry: lr[1], rz: lr[2], vrx: R_(-1.4, 1.4), vry: R_(-1.0, 1.0), vrz: R_(-1.4, 1.4), stiff, damp, lim });
+  const addL = (bi, lm, gs, lag, rad) => {
+    const lr = lastRot ? lastRot[bi] : null, a = mesh.rest[bi], tl = mesh.tails[bi];
+    let dx = tl[0] - a[0], dy = tl[1] - a[1], dz = tl[2] - a[2];
+    const len = Math.hypot(dx, dy, dz);
+    if (len > 1e-4) { dx /= len; dy /= len; dz /= len; } else { dx = 0; dy = -1; dz = 0; }
+    limbs.push({
+      bi, lim: lm, rx: lr ? lr[0] : 0, ry: lr ? lr[1] : 0, rz: lr ? lr[2] : 0, vrx: 0, vry: 0, vrz: 0,
+      dx, dy, dz, lx: tl[0] - a[0], ly: tl[1] - a[1], lz: tl[2] - a[2], lenW: Math.max(.03, len * sc),
+      gk: len > 1e-4 ? Math.min(5, 1.5 / Math.max(.03, len * sc)) * (gs == null ? 1 : gs) : 0, lag: lag == null ? .7 : lag,
+      px: 0, py: 0, pz: 0, pvx: 0, pvy: 0, pvz: 0, ax: 0, ay: 0, az: 0, hist: 0, gnd: false, still: false, slack: 0,
+      rad: (rad == null ? .03 : rad) * sc, lift: 0, pi: -1,
+    });
+    const L = limbs[limbs.length - 1];
+    L.slack = Math.max(0, lm[0] - L.rx, L.rx - lm[1], lm[2] - L.ry, L.ry - lm[3], lm[4] - L.rz, L.rz - lm[5]);
+    for (let q = limbs.length - 2; q >= 0; q--) if (limbs[q].bi === mesh.par[bi]) { L.pi = q; break; }
   };
   if (mesh.rig === 'quad') {
-    addL(BEAST_QB.spine, 44, 6.2, [-.22, .24, -.22, .22, -.24, .24]);
-    addL(BEAST_QB.chest, 44, 6.2, [-.22, .24, -.22, .22, -.24, .24]);
-    addL(BEAST_QB.neck,  38, 5.4, [-.42, .45, -.48, .48, -.35, .35]);
-    addL(BEAST_QB.head,  36, 5.2, [-.42, .48, -.55, .55, -.38, .38]);
-    addL(BEAST_QB.jaw,   34, 4.8, [ .02, .68, -.05, .05, -.05, .05]);
-    addL(BEAST_QB.fUpL,  34, 5.0, [-.75, .55, -.20, .20, -.25, .48]);
-    addL(BEAST_QB.fLoL,  32, 4.8, [ .08, 1.05, -.12, .12, -.16, .16]);
-    addL(BEAST_QB.fUpR,  34, 5.0, [-.75, .55, -.20, .20, -.48, .25]);
-    addL(BEAST_QB.fLoR,  32, 4.8, [ .08, 1.05, -.12, .12, -.16, .16]);
-    addL(BEAST_QB.hThL,  34, 5.0, [-.68, .55, -.18, .18, -.22, .42]);
-    addL(BEAST_QB.hShL,  32, 4.8, [ .08, .98, -.12, .12, -.15, .15]);
-    addL(BEAST_QB.hThR,  34, 5.0, [-.68, .55, -.18, .18, -.42, .22]);
-    addL(BEAST_QB.hShR,  32, 4.8, [ .08, .98, -.12, .12, -.15, .15]);
-    addL(BEAST_QB.tail1, 28, 4.4, [-.45, .55, -.65, .65, -.35, .35]);
-    addL(BEAST_QB.tail2, 24, 4.0, [-.45, .55, -.65, .65, -.35, .35]);
+    const Q = BEAST_QB;
+    addL(Q.spine, [-.30, .30, -.30, .30, -.36, .36], .35, .45, .11);
+    addL(Q.chest, [-.30, .30, -.30, .30, -.36, .36], .35, .45, .10);
+    addL(Q.neck,  [-.75, .75, -.75, .75, -.50, .50], 1, .8, .075);
+    addL(Q.head,  [-.65, .65, -.65, .65, -.50, .50], 1, .8, .07);
+    addL(Q.jaw,   [ .00, .72, -.05, .05, -.05, .05], .5, .3);
+    addL(Q.earL,  [-.50, .50, -.30, .30, -.50, .50], .4, .5);
+    addL(Q.earR,  [-.50, .50, -.30, .30, -.50, .50], .4, .5);
+    addL(Q.fShL,  [-.25, .25, -.15, .15, -.20, .30], .3, .3);
+    addL(Q.fUpL,  [-1.15, .95, -.28, .28, -.35, .80]);
+    addL(Q.fLoL,  [-.10, 1.50, -.15, .15, -.20, .20]);
+    addL(Q.fPawL, [-.95, .95, -.20, .20, -.25, .25], .8);
+    addL(Q.fShR,  [-.25, .25, -.15, .15, -.30, .20], .3, .3);
+    addL(Q.fUpR,  [-1.15, .95, -.28, .28, -.80, .35]);
+    addL(Q.fLoR,  [-.10, 1.50, -.15, .15, -.20, .20]);
+    addL(Q.fPawR, [-.95, .95, -.20, .20, -.25, .25], .8);
+    addL(Q.hThL,  [-.95, .85, -.25, .25, -.30, .65]);
+    addL(Q.hShL,  [-.15, 1.40, -.15, .15, -.18, .18]);
+    addL(Q.hPawL, [-.95, .95, -.20, .20, -.25, .25], .8);
+    addL(Q.hThR,  [-.95, .85, -.25, .25, -.65, .30]);
+    addL(Q.hShR,  [-.15, 1.40, -.15, .15, -.18, .18]);
+    addL(Q.hPawR, [-.95, .95, -.20, .20, -.25, .25], .8);
+    addL(Q.tail1, [-.95, .95, -.95, .95, -.40, .40], 1, .85);
+    addL(Q.tail2, [-.95, .95, -.95, .95, -.40, .40], 1, .85);
   } else if (mesh.rig === 'flyer') {
-    addL(BEAST_FB.spine, 44, 6.2, [-.22, .26, -.24, .24, -.24, .24]);
-    addL(BEAST_FB.head,  38, 5.4, [-.45, .45, -.48, .48, -.35, .35]);
-    addL(BEAST_FB.jaw,   34, 4.8, [ .05, .68, -.05, .05, -.05, .05]);
-    addL(BEAST_FB.wInL,  30, 4.6, [-.42, .48, -.78, .35, -.72, .45]);
-    addL(BEAST_FB.wMidL, 28, 4.4, [-.30, .35, -.75, .30, -.75, .35]);
-    addL(BEAST_FB.wTipL, 26, 4.2, [-.25, .30, -.45, .30, -.55, .35]);
-    addL(BEAST_FB.wInR,  30, 4.6, [-.42, .48, -.35, .78, -.45, .72]);
-    addL(BEAST_FB.wMidR, 28, 4.4, [-.30, .35, -.30, .75, -.35, .75]);
-    addL(BEAST_FB.wTipR, 26, 4.2, [-.25, .30, -.30, .45, -.35, .55]);
-    addL(BEAST_FB.legL,  32, 4.8, [-.25, .65, -.20, .20, -.20, .30]);
-    addL(BEAST_FB.legR,  32, 4.8, [-.25, .65, -.20, .20, -.30, .20]);
+    const F = BEAST_FB;
+    addL(F.spine, [-.28, .30, -.28, .28, -.30, .30], .35, .45);
+    addL(F.chest, [-.24, .26, -.24, .24, -.28, .28], .35, .45);
+    addL(F.neck,  [-.60, .60, -.60, .60, -.40, .40], 1, .8, .06);
+    addL(F.head,  [-.60, .60, -.60, .60, -.45, .45], 1, .8, .06);
+    addL(F.jaw,   [ .00, .72, -.05, .05, -.05, .05], .5, .3);
+    addL(F.wInL,  [-.55, .60, -.95, .45, -.90, .60], .8, .85);
+    addL(F.wMidL, [-.40, .45, -.90, .40, -.95, .45], .8, .85);
+    addL(F.wTipL, [-.35, .40, -.60, .40, -.70, .45], .8, .85);
+    addL(F.wInR,  [-.55, .60, -.45, .95, -.60, .90], .8, .85);
+    addL(F.wMidR, [-.40, .45, -.40, .90, -.45, .95], .8, .85);
+    addL(F.wTipR, [-.35, .40, -.40, .60, -.45, .70], .8, .85);
+    addL(F.legL,  [-.45, .85, -.25, .25, -.25, .40]);
+    addL(F.footL, [-.80, .80, -.20, .20, -.25, .25], .8);
+    addL(F.legR,  [-.45, .85, -.25, .25, -.40, .25]);
+    addL(F.footR, [-.80, .80, -.20, .20, -.25, .25], .8);
+    addL(F.tail1, [-.80, .80, -.80, .80, -.35, .35], 1, .85);
+    addL(F.tail2, [-.80, .80, -.80, .80, -.35, .35], 1, .85);
   } else {
     const isBeetle = st.kind !== 'spider' && st.kind !== 'drider';
-    // Armored scarabs keep thorax/abdomen 100% rigid; spiders get gentle anatomical abdomen/head flex!
+    // Armored scarabs keep thorax/abdomen rigid; spiders get a sagging abdomen and head.
     if (!isBeetle) {
-      addL(BEAST_CB.abdomen, 42, 5.8, [-.22, .26, -.22, .22, -.22, .22]);
-      addL(BEAST_CB.head,    40, 5.6, [-.30, .38, -.30, .30, -.25, .25]);
+      addL(BEAST_CB.abdomen, [-.30, .34, -.28, .28, -.28, .28], .35, .5, .12);
+      addL(BEAST_CB.head,    [-.38, .45, -.36, .36, -.30, .30], .6, .6, .06);
     }
-    addL(BEAST_CB.mandL, 34, 4.8, [-.25, .35, -.10, .45, -.20, .20]);
-    addL(BEAST_CB.mandR, 34, 4.8, [-.25, .35, -.45, .10, -.20, .20]);
+    addL(BEAST_CB.mandL, [-.30, .40, -.12, .50, -.22, .22], .5, .4);
+    addL(BEAST_CB.mandR, [-.30, .40, -.50, .12, -.22, .22], .5, .4);
     const pairs = (mesh.meta && mesh.meta.pairs) || [1, 2, 4];
     const sb = { 1: [6, 7, 8, 9], 2: [10, 11, 12, 13], 3: [14, 15, 16, 17], 4: [18, 19, 20, 21] };
     for (let pi = 0; pi < pairs.length; pi++) {
       const pb = sb[pairs[pi]]; if (!pb) continue;
-      // Strict anatomical limits per leg segment so legs curl cleanly without ever twisting inside-out!
-      addL(pb[0], 42, 5.2, [-.55, .55, -.48, .48, -.45, .78]);
-      addL(pb[1], 40, 5.0, [-.55, .55, -.15, .15, -1.25, .55]);
-      addL(pb[2], 42, 5.2, [-.55, .55, -.48, .48, -.78, .45]);
-      addL(pb[3], 40, 5.0, [-.55, .55, -.15, .15, -.55, 1.25]);
+      addL(pb[0], [-.70, .70, -.70, .70, -.65, 1.45]);
+      addL(pb[1], [-.65, .65, -.18, .18, -1.40, 1.10]);
+      addL(pb[2], [-.70, .70, -.70, .70, -1.45, .65]);
+      addL(pb[3], [-.65, .65, -.18, .18, -1.10, 1.40]);
     }
   }
 
   const dur = big ? 4.2 : (fx === 'shatter' ? 3.0 : fx === 'dissolve' ? 3.2 : 3.6);
+  const tint = [1, 1, 1, 0];
   return {
     beastRig: true, c, id, type: c.type, mesh, st, sc, big, isFly,
     t: t0, dur, fx, mode, side,
     x: x0, y: y0, z: z0, ox: x0, oz: z0, yaw: yaw0,
     dir: hitDir, fallDir, rollAx, ok, ph: ph0, phys: phys0, gilded,
     releaseT, released: releaseT <= 0,
-    pathDist0: pf.dist,
-    maxDrift: isFly ? 1.50 : (mode === 'skid_roll' || mode === 'knockback_slump' ? 1.30 : 1.05),
-    com, he, R, p, v, w, Ii, limbs,
+    pathDist0: pDist, lim, rLim: lim, over0: Math.max(0, pDist - lim), along: signAlong, maxDrift,
+    rHas: false, rtx: ptx, rtz: ptz, rpx: x0, rpz: z0, rEnd: false, rax: 0, raz: 0,
+    g0, gFall, glide, landed: false, landT: -1,
+    com, he, R, p, v, w, wp: [0, 0, 0], Ii, limbs,
+    tint, io: { tint, shadow: true },
     slammed: false, bounces: 0, sleep: false, ash: false, settle: 0,
   };
 }
 
 function _stepBeastRigid(k, h) {
   if (k.sleep) return 0;
-  const g = (k.isFly && k.mode === 'dramatic') ? 13.5 : (k.isFly ? 17.5 : 22.0);
-  k.v[1] -= g * h;
+  const air = k.isFly && !k.landed;
+  k.v[1] -= (air ? k.gFall : k.g0) * h;
   k.p[0] += k.v[0] * h; k.p[1] += k.v[1] * h; k.p[2] += k.v[2] * h;
   _bR3Step(k.R, k.w[0], k.w[1], k.w[2], h);
 
-  // Strict road-corridor containment on EVERY 120 Hz substep!
-  _bContainToPath(k.p, k.v, .34, k.pathDist0, k.ox, k.oz, k.maxDrift);
+  // The body's travel is kept along the road on every substep (speed only, the position is never moved).
+  _bRoadSteer(k, h, air);
 
   const linD = Math.exp(-.55 * h), angD = Math.exp(-.95 * h);
   k.v[0] *= linD; k.v[2] *= linD;
@@ -115664,20 +115795,33 @@ function _stepBeastRigid(k, h) {
 
   let impactSpd = 0;
   if (nHit > 0) {
+    if (!k.landed) { k.landed = true; k.landT = k.t; }
     cx /= nHit; cy /= nHit; cz /= nHit;
     k.p[1] += maxPen;
     const upY = k.R[4];
     const vcx = k.v[0] + (k.w[1] * cz - k.w[2] * cy);
     const vcy = k.v[1] + (k.w[2] * cx - k.w[0] * cz);
     const vcz = k.v[2] + (k.w[0] * cy - k.w[1] * cx);
-    if (vcy < 0) {
+    const wantTilt = k.mode === 'shell_crush';
+    const wantBelly = k.mode === 'flip_belly_up' || k.mode === 'death_curl' || k.mode === 'bloat_burst';
+    const needsTip = (wantBelly && upY > -.86) || (wantTilt && upY > .52) || (!wantBelly && !wantTilt && upY > .28);
+    if (vcy < 0 && needsTip && vcy > -1.1 && k.v[1] > -1.1) {
+      // lying and tipping: the ground carries the weight but lets the body roll over its lower edge
+      // (soft flesh on the ground also soaks up any rocking, so it goes over once, heavily, and does not wobble)
+      if (k.v[1] < 0) k.v[1] = 0;
+      const fr = Math.exp(-9 * h), ar = Math.exp(-4.6 * h); k.v[0] *= fr; k.v[2] *= fr;
+      k.w[0] *= ar; k.w[1] *= ar; k.w[2] *= ar;
+    } else if (vcy < 0) {
       impactSpd = -vcy;
       _bRagIinv(k.R, k.Ii, -cz, 0, cx, _brB);
       const denom = 1 + (_brB[2] * cx - _brB[0] * cz);
-      const restit = -vcy > 1.35 ? (k.mode === 'flip_belly_up' ? .26 : k.mode === 'death_curl' ? .22 : .16) : 0;
+      // dead weight barely bounces
+      const restit = -vcy > 1.35 ? (k.mode === 'flip_belly_up' ? .16 : k.mode === 'death_curl' ? .13 : .07) : 0;
       const jn = -(1 + restit) * vcy / Math.max(.2, denom);
       k.v[1] += jn;
-      k.w[0] += _brB[0] * jn; k.w[1] += _brB[1] * jn; k.w[2] += _brB[2] * jn;
+      // a carcass landing on an edge does not spring back level the way a crate would
+      const ja = needsTip ? jn * .3 : jn;
+      k.w[0] += _brB[0] * ja; k.w[1] += _brB[1] * ja; k.w[2] += _brB[2] * ja;
 
       const vt_ = Math.hypot(vcx, vcz);
       if (vt_ > 1e-4) {
@@ -115691,14 +115835,13 @@ function _stepBeastRigid(k, h) {
       }
     }
 
-    const wantTilt = k.mode === 'shell_crush';
-    const wantBelly = k.mode === 'flip_belly_up' || k.mode === 'death_curl' || k.mode === 'bloat_burst';
-    const needsTip = (wantBelly && upY > -.50) || (wantTilt && upY > .52) || (!wantBelly && !wantTilt && upY > .28);
     if (needsTip) {
-      const tq = wantBelly ? 34 : 26;
-      k.w[0] += k.rollAx[0] * tq * h;
-      k.w[2] += k.rollAx[1] * tq * h;
-      if (upY > .72 && Math.hypot(k.w[0], k.w[2]) < 2.0) k.v[1] = Math.max(k.v[1], .32);
+      // The body goes over the way a weight topples: it starts slowly once it is down and gathers pace as it
+      // leans, instead of being spun over at a fixed rate.
+      const lean = 1 - upY, since = k.t - k.landT;
+      const tq = (wantBelly ? 40 : 32) * (.24 + 1.05 * lean) * (.25 + .75 * _bsm(since / .32)) * k.side * h;
+      // about the body's own long axis, wherever that now points
+      k.w[0] += k.R[6] * tq; k.w[1] += k.R[7] * tq; k.w[2] += k.R[8] * tq;
     } else {
       const tRel = Math.max(0, k.t - k.releaseT);
       const gd = Math.exp(-(tRel < .45 ? 3.2 : 6.8) * h);
@@ -115714,107 +115857,169 @@ function _stepBeastRigid(k, h) {
   return impactSpd;
 }
 
-// Gravity-driven spring-pendulum limb physics with strict anatomical clamps -> 100% solid, natural silhouettes!
-function _stepBeastLimbs(k, dt, slamNow) {
+/* Loose-joint physics. Each joint is a weighted bar hinged on its parent bone. What moves it:
+   - its own weight, measured in the frame of the bone it hangs from. That frame is itself being thrown about, so the
+     pull is gravity plus the acceleration of the hinge: in free fall a limb is weightless and trails, and when the
+     trunk stops dead on the ground the limb carries on and flops (follow-through);
+   - the trunk's change of spin, which a loose limb does not follow at once (it lags, then is dragged along);
+   - what tension is left in the muscles, draining to almost nothing in a third of a second;
+   - the ground under its tip, and the limits of a real joint.
+   Runs once a frame AFTER the skeleton is solved, on that frame's bone matrices, and sets the pose for the next. */
+function _stepBeastLimbs(k, dt, M, sink) {
   const h = Math.min(dt, .033);
   if (h <= 0) return;
-  _bR3MulTV(k.R, 0, -1, 0, _brA);
-  const gx = _brA[0], gy = _brA[1], gz = _brA[2];
-  const rig = k.mesh.rig, tRel = Math.max(0, k.t - k.releaseT), s = k.side;
-  const curlP = _bsm((tRel - .08) / .52);
+  const mesh = k.mesh, par = mesh.par, R = k.R, w = k.w, wp = k.wp;
+  const rig = mesh.rig, tRel = Math.max(0, k.t - k.releaseT), s = k.side;
+  const tone = Math.exp(-tRel * 8), curlP = _bsm((tRel - .18) / .7);
   const kickEnv = Math.exp(-Math.max(0, tRel - .15) * 2.2);
-  const legsMeta = (k.mesh.meta && k.mesh.meta.legs) || {};
+  const legsMeta = (mesh.meta && mesh.meta.legs) || null;
+  const invH = 1 / h, lp = 1 - Math.exp(-h * 40), floorY = .02, slackK = Math.exp(-tRel * 5);
+  const isSpider = k.st.kind === 'spider' || k.st.kind === 'drider';
+  const isCrush = k.mode === 'shell_crush' || k.mode === 'bloat_burst', isFlip = k.mode === 'flip_belly_up';
+  const fold = rig === 'flyer' && k.mode === 'wing_fold_drop' && !k.slammed;
+
+  // change of the trunk's spin this frame, and world up, both in trunk axes
+  _bR3MulTV(R, w[0] - wp[0], w[1] - wp[1], w[2] - wp[2], _brB);
+  const bwx = _brB[0], bwy = _brB[1], bwz = _brB[2];
+  wp[0] = w[0]; wp[1] = w[1]; wp[2] = w[2];
+  _bR3MulTV(R, 0, 1, 0, _brB);
+  const ubx = _brB[0], uby = _brB[1], ubz = _brB[2];
 
   for (let i = 0; i < k.limbs.length; i++) {
-    const L = k.limbs[i];
-    let tx = 0, ty = 0, tz = 0;
+    const L = k.limbs[i], bi = L.bi;
+    if (L.still) continue;
+    const W = _bWorld[bi], Wp = _bWorld[par[bi]];
 
+    // where the hinge is in the world, and how it is being accelerated (differences of its last three positions)
+    const ox = W[12], oy = W[13], oz = W[14];
+    const pwx = M[0] * ox + M[4] * oy + M[8] * oz + M[12];
+    const pwy = M[1] * ox + M[5] * oy + M[9] * oz + M[13] + sink;
+    const pwz = M[2] * ox + M[6] * oy + M[10] * oz + M[14];
+    let ax = 0, ay = 0, az = 0;
+    if (L.hist > 0) {
+      const vx = (pwx - L.px) * invH, vy = (pwy - L.py) * invH, vz = (pwz - L.pz) * invH;
+      if (L.hist > 1) {
+        ax = (vx - L.pvx) * invH; ay = (vy - L.pvy) * invH; az = (vz - L.pvz) * invH;
+        const a2 = ax * ax + ay * ay + az * az;
+        if (a2 > 4900) { const q = 70 / Math.sqrt(a2); ax *= q; ay *= q; az *= q; }
+      }
+      L.pvx = vx; L.pvy = vy; L.pvz = vz;
+    }
+    L.px = pwx; L.py = pwy; L.pz = pwz;
+    if (L.hist < 2) L.hist++;
+    L.ax += (ax - L.ax) * lp; L.ay += (ay - L.ay) * lp; L.az += (az - L.az) * lp;
+
+    // the pull the limb feels (gravity + hinge acceleration), turned into the parent bone's axes
+    _bR3MulTV(R, L.ax, 22 + L.ay, L.az, _brA);
+    const ex = Wp[0] * _brA[0] + Wp[1] * _brA[1] + Wp[2] * _brA[2];
+    const ey = Wp[4] * _brA[0] + Wp[5] * _brA[1] + Wp[6] * _brA[2];
+    const ez = Wp[8] * _brA[0] + Wp[9] * _brA[1] + Wp[10] * _brA[2];
+    const ux = Wp[0] * ubx + Wp[1] * uby + Wp[2] * ubz;
+    const uy = Wp[4] * ubx + Wp[5] * uby + Wp[6] * ubz;
+    const uz = Wp[8] * ubx + Wp[9] * uby + Wp[10] * ubz;
+
+    // the bone's direction for its joint angles (the rig turns a bone Ry * Rx * Rz), and how each angle moves it
+    const cX = Math.cos(L.rx), sX = Math.sin(L.rx), cY = Math.cos(L.ry), sY = Math.sin(L.ry), cZ = Math.cos(L.rz), sZ = Math.sin(L.rz);
+    const v2x = cZ * L.dx - sZ * L.dy, v2y = sZ * L.dx + cZ * L.dy, v2z = L.dz;
+    const v1y = cX * v2y - sX * v2z, v1z = sX * v2y + cX * v2z;
+    const v0x = cY * v2x + sY * v1z, v0z = -sY * v2x + cY * v1z;
+    const dXx = sY * v1y, dXy = -v1z, dXz = cY * v1y;                                  // turning about pitch
+    const dYx = v0z, dYz = -v0x;                                                       // turning about yaw
+    const dZx = -cY * v2y + sY * sX * v2x, dZy = cX * v2x, dZz = sY * v2y + cY * sX * v2x; // turning about roll
+
+    // what little the dead muscles still hold: a pose to drift to (tx, ty, tz) and how firmly (ks)
+    let tx = 0, ty = 0, tz = 0, ks = 1.2 + 26 * tone;
     if (rig === 'quad') {
-      if (L.bi === BEAST_QB.spine || L.bi === BEAST_QB.chest) { tx = gz * .14; tz = -gx * .16; }
-      else if (L.bi === BEAST_QB.neck || L.bi === BEAST_QB.head) { tx = gz * .26 + .10 * curlP; ty = s * .34 * curlP; tz = -gx * .22; }
-      else if (L.bi === BEAST_QB.jaw) { tx = .26 + .28 * curlP; }
-      else if (L.bi === BEAST_QB.fUpL || L.bi === BEAST_QB.fUpR) {
-        const sd = L.bi === BEAST_QB.fUpL ? 1 : -1;
-        // Upper (skyward) leg drapes down across lower leg under gravity; lower leg stays cleanly extended on dirt!
-        const isUpper = gx * sd < 0;
-        tx = (isUpper ? -.28 : -.42) * curlP + gz * .22;
-        tz = sd * (isUpper ? .10 : .22) - gx * .20;
-      } else if (L.bi === BEAST_QB.fLoL || L.bi === BEAST_QB.fLoR) {
-        tx = .62 * curlP + Math.sin(k.t * 14 + i) * kickEnv * .14;
-      } else if (L.bi === BEAST_QB.hThL || L.bi === BEAST_QB.hThR) {
-        const sd = L.bi === BEAST_QB.hThL ? 1 : -1;
-        tx = -.24 * curlP + gz * .20; tz = sd * .14 - gx * .18;
-      } else if (L.bi === BEAST_QB.hShL || L.bi === BEAST_QB.hShR) {
-        tx = .58 * curlP + Math.sin(k.t * 12 + i) * kickEnv * .12;
-      } else {
-        // Tail drapes naturally onto dirt
-        tx = .18 * curlP + gz * .22; ty = s * .38 * curlP - gx * .25;
+      if (bi === BEAST_QB.jaw) { tx = .30; ks += 5; }
+      else if (bi === BEAST_QB.fLoL || bi === BEAST_QB.fLoR || bi === BEAST_QB.hShL || bi === BEAST_QB.hShR) {
+        // a last nervous kick in the lower legs
+        tx = .18 * curlP + Math.sin(k.t * 13 + i) * kickEnv * .22; ks += 9 * kickEnv;
       }
     } else if (rig === 'flyer') {
-      const fold = k.mode === 'wing_fold_drop' && !k.slammed ? 1 : 0;
-      if (L.bi === BEAST_FB.spine) { tx = gz * .16; tz = -gx * .16; }
-      else if (L.bi === BEAST_FB.head) { tx = gz * .28; ty = s * .30 * curlP; }
-      else if (L.bi === BEAST_FB.jaw) { tx = .44; }
-      else if (L.bi === BEAST_FB.wInL)  { tx = fold ? .32 : gz * .18; ty = fold ? -.62 : -.18 * curlP; tz = fold ? -.55 : -.22 - gx * .18; }
-      else if (L.bi === BEAST_FB.wMidL) { ty = fold ? -.65 : -.25 * curlP; tz = fold ? -.60 : -.32 * curlP; }
-      else if (L.bi === BEAST_FB.wTipL) { tz = -.28 * curlP; }
-      else if (L.bi === BEAST_FB.wInR)  { tx = fold ? .32 : gz * .18; ty = fold ? .62 : .18 * curlP; tz = fold ? .55 : .22 - gx * .18; }
-      else if (L.bi === BEAST_FB.wMidR) { ty = fold ? .65 : .25 * curlP; tz = fold ? .60 : .32 * curlP; }
-      else if (L.bi === BEAST_FB.wTipR) { tz = .28 * curlP; }
-      else { tx = .32 + gz * .20; }
+      if (bi === BEAST_FB.jaw) { tx = .40; ks += 5; }
+      else if (fold) {
+        if (bi === BEAST_FB.wInL) { tx = .32; ty = -.62; tz = -.55; ks += 22; }
+        else if (bi === BEAST_FB.wMidL) { ty = -.65; tz = -.60; ks += 22; }
+        else if (bi === BEAST_FB.wInR) { tx = .32; ty = .62; tz = .55; ks += 22; }
+        else if (bi === BEAST_FB.wMidR) { ty = .65; tz = .60; ks += 22; }
+      }
     } else {
-      const isSpider = k.st.kind === 'spider' || k.st.kind === 'drider';
-      const isCrush = k.mode === 'shell_crush' || k.mode === 'bloat_burst';
-      const isFlip = k.mode === 'flip_belly_up';
-      const kick = isFlip ? Math.sin(k.t * 24 + i * 1.7) * kickEnv * .38 : Math.sin(k.t * 16 + i * 1.5) * kickEnv * .10;
-      if (L.bi === BEAST_CB.abdomen) { tx = .14 * curlP; }
-      else if (L.bi === BEAST_CB.head) { tx = isCrush ? .22 : .24 * curlP; ty = s * .18 * curlP; }
-      else if (L.bi === BEAST_CB.mandL) { ty = .28; }
-      else if (L.bi === BEAST_CB.mandR) { ty = -.28; }
-      else if (L.bi >= 6 && L.bi <= 21) {
-        const slot = Math.floor((L.bi - 6) / 4) + 1;
-        const off = (L.bi - 6) % 4, isL = off < 2, isFem = (off % 2) === 0, sd = isL ? 1 : -1;
-        const lInfo = legsMeta[String(slot)];
+      if (bi === BEAST_CB.mandL) { ty = .28; ks += 6; }
+      else if (bi === BEAST_CB.mandR) { ty = -.28; ks += 6; }
+      else if (bi >= 6 && bi <= 21) {
+        const slot = ((bi - 6) >> 2) + 1, off = (bi - 6) & 3, isFem = (off & 1) === 0, sd = off < 2 ? 1 : -1;
+        const lInfo = legsMeta ? legsMeta[slot] : null;
         const ang = lInfo && lInfo.ang != null ? lInfo.ang : (slot === 1 ? .55 : slot === 4 ? -.65 : 0);
-        const ca = Math.cos(ang), sa = Math.sin(ang);
         let pAng;
-        if (isCrush) {
-          pAng = isFem ? (.38 * curlP) : (.28 * curlP);
-        } else if (isFlip) {
-          // Overturned beetle: legs kick upward in the air, then settle half-curled!
-          pAng = isFem ? (.25 * curlP + kick) : (-.65 * curlP - kick * .75);
+        if (isCrush) { pAng = isFem ? .38 * curlP : .28 * curlP; ks += 4 * curlP; }
+        else if (isFlip) {
+          // overturned beetle: the legs kick at the air, then stop half-curled
+          const kick = Math.sin(k.t * 24 + i * 1.7) * kickEnv * .38;
+          pAng = isFem ? .25 * curlP + kick : -.65 * curlP - kick * .75; ks += 5 * curlP + 16 * kickEnv;
         } else {
-          // Spider / flank-collapse hydraulic leg curl in each leg's true anatomical vertical plane!
-          const ck = isSpider ? 1.0 : .78;
-          pAng = isFem ? (.48 * curlP * ck + kick) : (-1.05 * curlP * ck - kick * .5);
+          // a dead spider's legs draw in under it as the pressure in them goes
+          const ck = isSpider ? 1.0 : .78, kick = Math.sin(k.t * 16 + i * 1.5) * kickEnv * .10;
+          pAng = isFem ? .48 * curlP * ck + kick : -1.05 * curlP * ck - kick * .5; ks += (isSpider ? 11 : 6) * curlP + 6 * kickEnv;
         }
-        tx = -sa * pAng;
-        tz = sd * ca * pAng;
+        tx = -Math.sin(ang) * pAng; tz = sd * Math.cos(ang) * pAng;
       }
     }
 
-    if (slamNow > 0) {
-      const imp = slamNow * 2.4;
-      L.vrx += R_(-imp, imp); L.vry += R_(-imp * .5, imp * .5); L.vrz += R_(-imp * .6, imp * .6);
-    }
-    L.vrx += ((tx - L.rx) * L.stiff - L.vrx * L.damp) * h;
-    L.vry += ((ty - L.ry) * L.stiff - L.vry * L.damp) * h;
-    L.vrz += ((tz - L.rz) * L.stiff - L.vrz * L.damp) * h;
-    L.rx += L.vrx * h; L.ry += L.vry * h; L.rz += L.vrz * h;
+    // joint limits: a firm cushion past the limit rather than a wall it bounces off
+    // (a live pose may start outside them: that slack is taken up over the first moments, not snapped away)
+    const lm = L.lim, sl = L.slack > 0 ? L.slack * slackK : 0;
+    let qx = 0, qy = 0, qz = 0, past = 0;
+    if (L.rx < lm[0] - sl) { qx = (lm[0] - sl - L.rx) * 500; past = 1; } else if (L.rx > lm[1] + sl) { qx = (lm[1] + sl - L.rx) * 500; past = 1; }
+    if (L.ry < lm[2] - sl) { qy = (lm[2] - sl - L.ry) * 500; past = 1; } else if (L.ry > lm[3] + sl) { qy = (lm[3] + sl - L.ry) * 500; past = 1; }
+    if (L.rz < lm[4] - sl) { qz = (lm[4] - sl - L.rz) * 500; past = 1; } else if (L.rz > lm[5] + sl) { qz = (lm[5] + sl - L.rz) * 500; past = 1; }
 
-    // Hard anatomical joint clamps -> ZERO inside-out limbs, ZERO flabby distortion!
-    const lm = L.lim;
-    if (L.rx < lm[0]) { L.rx = lm[0]; L.vrx *= -.2; } else if (L.rx > lm[1]) { L.rx = lm[1]; L.vrx *= -.2; }
-    if (L.ry < lm[2]) { L.ry = lm[2]; L.vry *= -.2; } else if (L.ry > lm[3]) { L.ry = lm[3]; L.vry *= -.2; }
-    if (L.rz < lm[4]) { L.rz = lm[4]; L.vrz *= -.2; } else if (L.rz > lm[5]) { L.rz = lm[5]; L.vrz *= -.2; }
+    const gk = L.gk, lag = L.gnd ? L.lag * .35 : L.lag;
+    const dmp = 2 * (L.gnd ? 1.0 : .42) * Math.sqrt(gk * 22 + ks) + past * 14, den = 1 / (1 + dmp * h);
+    // the trunk's change of spin, seen from the parent bone: the limb keeps its own spin for a moment
+    const lwx = (Wp[0] * bwx + Wp[1] * bwy + Wp[2] * bwz) * lag;
+    const lwy = (Wp[4] * bwx + Wp[5] * bwy + Wp[6] * bwz) * lag;
+    const lwz = (Wp[8] * bwx + Wp[9] * bwy + Wp[10] * bwz) * lag;
+    let vx = (L.vrx - lwx + (-gk * (ex * dXx + ey * dXy + ez * dXz) + ks * (tx - L.rx) + qx) * h) * den;
+    let vy = (L.vry - lwy + (-gk * (ex * dYx + ez * dYz) + ks * (ty - L.ry) + qy) * h) * den;
+    let vz = (L.vrz - lwz + (-gk * (ex * dZx + ey * dZy + ez * dZz) + ks * (tz - L.rz) + qz) * h) * den;
+    if (vx > 14) vx = 14; else if (vx < -14) vx = -14;
+    if (vy > 14) vy = 14; else if (vy < -14) vy = -14;
+    if (vz > 14) vz = 14; else if (vz < -14) vz = -14;
+    let dx = vx * h, dy = vy * h, dz = vz * h;
 
-    bSetR(L.bi, L.rx, L.ry, L.rz);
+    // the ground: a tip that would end up under it is turned back up by the shortest way and stops falling
+    const gUx = ux * dXx + uy * dXy + uz * dXz, gUy = ux * dYx + uz * dYz, gUz = ux * dZx + uy * dZy + uz * dZz;
+    const tmx = W[0] * L.lx + W[4] * L.ly + W[8] * L.lz + ox, tmy = W[1] * L.lx + W[5] * L.ly + W[9] * L.lz + oy, tmz = W[2] * L.lx + W[6] * L.ly + W[10] * L.lz + oz;
+    const tip0 = M[1] * tmx + M[5] * tmy + M[9] * tmz + M[13] + sink, fl = floorY + L.rad;
+    const tipY = tip0 + L.lenW * (gUx * dx + gUy * dy + gUz * dz) - L.lift;
+    // a tip this joint has not been able to clear (it points straight down, or is at its limit) is its parent's to lift
+    if (L.pi >= 0) { const P = k.limbs[L.pi]; if (tip0 < fl - .006) P.lift = Math.min(P.lift + (fl - tip0) * .5, P.lenW); else if (tip0 > fl + .02) P.lift *= .94; }
+    const g2 = gUx * gUx + gUy * gUy + gUz * gUz;
+    if (tipY < fl && g2 > 1e-4) {
+      let lam = (fl - tipY) / (L.lenW * g2);
+      const cap = .45 / Math.sqrt(g2); if (lam > cap) lam = cap;
+      dx += lam * gUx; dy += lam * gUy; dz += lam * gUz;
+      const vd = (vx * gUx + vy * gUy + vz * gUz) / g2;
+      if (vd < 0) { vx -= vd * gUx; vy -= vd * gUy; vz -= vd * gUz; }
+      const fr = Math.exp(-10 * h); vx *= fr; vy *= fr; vz *= fr;
+      L.gnd = true;
+    } else if (tipY > fl + .03) L.gnd = false;
+
+    L.rx += dx; L.ry += dy; L.rz += dz;
+    L.vrx = vx; L.vry = vy; L.vrz = vz;
+    // nothing bends further than this, whatever is pushing it
+    const hm = .15 + sl;
+    if (L.rx < lm[0] - hm) { L.rx = lm[0] - hm; if (L.vrx < 0) L.vrx = 0; } else if (L.rx > lm[1] + hm) { L.rx = lm[1] + hm; if (L.vrx > 0) L.vrx = 0; }
+    if (L.ry < lm[2] - hm) { L.ry = lm[2] - hm; if (L.vry < 0) L.vry = 0; } else if (L.ry > lm[3] + hm) { L.ry = lm[3] + hm; if (L.vry > 0) L.vry = 0; }
+    if (L.rz < lm[4] - hm) { L.rz = lm[4] - hm; if (L.vrz < 0) L.vrz = 0; } else if (L.rz > lm[5] + hm) { L.rz = lm[5] + hm; if (L.vrz > 0) L.vrz = 0; }
+    // a limb that has come to rest on a body that has come to rest costs nothing more
+    if (k.sleep && tRel > 1.2 && vx * vx + vy * vy + vz * vz < .0016) { L.still = true; L.vrx = L.vry = L.vrz = 0; }
   }
 }
 
+// Windup poses are laid over the held last live pose (the caller sets that first).
 function _poseBeastWindup(k, u) {
   const rig = k.mesh.rig, s = k.side;
-  clearBeastPose();
   if (k.mode === 'heavy_stagger' && rig === 'quad') {
     const p1 = clamp(u * 1.4, 0, 1);
     bSetO(BEAST_QB.pelvis, 0, -.05 * u, 0);
@@ -115841,6 +116046,10 @@ function _poseBeastWindup(k, u) {
   }
 }
 
+function _bT4(t, r, g, b, a) { t[0] = r; t[1] = g; t[2] = b; t[3] = a; }
+// particle roll without building the particle first (rpart would allocate its argument every frame)
+const _bChance = perSec => typeof VLIVE !== 'undefined' && VLIVE && G.parts.length < 400 * gfxParts() && Math.random() < perSec * VDT;
+
 function drawBeastCorpse(k, dt) {
   if (k.t > k.dur) return false;
 
@@ -115850,21 +116059,27 @@ function drawBeastCorpse(k, dt) {
   const sk = k.dur * .78;
   const su = clamp((k.t - sk) / Math.max(.01, k.dur - sk), 0, 1);
   const sink = su * su * (k.sc * .46 + .10);
-  const sc = k.sc;
+  const sc = k.sc, limbs = k.limbs;
+
+  // every loose joint holds the pose it has reached (at first: the last live pose, so death starts without a snap)
+  for (let i = 0; i < limbs.length; i++) { const L = limbs[i]; bSetR(L.bi, L.rx, L.ry, L.rz); }
 
   if (inWindup) {
     _poseBeastWindup(k, _beOut(k.t / Math.max(.05, k.releaseT)));
     if (k.mode === 'zap') slamNow = .28;
     else if (k.mode === 'bloat_burst') slamNow = .25;
+    // the joints take over from wherever the windup has put them
+    for (let i = 0; i < limbs.length; i++) { const L = limbs[i], r = _bRot[L.bi]; L.rx = r[0]; L.ry = r[1]; L.rz = r[2]; L.hist = 0; }
   } else {
     if (!k.released) {
       k.released = true;
       if (k.mode === 'bloat_burst') slamNow = 1.6;
     }
     if (dt > 0) {
-      // 120 Hz substeps for rock-solid rigid-body road bounce, friction skid & roll!
+      // 120 Hz substeps for the trunk: road bounce, friction skid and roll
       const nSub = Math.min(6, Math.max(1, Math.ceil(dt * 120))), hd = Math.min(dt, .05) / nSub;
       let peakImp = 0;
+      _bRoadRefresh(k);
       for (let s = 0; s < nSub; s++) {
         const imp = _stepBeastRigid(k, hd);
         if (imp > peakImp) peakImp = imp;
@@ -115892,16 +116107,16 @@ function drawBeastCorpse(k, dt) {
         }
       }
     }
-    _stepBeastLimbs(k, dt, slamNow);
   }
 
   // Subtle impact shudder ONLY (zero flabby dead-muscle squishing!)
   if (k.st.musc > 0) {
-    stepBeastPhys(k.phys, dt, {
-      rig: k.mesh.rig, ph: k.ph, speed: 0, yaw: k.yaw, hit: 0, relHit: 0, cast: 0, lunge: 0,
-      musc: k.st.musc * .35, sac: k.st.sac || 1, weight: k.st.weight || 1,
-      dead: true, slam: slamNow * .45, flex1: 0, flex2: 0, flexH1: 0, flexH2: 0,
-    });
+    const o = _bPhysOpts;
+    o.rig = k.mesh.rig; o.ph = k.ph; o.speed = 0; o.yaw = k.yaw; o.hit = 0; o.relHit = 0; o.cast = 0; o.lunge = 0;
+    o.musc = k.st.musc * .35; o.sac = k.st.sac || 1; o.weight = k.st.weight || 1;
+    o.dead = true; o.slam = slamNow * .45; o.flex1 = 0; o.flex2 = 0; o.flexH1 = 0; o.flexH2 = 0;
+    o.strikeA = o.strikeB = o.strikeC = o.strikeD = false; o.downThrust = 0; o.creep = null;
+    stepBeastPhys(k.phys, dt, o);
     applyBeastMusclePose(k.mesh.rig, k.phys, k.st, true);
   }
 
@@ -115916,36 +116131,40 @@ function drawBeastCorpse(k, dt) {
     _m[4] = R[3] * sc; _m[5] = R[4] * sc; _m[6] = R[5] * sc; _m[7] = 0;
     _m[8] = R[6] * sc; _m[9] = R[7] * sc; _m[10] = R[8] * sc; _m[11] = 0;
     _m[12] = k.p[0] - _brA[0]; _m[13] = k.p[1] - _brA[1] - sink; _m[14] = k.p[2] - _brA[2]; _m[15] = 1;
+    // the loose joints move on from this frame's solved skeleton (a frozen body stays as it froze)
+    if (dt > 0 && k.fx !== 'shatter') _stepBeastLimbs(k, dt, _m, sink);
   }
 
-  const shadow = k.t < sk;
   const f = clamp(1 - k.t / .14, 0, 1), dk = k.t > sk ? 1 - .38 * Math.min(1, (k.t - sk) / .45) : 1;
-  let tint = k.gilded ? [1.45, 1.15, .48, .35] : [(.78 + .25 * f) * dk, (.74 + .22 * f) * dk, (.70 + .20 * f) * dk, .16 * f];
-  if (!k.gilded) {
+  const tint = k.tint, px = k.p[0], pz = k.p[2], ph = Math.max(.06, k.p[1]);
+  if (k.gilded) _bT4(tint, 1.45, 1.15, .48, .35);
+  else {
+    _bT4(tint, (.78 + .25 * f) * dk, (.74 + .22 * f) * dk, (.70 + .20 * f) * dk, .16 * f);
     if (k.fx === 'shatter') {
-      tint = [.72 * dk, 1.05 * dk, 1.42 * dk, .20 + .12 * f];
-      if (k.t < .65) rpart(14, { k: 'spark', x: k.p[0] + R_(-.2, .2), z: k.p[2] + R_(-.2, .2), h: Math.max(.06, k.p[1]), vx: R_(-.6, .6), vz: R_(-.6, .6), vh: R_(.2, .8), drag: 2.5, life: .4, max: .4, size: .05, col: '#c8f0ff' });
+      _bT4(tint, .72 * dk, 1.05 * dk, 1.42 * dk, .20 + .12 * f);
+      if (k.t < .65 && _bChance(14)) part({ k: 'spark', x: px + R_(-.2, .2), z: pz + R_(-.2, .2), h: ph, vx: R_(-.6, .6), vz: R_(-.6, .6), vh: R_(.2, .8), drag: 2.5, life: .4, max: .4, size: .05, col: '#c8f0ff' });
     } else if (k.fx === 'dissolve') {
-      tint = [.88 * dk, .66 * dk, 1.25 * dk, .18 + .15 * f];
-      if (k.t < 1.2) rpart(16 * (1 - su), { k: 'wisp', x: k.p[0] + R_(-.22, .22), z: k.p[2] + R_(-.22, .22), h: Math.max(.06, k.p[1]) + R_(0, .2), vh: R_(.4, .9), drag: 1.4, life: .45, max: .45, size: R_(.04, .08), col: '#c890ff' });
+      _bT4(tint, .88 * dk, .66 * dk, 1.25 * dk, .18 + .15 * f);
+      if (k.t < 1.2 && _bChance(16 * (1 - su))) part({ k: 'wisp', x: px + R_(-.22, .22), z: pz + R_(-.22, .22), h: ph + R_(0, .2), vh: R_(.4, .9), drag: 1.4, life: .45, max: .45, size: R_(.04, .08), col: '#c890ff' });
     } else if (k.fx === 'ascend') {
-      tint = [1.18 * dk, 1.10 * dk, .82 * dk, .20 + .15 * f];
-      if (k.t < 1.1) rpart(14 * (1 - su), { k: 'spark', x: k.p[0] + R_(-.2, .2), z: k.p[2] + R_(-.2, .2), h: Math.max(.06, k.p[1]) + R_(0, .25), vh: R_(.5, 1.1), life: .42, max: .42, size: .05, col: '#ffe88a' });
+      _bT4(tint, 1.18 * dk, 1.10 * dk, .82 * dk, .20 + .15 * f);
+      if (k.t < 1.1 && _bChance(14 * (1 - su))) part({ k: 'spark', x: px + R_(-.2, .2), z: pz + R_(-.2, .2), h: ph + R_(0, .25), vh: R_(.5, 1.1), life: .42, max: .42, size: .05, col: '#ffe88a' });
     } else if (k.fx === 'melt') {
-      tint = [.58 * dk, .95 * dk, .44 * dk, .12 + .12 * f];
-      if (k.t < 1.2) rpart(10 * (1 - su), { k: 'bubble', x: k.p[0] + R_(-.2, .2), z: k.p[2] + R_(-.2, .2), h: .06, vh: R_(.2, .45), life: .38, max: .38, size: R_(.04, .07), col: '#9be05a' });
+      _bT4(tint, .58 * dk, .95 * dk, .44 * dk, .12 + .12 * f);
+      if (k.t < 1.2 && _bChance(10 * (1 - su))) part({ k: 'bubble', x: px + R_(-.2, .2), z: pz + R_(-.2, .2), h: .06, vh: R_(.2, .45), life: .38, max: .38, size: R_(.04, .07), col: '#9be05a' });
     } else if (k.fx === 'burn') {
-      const g = clamp(1 - k.t / .75, 0, 1); tint = [.26 + .40 * f, .15 + .26 * f, .10 + .18 * f, .10 + .35 * g];
-      if (su > 0 && !k.ash) { k.ash = true; for (let q = 0; q < 6; q++) part({ k: 'smoke', x: k.p[0] + R_(-.2, .2), z: k.p[2] + R_(-.2, .2), h: .1, vh: R_(.3, .7), drag: 2, life: .5, max: .5, size: R_(.12, .2), col: '#3a302a' }); }
-      rpart(14 * (1 - su), { k: 'ember', x: k.p[0] + R_(-.15, .15), z: k.p[2] + R_(-.15, .15), h: Math.max(.05, k.p[1]), vh: R_(.35, .85), life: .45, max: .45, size: .05, col: '#ff8a2a' });
+      const g = clamp(1 - k.t / .75, 0, 1); _bT4(tint, .26 + .40 * f, .15 + .26 * f, .10 + .18 * f, .10 + .35 * g);
+      if (su > 0 && !k.ash) { k.ash = true; for (let q = 0; q < 6; q++) part({ k: 'smoke', x: px + R_(-.2, .2), z: pz + R_(-.2, .2), h: .1, vh: R_(.3, .7), drag: 2, life: .5, max: .5, size: R_(.12, .2), col: '#3a302a' }); }
+      if (_bChance(14 * (1 - su))) part({ k: 'ember', x: px + R_(-.15, .15), z: pz + R_(-.15, .15), h: Math.max(.05, k.p[1]), vh: R_(.35, .85), life: .45, max: .45, size: .05, col: '#ff8a2a' });
     } else if (k.fx === 'zap') {
-      tint = k.t < .32 ? ((k.t * 28 | 0) & 1 ? [.85, .98, 1.45, .38] : [.35, .36, .42, 0]) : [.55 * dk, .56 * dk, .64 * dk, 0];
-      if (k.t < .40) rpart(24, { k: 'spark', x: k.p[0] + R_(-.15, .15), z: k.p[2] + R_(-.15, .15), h: Math.max(.08, k.p[1]) + R_(0, .25), vx: R_(-.8, .8), vz: R_(-.8, .8), vh: R_(0, .8), drag: 3, life: .18, max: .18, size: .05, col: '#d8ecff' });
+      if (k.t < .32) { if ((k.t * 28 | 0) & 1) _bT4(tint, .85, .98, 1.45, .38); else _bT4(tint, .35, .36, .42, 0); } else _bT4(tint, .55 * dk, .56 * dk, .64 * dk, 0);
+      if (k.t < .40 && _bChance(24)) part({ k: 'spark', x: px + R_(-.15, .15), z: pz + R_(-.15, .15), h: Math.max(.08, k.p[1]) + R_(0, .25), vx: R_(-.8, .8), vz: R_(-.8, .8), vh: R_(0, .8), drag: 3, life: .18, max: .18, size: .05, col: '#d8ecff' });
     }
   }
   if (k.gilded && k.t < 1.4) QADD.bill(RD, k.p[0], Math.max(.1, k.p[1]) + .2, k.p[2], .7, .7, [1, .8, .3, .3 * (1 - k.t / 1.4)], 1, 0);
 
-  const bit = item(k.mesh, _m, { tint, shadow });
+  k.io.shadow = k.t < sk;
+  const bit = item(k.mesh, _m, k.io);
   bit.bones = itemBones(bit, _bBonesScratch);
   return true;
 }
@@ -170214,6 +170433,2321 @@ const WL2 = (() => {
     }
   });
   return { S, CL, load, hot, ctl, draw, ready, reg, anchors, get R() { return R; }, get mesh() { return MESH_; }, get marks() { return MK; } };
+})();
+
+/* The Runecarvers (wb_runecarver) on the owner's sculpted Tripo 8K model + hinged Grimoire (src/model_rc2.js).
+   35-bone rig (robe hem panels, spine, arms, stylus-cast hand, floating hinged Grimoire), 6 clips baked at 30 fps:
+     idle, ready, flick (Rune Flick basic attack), etch (Etch), detonate (Detonate), scribe (Scribe the Road).
+   ON by default in place of the code-built Runecarver; ?rc=old falls back to the code-built body.
+   Exposes live world-space anchors every frame: RC2.anchors(t) -> { stylus, tome, clip, s }.
+   Lazy-loaded in force:wardbound via assetReady('model_rc2', ...). */
+const RC2 = (() => {
+  const U = 'wb_runecarver';
+  const NAMES = ['idle', 'ready', 'flick', 'etch', 'detonate', 'scribe'];
+  const MV = { wb_etch: 'etch', wb_detonate: 'detonate', wb_scribe: 'scribe' };
+  const BASE_H = 0.05;
+  const S = { on: true, err: null, hooked: false };
+  try { S.on = !/[?&]rc=old\b/.test(location.search); } catch (e) {}
+
+  let D = null, R = null, MESH_ = null, img = null, NB = 0;
+  let H = null, PAR = null, HIPS = 0, BOOK = -1, HEADY = 0.855, MK = null, BI = null;
+  const CL = {};
+  const b64 = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u.buffer; };
+  const newPose = () => ({ q: new Float32Array(NB * 4), t: new Float32Array(3), bt: new Float32Array(3) });
+
+  function sample(c, sec, P) {
+    const n = c.n; let u = sec * 30, i0, i1, f;
+    if (c.loop) { u = ((u % n) + n) % n; i0 = Math.floor(u); f = u - i0; i0 %= n; i1 = (i0 + 1) % n; }
+    else { u = Math.max(0, Math.min(n - 1, u)); i0 = Math.min(n - 2, Math.floor(u)); f = u - i0; i1 = i0 + 1; }
+    const a = i0 * NB * 4, b = i1 * NB * 4, q = c.q, o = P.q;
+    for (let k = 0; k < NB * 4; k += 4) {
+      const ax = q[a + k], ay = q[a + k + 1], az = q[a + k + 2], aw = q[a + k + 3];
+      let bx = q[b + k], by = q[b + k + 1], bz = q[b + k + 2], bw = q[b + k + 3];
+      if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
+      const x = ax + (bx - ax) * f, y = ay + (by - ay) * f, z = az + (bz - az) * f, w = aw + (bw - aw) * f;
+      const l = 1 / (Math.hypot(x, y, z, w) || 1);
+      o[k] = x * l; o[k + 1] = y * l; o[k + 2] = z * l; o[k + 3] = w * l;
+    }
+    for (let k = 0; k < 3; k++) {
+      P.t[k] = c.t[i0 * 3 + k] + (c.t[i1 * 3 + k] - c.t[i0 * 3 + k]) * f;
+      P.bt[k] = c.bt ? (c.bt[i0 * 3 + k] + (c.bt[i1 * 3 + k] - c.bt[i0 * 3 + k]) * f) : 0;
+    }
+    return P;
+  }
+
+  function follow(A, B, w) {
+    const a = A.q, b = B.q;
+    for (let k = 0; k < NB * 4; k += 4) {
+      const ax = a[k], ay = a[k + 1], az = a[k + 2], aw = a[k + 3];
+      let bx = b[k], by = b[k + 1], bz = b[k + 2], bw = b[k + 3];
+      if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
+      const x = ax + (bx - ax) * w, y = ay + (by - ay) * w, z = az + (bz - az) * w, q = aw + (bw - aw) * w;
+      const l = 1 / (Math.hypot(x, y, z, q) || 1);
+      a[k] = x * l; a[k + 1] = y * l; a[k + 2] = z * l; a[k + 3] = q * l;
+    }
+    for (let k = 0; k < 3; k++) {
+      A.t[k] += (B.t[k] - A.t[k]) * w;
+      A.bt[k] += (B.bt[k] - A.bt[k]) * w;
+    }
+  }
+
+  const _W = new Float32Array(40 * 9), _O = new Float32Array(40 * 3);
+  function toBones(P, out) {
+    const q = P.q;
+    for (let b = 0; b < NB; b++) {
+      const k = b * 4, x = q[k], y = q[k + 1], z = q[k + 2], w = q[k + 3];
+      const r00 = 1 - 2 * (y * y + z * z), r01 = 2 * (x * y - z * w), r02 = 2 * (x * z + y * w);
+      const r10 = 2 * (x * y + z * w), r11 = 1 - 2 * (x * x + z * z), r12 = 2 * (y * z - x * w);
+      const r20 = 2 * (x * z - y * w), r21 = 2 * (y * z + x * w), r22 = 1 - 2 * (x * x + y * y);
+      const p = PAR[b], o = b * 9, h0 = H[b * 3], h1 = H[b * 3 + 1], h2 = H[b * 3 + 2];
+      let j0 = h0, j1 = h1, j2 = h2;
+      if (b === HIPS) { j0 += P.t[0]; j1 += P.t[1]; j2 += P.t[2]; }
+      if (b === BOOK) { j0 += P.bt[0]; j1 += P.bt[1]; j2 += P.bt[2]; }
+      if (p < 0) {
+        _W[o] = r00; _W[o + 1] = r01; _W[o + 2] = r02;
+        _W[o + 3] = r10; _W[o + 4] = r11; _W[o + 5] = r12;
+        _W[o + 6] = r20; _W[o + 7] = r21; _W[o + 8] = r22;
+      } else {
+        const m = p * 9;
+        const a00 = _W[m], a01 = _W[m + 1], a02 = _W[m + 2];
+        const a10 = _W[m + 3], a11 = _W[m + 4], a12 = _W[m + 5];
+        const a20 = _W[m + 6], a21 = _W[m + 7], a22 = _W[m + 8];
+        _W[o] = a00 * r00 + a01 * r10 + a02 * r20; _W[o + 1] = a00 * r01 + a01 * r11 + a02 * r21; _W[o + 2] = a00 * r02 + a01 * r12 + a02 * r22;
+        _W[o + 3] = a10 * r00 + a11 * r10 + a12 * r20; _W[o + 4] = a10 * r01 + a11 * r11 + a12 * r21; _W[o + 5] = a10 * r02 + a11 * r12 + a12 * r22;
+        _W[o + 6] = a20 * r00 + a21 * r10 + a22 * r20; _W[o + 7] = a20 * r01 + a21 * r11 + a22 * r21; _W[o + 8] = a20 * r02 + a21 * r12 + a22 * r22;
+        const x0 = j0, x1 = j1, x2 = j2;
+        j0 = a00 * x0 + a01 * x1 + a02 * x2 + _O[p * 3];
+        j1 = a10 * x0 + a11 * x1 + a12 * x2 + _O[p * 3 + 1];
+        j2 = a20 * x0 + a21 * x1 + a22 * x2 + _O[p * 3 + 2];
+      }
+      const o0 = j0 - (_W[o] * h0 + _W[o + 1] * h1 + _W[o + 2] * h2);
+      const o1 = j1 - (_W[o + 3] * h0 + _W[o + 4] * h1 + _W[o + 5] * h2);
+      const o2 = j2 - (_W[o + 6] * h0 + _W[o + 7] * h1 + _W[o + 8] * h2);
+      _O[b * 3] = o0; _O[b * 3 + 1] = o1; _O[b * 3 + 2] = o2;
+      const g = b * 12;
+      out[g] = _W[o]; out[g + 1] = _W[o + 3]; out[g + 2] = _W[o + 6]; out[g + 3] = o0;
+      out[g + 4] = _W[o + 1]; out[g + 5] = _W[o + 4]; out[g + 6] = _W[o + 7]; out[g + 7] = o1;
+      out[g + 8] = _W[o + 2]; out[g + 9] = _W[o + 5]; out[g + 10] = _W[o + 8]; out[g + 11] = o2;
+    }
+    return out;
+  }
+
+  const at = (O, b, m) => {
+    const o = b * 12;
+    return [
+      O[o] * m[0] + O[o + 4] * m[1] + O[o + 8] * m[2] + O[o + 3],
+      O[o + 1] * m[0] + O[o + 5] * m[1] + O[o + 9] * m[2] + O[o + 7],
+      O[o + 2] * m[0] + O[o + 6] * m[1] + O[o + 10] * m[2] + O[o + 11]
+    ];
+  };
+
+  function load(data) {
+    if (!data || typeof MOBRIG === 'undefined') return false;
+    const R_ = MOBRIG.decode(data, 'rc2', ['body']), nb = R_.bones.length;
+    if (nb > (typeof SKIN_MAX !== 'undefined' ? SKIN_MAX : 40)) throw new Error('rc2: too many bones');
+    const bi = {};
+    for (const nm of ['hips', 'head', 'fingR', 'handL', 'book']) {
+      if (R_.bix[nm] == null) throw new Error('rc2: no ' + nm);
+      bi[nm] = R_.bix[nm];
+    }
+    const cl = {};
+    for (const nm of NAMES) {
+      const c = data.clips && data.clips[nm]; if (!c) throw new Error('rc2: no clip ' + nm);
+      const q16 = new Int16Array(b64(c.q)), q = new Float32Array(q16.length);
+      const t = new Float32Array(b64(c.t));
+      const bt = c.bt ? new Float32Array(b64(c.bt)) : null;
+      for (let i = 0; i < q16.length; i++) q[i] = q16[i] / 32767;
+      cl[nm] = Object.assign({}, c, { q, t, bt, len: (c.n - (c.loop ? 0 : 1)) / 30 });
+    }
+    D = data; R = R_; NB = nb; MK = data.marks; BI = bi; Object.assign(CL, cl);
+    H = new Float32Array(NB * 3); PAR = new Int8Array(NB);
+    HIPS = bi.hips; BOOK = bi.book; HEADY = R.bones[bi.head].h[1];
+    R.bones.forEach((b, i) => { H[i * 3] = b.h[0]; H[i * 3 + 1] = b.h[1]; H[i * 3 + 2] = b.h[2]; PAR[i] = b.p; });
+    const idx = R.groups.body.idx, nc = idx.length;
+    const uv = new Float32Array(nc * 2), bone = new Float32Array(nc * 2), bw = new Float32Array(nc);
+    const col = new Float32Array(nc * 3).fill(1), ext = new Float32Array(nc * 2);
+    const m = { pos: new Float32Array(nc * 3), nor: new Float32Array(nc * 3), col, ext, uv, bone, bw, count: nc, min: [-0.8, -0.02, -0.8], max: [0.8, 1.35, 0.9], gl: new Map(), _um: 1 };
+    const q16 = new Uint16Array(b64(D.groups.body.uv));
+    for (let i = 0; i < q16.length; i++) uv[i] = q16[i] / 65535;
+    MOBRIG.fill(m, idx, R.P, R.N, 0);
+    for (let k = 0; k < nc; k++) {
+      const v = idx[k];
+      bone[k * 2] = R.bi[v * 2]; bone[k * 2 + 1] = R.bi[v * 2 + 1]; bw[k] = R.W[v];
+    }
+    if (typeof Image !== 'undefined') {
+      img = new Image(); img.decoding = 'async'; img.src = D.tex; m.tex = img;
+    }
+    MESH_ = m;
+    return true;
+  }
+
+  const ready = () => !!(MESH_ && img && img.complete && img.naturalWidth);
+
+  function ctl(t, live) {
+    if (!live) return { c: 'idle', s: 0, rate: 0 };
+    const now = G.time, A = t.ab, ph = now + (t.anim || 0) * 3;
+    if (A && A.last && A.lastAt != null && now >= A.lastAt && MV[A.last]) {
+      const u = now - A.lastAt, cNm = MV[A.last], c0 = CL[cNm];
+      if (c0 && u < c0.len) return { c: cNm, s: u, rate: 36 };
+    }
+    const hitS = 0.21;
+    const sh = t.shotT == null ? 9 : t.shotT;
+    if (sh >= 0 && sh < CL.flick.len - hitS) return { c: 'flick', s: hitS + sh, rate: 55 };
+    const wind = t.windup || 0;
+    if (wind > 0) return { c: 'flick', s: hitS * Math.min(1, wind), rate: 55 };
+    if (G.phase === 'wave' && t.tg && !t.tg.dead) return { c: 'ready', s: ph, rate: 10 };
+    return { c: 'idle', s: ph, rate: 6 };
+  }
+
+  let PT = null, OUT = null;
+  const _a = new Float32Array(16), _b = new Float32Array(16), _c = new Float32Array(16);
+
+  function draw(t, tier, sx, sy, sz, wob, opts) {
+    if (!ready()) return false;
+    if (typeof RD !== 'undefined' && RD) RD.sty = NEWMODELS === 2 ? 0 : 1;
+    if (typeof IR !== 'undefined' && IR) IR.sty = NEWMODELS === 2 ? 0 : 1;
+    const icon = typeof inIcon !== 'undefined' && inIcon;
+    const live = typeof G !== 'undefined' && G && G.time != null && !icon;
+    const K = typeof UNIT_K === 'function' ? UNIT_K(U) : 1;
+    const tr = Math.min(5, tier | 0);
+    const yaw = t.ang == null ? 0 : t.ang;
+    const P = ctl(t, live);
+
+    const bm = typeof wbBase === 'function' && !(typeof MESH_NOBASE !== 'undefined' && MESH_NOBASE)
+      ? dynMesh('rc2_base', g => withPal(U, () => unitGeo(g).with(T(0, 0, 0, 0, 0, 0, K), () => wbBase(g, 0.34)))) : null;
+    M4.trs(_a, t.x, 0, t.y, yaw + wob, 0, 0, sx, sy, sz);
+    if (bm) item(bm, _a, opts);
+
+    const lift = bm ? BASE_H * K : 0;
+    const head = (typeof umHeadAt === 'function' ? umHeadAt(U) : 1.08) * (typeof UM_TIER !== 'undefined' ? UM_TIER[tr] : 1 + 0.056 * tr);
+    const s = Math.max(0.25, head - lift) / HEADY;
+    M4.trs(_a, t.x, lift * sy, t.y, yaw + wob, 0, 0, sx, sy, sz);
+    M4.trs(_b, 0, 0, 0, 0, 0, 0, s, s, s);
+    M4.mul(_c, _a, _b);
+
+    if (!PT || PT.q.length !== NB * 4) { PT = newPose(); OUT = new Float32Array(NB * 12); }
+    sample(CL[P.c], P.s, PT);
+    let pose = PT;
+    if (live) {
+      const now = G.time, dt = t._rcT == null ? 1 : Math.max(0, Math.min(0.1, now - t._rcT));
+      if (!t._rcP || t._rcP.q.length !== NB * 4) {
+        t._rcP = newPose(); t._rcP.q.set(PT.q); t._rcP.t.set(PT.t); t._rcP.bt.set(PT.bt);
+      }
+      if (dt > 0 || t._rcT == null) {
+        follow(t._rcP, PT, P.rate ? 1 - Math.exp(-dt * P.rate) : 1);
+        t._rcT = now;
+      }
+      pose = t._rcP;
+    }
+    toBones(pose, OUT);
+    const it = item(MESH_, _c, opts);
+    it.sec = [0, 0.14];
+    it.bones = OUT.slice();
+    if (typeof FX_PM !== 'undefined') { FX_PM.root = FX_PM.torso = _c; FX_PM.main = FX_PM.off = null; }
+
+    if (live) {
+      const w = (b, m) => { const q = at(OUT, b, m); return M4.xf(_c, q[0], q[1], q[2]); };
+      t.rcTip = w(BI.fingR, MK.castTip);
+      t.rcBook = w(BI.book, MK.book);
+      t.rcClip = P.c; t.rcClipS = P.s; t.rcAt = G.time;
+      t.tipW = t.rcTip; t.tipYaw = yaw; t.tipAt = G.time;
+    }
+    return true;
+  }
+
+  function installHook() {
+    if (S.hooked || typeof drawForceUnitPlain !== 'function') return false;
+    if (!MESH_) {
+      const d = typeof RC2_MDL !== 'undefined' ? RC2_MDL : (typeof window !== 'undefined' ? window.RC2_MDL : null);
+      if (d) {
+        try { load(d); } catch (e) { S.err = e.message; if (typeof console !== 'undefined') console.warn('rc2 load:', e); return false; }
+      }
+    }
+    if (!MESH_) return false;
+    const _plain = drawForceUnitPlain;
+    drawForceUnitPlain = function (t, tier, sx, sy, sz, wob, opts) {
+      if (S.on && typeof NEWMODELS !== 'undefined' && NEWMODELS && t && t.def && t.def.unit === U && !t.wrecked) {
+        try { if (draw(t, tier, sx, sy, sz, wob, opts)) { if (typeof forceExtra === 'function') forceExtra(t, tier, t.x, t.y, t.ang == null ? 0 : t.ang, UNIT_K(U)); return; } }
+        catch (e) { if (!S.err) { S.err = e.message; if (typeof console !== 'undefined') console.warn('rc2:', e); } }
+      }
+      return _plain.apply(this, arguments);
+    };
+    if (typeof UM_UNITS !== 'undefined' && !UM_UNITS[U]) {
+      UM_UNITS[U] = { mdl: 'rc2', k: 1 };
+      if (typeof UM_EVEN !== 'undefined' && UM_EVEN[U] == null) UM_EVEN[U] = 1;
+    }
+    S.hooked = true;
+    return true;
+  }
+
+  if (typeof assetReady === 'function') {
+    assetReady('model_rc2', () => {
+      try {
+        const d = typeof RC2_MDL !== 'undefined' ? RC2_MDL : (typeof window !== 'undefined' ? window.RC2_MDL : null);
+        if (d) { load(d); installHook(); }
+      } catch (e) {
+        if (typeof console !== 'undefined') console.warn('No sculpted Runecarver RC2:', e.message);
+      }
+    });
+  }
+
+  const anchors = t => (t && t.rcTip && t.rcBook) ? { stylus: t.rcTip, tome: t.rcBook, clip: t.rcClip, s: t.rcClipS } : null;
+  const api = { S, CL, load, installHook, draw, ready, anchors, get R() { return R; }, get mesh() { return MESH_; } };
+  if (typeof window !== 'undefined') window.RC2 = api;
+  return api;
+})();
+
+/* ============================================================================
+   RAVENSWOOD KEEP · WARDBOUND UPGRADED LIVE-GAME ANIMATION RIGS
+   Automatically upgrades all 4 Wardbound animated rigs in live gameplay:
+     1) Oathbound (wb_oathbound)      — OB_FLUID_RIG (fluid C2-spline greatsword combo, spells & skirt/boot clearance)
+     2) Hero Varic Dunmoor (ch_varic) — VR_FLUID_RIG v8 (razor-edge Warden's Oath, pinned-anchor footwork & Hem cloth spring)
+     3) Nightblades (wb_oathknife)    — NB_BACKSTAB_RIG (low-dagger stealth teleports & controlled underarm backstabs)
+     4) Sable Lancers (wb_stormward)  — SL_REAR_RIG (48-frame warhorse rearing Runefall & front-hoof slam)
+   Opt-out via ?wb_rigs=old. Fully compatible with WebGPU labs and paused-frame stability checks.
+   ============================================================================ */
+(function () {
+'use strict';
+if (typeof window === 'undefined') return;
+let wbRigsOn = true;
+try { wbRigsOn = !/[?&]wb_rigs=old\b/.test(location.search); } catch (e) {}
+if (!wbRigsOn) return;
+
+// ---- 1. OATHBOUND FLUID RIG ----
+if (!window.OB_FLUID_RIG) {
+/* Ravenswood Keep — Fluid Paladin Greatsword Animation Rig & Skirt/Boot Clearance Fix (v1)
+   Replaces Oathbound's stiff pre-baked IK clips with a silky 240Hz real-time C2-spline skeletal kinematic solver:
+   - One-time mesh fix: flares lower gold tabard/skirt hem outward & tucks boots cleanly underneath -> ZERO boot clipping!
+   - Heroic upright Paladin/Templar ready guard (diagonal shoulder-flank hold, zero hunched crouch)
+   - Fluid 2-hit heavy greatsword combo (sweeping diagonal cleave -> rising backhand slash, zero OB_STOP hitch or broom-poke)
+   - Majestic overhead Paladin smite plunge (Oathbreaker Thrust), wide 220° dual full-body sweeps (Rune Cleave),
+     and commanding centered upright greatsword plant (Final Oath)
+   - Live clavicle follow, two-bone analytical arm IK locking both fists snugly on the hilt, and edge-leading blade alignment!
+*/
+window.OB_FLUID_RIG = (function () {
+'use strict';
+
+const V = (x, y, z) => [x, y, z];
+const vAdd = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const vSub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const vSc  = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const vDot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const vCross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const vLen = a => Math.hypot(a[0], a[1], a[2]);
+const vNrm = a => { const l = vLen(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const vLerp = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+// Exact Oathbound rest marks (from rig.py / model_unit_oathbound.js)
+const GR = [-0.455, 0.789, 0.030];
+const GL = [ 0.455, 0.789, 0.030];
+const KNUCK_R = [-0.458, 0.803, 0.019];
+const KNUCK_L = [ 0.458, 0.803, 0.019];
+const LGRIP = 0.068; // Left fist positioned cleanly behind right fist along hilt
+
+// ---- 1. ONE-TIME SKIRT FLARE & BOOT TUCK (Eliminates boot-through-skirt clipping permanently!) ----
+function fixSkirtAndBoots(M) {
+  if (!M || !M.mesh || !M.R || M._obSkirtFixed) return;
+  M._obSkirtFixed = 1;
+  const m = M.mesh, bix = M.R.bix;
+  if (!m.pos || !m.bone || !m.bw) return;
+
+  const hipsB  = bix.Hips;
+  const swordB = bix.Sword;
+  const bootSet = new Set([bix.LeftFoot, bix.LeftToeBase, bix.RightFoot, bix.RightToeBase].filter(x => x != null));
+  const shinSet = new Set([bix.LeftLeg, bix.RightLeg].filter(x => x != null));
+  const upSet   = new Set([bix.LeftUpLeg, bix.RightUpLeg].filter(x => x != null));
+  const armSet  = new Set([
+    bix.LeftShoulder, bix.LeftArm, bix.LeftForeArm, bix.LeftHand, bix.LeftFingers,
+    bix.RightShoulder, bix.RightArm, bix.RightForeArm, bix.RightHand, bix.RightFingers,
+  ].filter(x => x != null));
+
+  const n = m.count;
+  for (let k = 0; k < n; k++) {
+    const b0 = m.bone[k * 2] | 0;
+    const b1 = m.bone[k * 2 + 1] | 0;
+    const w0 = m.bw[k];
+    let x = m.pos[k * 3], y = m.pos[k * 3 + 1], z = m.pos[k * 3 + 2];
+
+    if (b0 === swordB || armSet.has(b0)) continue;
+
+    const isBoot = bootSet.has(b0) || (bootSet.has(b1) && w0 < 0.65);
+    const isLowShin = shinSet.has(b0) && y < 0.25;
+
+    if (isBoot || isLowShin) {
+      // Compact the sabatons & lower shins cleanly inside the robe silhouette (pull toe back + narrow stance footprint)
+      const kB = isBoot ? 1.0 : smoothstep(0.25, 0.10, y);
+      x *= (1.0 - 0.24 * kB);
+      z = 0.015 + (z - 0.015) * (1.0 - 0.42 * kB);
+      if (z > 0.088) z = 0.088 + (z - 0.088) * 0.25;
+      m.pos[k * 3] = x;
+      m.pos[k * 3 + 1] = y;
+      m.pos[k * 3 + 2] = z;
+      continue;
+    }
+
+    // Lower robe / gold tabard skirt drape (y < 0.46): flare smoothly outward & keep weighted cleanly to Hips so legs never tear or poke through!
+    if (y < 0.46) {
+      const rXZ = Math.hypot(x, z - 0.02);
+      const isSkirt = (b0 === hipsB || b0 === bix.Spine) || (upSet.has(b0) && rXZ > 0.105 && y < 0.36);
+      if (isSkirt) {
+        const fl = smoothstep(0.46, 0.11, y);
+        const cx = 0.0, cz = 0.02;
+        const dx = x - cx, dz = z - cz;
+        // Graceful bell-shaped knightly tabard flare with extra front (+Z) clearance over shins/boots
+        x = cx + dx * (1.0 + 0.18 * fl);
+        z = cz + dz * (1.0 + 0.24 * fl) + (dz > 0 ? 0.022 * fl : 0.0);
+        m.pos[k * 3] = x;
+        m.pos[k * 3 + 2] = z;
+        // Stabilize lower hem skinning on Hips so knee motion never pulls the hem inward onto boots
+        if (y < 0.32 && (upSet.has(b0) || upSet.has(b1))) {
+          m.bone[k * 2] = hipsB;
+          m.bone[k * 2 + 1] = hipsB;
+          m.bw[k] = 1.0;
+        }
+      }
+    }
+  }
+  if (m.gl && m.gl.clear) m.gl.clear();
+}
+
+// ---- 2. C2 CATMULL-ROM KEYFRAME SPLINE EVALUATOR WITH KINEMATIC OVERLAP ----
+const GUARD_POSE = {
+  hy: -0.18, tw: 0.14, bend: 0.03, drop: 0.025, hx: -0.01, hz: 0.00, nod: -0.04,
+  hilt: [-0.11, 0.62, 0.25], blade: [0.16, 0.72, 0.67], edgeHint: [-0.35, 0.65, 0.65],
+};
+
+// Move 0A: Sweeping High-Right -> Low-Left Diagonal Execution Cleave (impact at t = 0.42s)
+const KEYS_STRIKE_A = [
+  [0.00, GUARD_POSE],
+  [0.12, { hy: -0.38, tw: -0.34, bend: -0.02, drop: 0.035, hx: -0.025, hz: -0.02, nod: 0.02, hilt: [-0.17, 0.78, 0.17], blade: [-0.28, 0.88, -0.38], edgeHint: [0.25, 0.40, 0.88] }],
+  [0.24, { hy: -0.54, tw: -0.52, bend: -0.07, drop: 0.045, hx: -0.035, hz: -0.04, nod: 0.04, hilt: [-0.17, 0.92, 0.07], blade: [-0.40, 0.56, -0.72], edgeHint: [0.35, 0.20, 0.91] }],
+  [0.34, { hy: -0.14, tw: -0.05, bend:  0.08, drop: 0.065, hx: -0.010, hz:  0.02, nod: 0.02, hilt: [-0.08, 0.84, 0.28], blade: [-0.14, 0.62,  0.77], edgeHint: [0.42, -0.68, 0.60] }],
+  [0.42, { hy:  0.18, tw:  0.30, bend:  0.18, drop: 0.095, hx:  0.020, hz:  0.05, nod: 0.05, hilt: [ 0.06, 0.60, 0.36], blade: [ 0.14, -0.08,  0.98], edgeHint: [0.60, -0.78, 0.15] }],
+  [0.54, { hy:  0.36, tw:  0.46, bend:  0.22, drop: 0.105, hx:  0.035, hz:  0.05, nod: 0.06, hilt: [ 0.18, 0.50, 0.28], blade: [ 0.72, -0.40,  0.57], edgeHint: [0.65, -0.55, -0.52] }],
+  [0.72, { hy:  0.32, tw:  0.38, bend:  0.16, drop: 0.080, hx:  0.025, hz:  0.03, nod: 0.03, hilt: [ 0.16, 0.52, 0.27], blade: [ 0.68, -0.34,  0.65], edgeHint: [0.55, -0.45, -0.70] }],
+  [1.04, GUARD_POSE],
+];
+
+// Move 0B: Fluid Low-Left -> High-Right Rising Paladin Backhand Slash (flows straight out of Hit A; impact at t = 0.42s)
+const KEYS_STRIKE_B = [
+  [0.00, { hy:  0.30, tw:  0.36, bend:  0.14, drop: 0.075, hx:  0.025, hz:  0.03, nod: 0.02, hilt: [ 0.16, 0.52, 0.27], blade: [ 0.68, -0.34,  0.65], edgeHint: [-0.55, 0.45, 0.70] }],
+  [0.14, { hy:  0.46, tw:  0.48, bend:  0.16, drop: 0.090, hx:  0.035, hz:  0.01, nod: 0.04, hilt: [ 0.20, 0.50, 0.19], blade: [ 0.84, -0.26, -0.48], edgeHint: [-0.45, 0.55, 0.70] }],
+  [0.24, { hy:  0.50, tw:  0.52, bend:  0.14, drop: 0.095, hx:  0.040, hz: -0.02, nod: 0.03, hilt: [ 0.21, 0.51, 0.15], blade: [ 0.76, -0.18, -0.62], edgeHint: [-0.52, 0.58, 0.62] }],
+  [0.34, { hy:  0.12, tw:  0.06, bend:  0.08, drop: 0.075, hx:  0.010, hz:  0.03, nod: 0.00, hilt: [ 0.10, 0.58, 0.33], blade: [ 0.52,  0.04,  0.85], edgeHint: [-0.75, 0.55, 0.36] }],
+  [0.42, { hy: -0.22, tw: -0.32, bend:  0.05, drop: 0.055, hx: -0.020, hz:  0.05, nod: -0.02, hilt: [-0.04, 0.68, 0.37], blade: [-0.14,  0.24,  0.96], edgeHint: [-0.82, 0.56, 0.08] }],
+  [0.54, { hy: -0.40, tw: -0.48, bend: -0.02, drop: 0.040, hx: -0.032, hz:  0.03, nod: -0.04, hilt: [-0.18, 0.80, 0.24], blade: [-0.72,  0.50,  0.48], edgeHint: [-0.50, 0.62, -0.60] }],
+  [0.74, { hy: -0.32, tw: -0.30, bend:  0.00, drop: 0.035, hx: -0.022, hz:  0.01, nod: -0.03, hilt: [-0.16, 0.75, 0.24], blade: [-0.42,  0.68,  0.60], edgeHint: [-0.40, 0.65, -0.64] }],
+  [1.04, GUARD_POSE],
+];
+
+// Move 1: Oathbreaker Thrust — Heroic Overhead Paladin Judgment Plunge (impact at t = 0.42s)
+const KEYS_THRUST = [
+  [0.00, GUARD_POSE],
+  [0.14, { hy: -0.08, tw: -0.04, bend: -0.04, drop: 0.020, hx:  0.00, hz: -0.01, nod: -0.06, hilt: [-0.03, 0.82, 0.24], blade: [ 0.02,  0.86,  0.51], edgeHint: [0.0, -0.5, 0.86] }],
+  [0.27, { hy:  0.00, tw:  0.00, bend: -0.11, drop: 0.010, hx:  0.00, hz: -0.03, nod: -0.14, hilt: [-0.01, 0.98, 0.21], blade: [ 0.00, -0.84,  0.54], edgeHint: [0.0, 0.54, 0.84] }],
+  [0.35, { hy:  0.00, tw:  0.02, bend:  0.02, drop: 0.035, hx:  0.00, hz:  0.01, nod: -0.04, hilt: [-0.01, 0.90, 0.30], blade: [ 0.00, -0.96,  0.28], edgeHint: [0.0, 0.28, 0.96] }],
+  [0.42, { hy:  0.02, tw:  0.04, bend:  0.22, drop: 0.115, hx:  0.00, hz:  0.045, nod:  0.12, hilt: [-0.01, 0.56, 0.33], blade: [ 0.00, -0.994, 0.11], edgeHint: [0.0, 0.11, 0.99] }],
+  [0.52, { hy:  0.02, tw:  0.04, bend:  0.25, drop: 0.130, hx:  0.00, hz:  0.050, nod:  0.14, hilt: [-0.01, 0.53, 0.34], blade: [ 0.00, -0.995, 0.10], edgeHint: [0.0, 0.10, 0.99] }],
+  [1.08, { hy:  0.01, tw:  0.02, bend:  0.20, drop: 0.110, hx:  0.00, hz:  0.040, nod:  0.10, hilt: [-0.01, 0.56, 0.33], blade: [ 0.00, -0.994, 0.11], edgeHint: [0.0, 0.11, 0.99] }],
+  [1.42, { hy: -0.08, tw: -0.04, bend:  0.02, drop: 0.040, hx: -0.01, hz:  0.010, nod: -0.02, hilt: [-0.04, 0.78, 0.28], blade: [ 0.04, -0.55,  0.83], edgeHint: [0.0, 0.83, 0.55] }],
+  [1.72, { hy: -0.14, tw:  0.08, bend:  0.02, drop: 0.028, hx: -0.01, hz:  0.005, nod: -0.04, hilt: [-0.09, 0.70, 0.26], blade: [ 0.12,  0.42,  0.90], edgeHint: [-0.25, 0.75, 0.60] }],
+  [2.10, GUARD_POSE],
+];
+
+// Move 2: Rune Cleave — Wide Fluid Dual 220° Full-Body Greatsword Sweeps (cut 1 at 0.40s, cut 2 at 0.67s)
+function cleavePose(deg, y, dirSign, extra) {
+  const a = deg * Math.PI / 180;
+  const s = Math.sin(a), c = Math.cos(a);
+  const bx = s, bz = c;
+  // Tangent along sweep direction (sharp cutting edge leads!)
+  const ex = c * dirSign, ez = -s * dirSign;
+  return Object.assign({
+    hy: 0.42 * s, tw: 0.56 * s, bend: 0.09, drop: 0.085, hx: 0.032 * s, hz: 0.025 * Math.max(0, c), nod: 0.02,
+    hilt: [0.15 * s, y, 0.34 - 0.08 * (1 - c)],
+    blade: [bx, 0.05 + 0.06 * Math.abs(s), bz],
+    edgeHint: [ex, 0.08, ez],
+  }, extra || {});
+}
+
+const KEYS_CLEAVE = [
+  [0.00, GUARD_POSE],
+  [0.16, { hy: -0.50, tw: -0.56, bend: 0.04, drop: 0.065, hx: -0.032, hz: -0.02, nod: 0.02, hilt: [-0.21, 0.74, 0.16], blade: [-0.72, 0.26, -0.64], edgeHint: [0.65, 0.05, -0.75] }],
+  [0.28, { hy: -0.60, tw: -0.66, bend: 0.06, drop: 0.080, hx: -0.038, hz: -0.03, nod: 0.03, hilt: [-0.23, 0.71, 0.14], blade: [-0.84, 0.14, -0.52], edgeHint: [0.54, 0.02, -0.84] }],
+  [0.34, cleavePose(-72, 0.69, +1)],
+  [0.40, cleavePose(  4, 0.67, +1)],
+  [0.47, cleavePose( 86, 0.67, +1)],
+  [0.54, cleavePose(108, 0.68, +1, { drop: 0.095 })],
+  [0.60, cleavePose( 84, 0.70, -1)],
+  [0.67, cleavePose( -2, 0.71, -1)],
+  [0.75, cleavePose(-84, 0.73, -1)],
+  [0.86, { hy: -0.50, tw: -0.50, bend: 0.02, drop: 0.060, hx: -0.030, hz: -0.01, nod: -0.02, hilt: [-0.20, 0.79, 0.20], blade: [-0.78, 0.42, -0.46], edgeHint: [-0.45, 0.65, 0.61] }],
+  [1.12, { hy: -0.28, tw: -0.10, bend: 0.02, drop: 0.038, hx: -0.018, hz:  0.00, nod: -0.03, hilt: [-0.14, 0.72, 0.25], blade: [-0.10, 0.74,  0.66], edgeHint: [-0.35, 0.65, 0.65] }],
+  [1.45, GUARD_POSE],
+];
+
+// Move 3: Final Oath — Commanding Upright Centered Paladin Consecration Plant (plants at t = 0.30s)
+const STAND_POSE = {
+  hy: 0.00, tw: 0.00, bend: -0.04, drop: 0.032, hx: 0.00, hz: 0.00, nod: -0.08,
+  hilt: [0.00, 0.62, 0.26], blade: [0.00, -0.996, 0.085], edgeHint: [1.0, 0.0, 0.0],
+};
+
+const KEYS_OATH_IN = [
+  [0.00, GUARD_POSE],
+  [0.14, { hy: 0.00, tw: 0.00, bend: -0.08, drop: 0.015, hx: 0.00, hz: -0.01, nod: -0.10, hilt: [0.00, 0.86, 0.26], blade: [0.00, -0.96, 0.28], edgeHint: [1.0, 0.0, 0.0] }],
+  [0.30, { hy: 0.00, tw: 0.00, bend:  0.02, drop: 0.062, hx: 0.00, hz:  0.02, nod: -0.02, hilt: [0.00, 0.59, 0.27], blade: [0.00, -0.996, 0.085], edgeHint: [1.0, 0.0, 0.0] }],
+  [0.46, STAND_POSE],
+];
+
+// Catmull-Rom spline evaluator for scalars and 3D vectors with uneven key times
+function evalKeysScalar(keys, prop, t) {
+  const n = keys.length;
+  if (t <= keys[0][0]) return keys[0][1][prop];
+  if (t >= keys[n - 1][0]) return keys[n - 1][1][prop];
+  let i = 0;
+  while (i < n - 2 && keys[i + 1][0] <= t) i++;
+  const t0 = keys[i][0], t1 = keys[i + 1][0], h = Math.max(1e-4, t1 - t0);
+  const u = (t - t0) / h, u2 = u * u, u3 = u2 * u;
+  const v0 = keys[i][1][prop], v1 = keys[i + 1][1][prop];
+  const m0 = i > 0 ? (v1 - keys[i - 1][1][prop]) / Math.max(1e-4, t1 - keys[i - 1][0]) : 0;
+  const m1 = i + 2 < n ? (keys[i + 2][1][prop] - v0) / Math.max(1e-4, keys[i + 2][0] - t0) : 0;
+  return v0 * (2 * u3 - 3 * u2 + 1) + m0 * h * (u3 - 2 * u2 + u) + v1 * (-2 * u3 + 3 * u2) + m1 * h * (u3 - u2);
+}
+
+function evalKeysVec(keys, prop, t) {
+  const n = keys.length;
+  if (t <= keys[0][0]) return keys[0][1][prop].slice();
+  if (t >= keys[n - 1][0]) return keys[n - 1][1][prop].slice();
+  let i = 0;
+  while (i < n - 2 && keys[i + 1][0] <= t) i++;
+  const t0 = keys[i][0], t1 = keys[i + 1][0], h = Math.max(1e-4, t1 - t0);
+  const u = (t - t0) / h, u2 = u * u, u3 = u2 * u;
+  const a0 = keys[i][1][prop], a1 = keys[i + 1][1][prop];
+  const out = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const v0 = a0[c], v1 = a1[c];
+    const m0 = i > 0 ? (v1 - keys[i - 1][1][prop][c]) / Math.max(1e-4, t1 - keys[i - 1][0]) : 0;
+    const m1 = i + 2 < n ? (keys[i + 2][1][prop][c] - v0) / Math.max(1e-4, keys[i + 2][0] - t0) : 0;
+    out[c] = v0 * (2 * u3 - 3 * u2 + 1) + m0 * h * (u3 - 2 * u2 + u) + v1 * (-2 * u3 + 3 * u2) + m1 * h * (u3 - u2);
+  }
+  return out;
+}
+
+// Evaluate kinematic parameters with realistic body-part anticipation / follow-through overlap!
+function sampleFluidKeys(keys, t) {
+  const tMax = keys[keys.length - 1][0];
+  const leadMask = smoothstep(0.0, 0.14, t) * smoothstep(tMax, tMax - 0.18, t);
+  const tHips  = clamp(t + 0.048 * leadMask, 0, tMax);
+  const tSpine = clamp(t + 0.026 * leadMask, 0, tMax);
+  const tArms  = clamp(t, 0, tMax);
+  return {
+    hy:   evalKeysScalar(keys, 'hy',   tHips),
+    hx:   evalKeysScalar(keys, 'hx',   tHips),
+    hz:   evalKeysScalar(keys, 'hz',   tHips),
+    drop: evalKeysScalar(keys, 'drop', tHips),
+    tw:   evalKeysScalar(keys, 'tw',   tSpine),
+    bend: evalKeysScalar(keys, 'bend', tSpine),
+    nod:  evalKeysScalar(keys, 'nod',  tSpine),
+    hilt:     evalKeysVec(keys, 'hilt', tArms),
+    blade:    vNrm(evalKeysVec(keys, 'blade', tArms)),
+    edgeHint: vNrm(evalKeysVec(keys, 'edgeHint', tArms)),
+  };
+}
+
+// ---- 3. 3x3 ROTATION & FULL 25-BONE ANALYTICAL KINEMATIC SOLVER ----
+function setBone(o, b, R3, pW, restH) {
+  // Column-major 3x4 affine: M * v = R3 * v + (pW - R3 * restH)
+  const k = b * 12;
+  o[k]     = R3[0]; o[k + 1] = R3[1]; o[k + 2] = R3[2];
+  o[k + 4] = R3[3]; o[k + 5] = R3[4]; o[k + 6] = R3[5];
+  o[k + 8] = R3[6]; o[k + 9] = R3[7]; o[k + 10] = R3[8];
+  const rH = UMX.mv(R3, restH);
+  o[k + 3]  = pW[0] - rH[0];
+  o[k + 7]  = pW[1] - rH[1];
+  o[k + 11] = pW[2] - rH[2];
+}
+
+function getBoneR(o, b) {
+  const k = b * 12;
+  return [o[k], o[k + 1], o[k + 2], o[k + 4], o[k + 5], o[k + 6], o[k + 8], o[k + 9], o[k + 10]];
+}
+
+// Compute hand world rotation: rest grip axis (+Z) -> gripDir, rest fingers (-X right / +X left) -> fingDir
+function handRot(side, gripDir, fingDir) {
+  const g0 = [0, 0, 1];
+  const f0 = side === 'Left' ? [1, 0, 0] : [-1, 0, 0];
+  const g1 = vNrm(gripDir);
+  let f1 = vSub(fingDir, vSc(g1, vDot(fingDir, g1)));
+  if (vLen(f1) < 0.08) f1 = vCross([0, 1, 0], g1);
+  if (vLen(f1) < 0.08) f1 = vCross([1, 0, 0], g1);
+  f1 = vNrm(f1);
+  return UMX.frame(g0, f0, g1, f1);
+}
+
+// Clean analytical two-bone IK (for arms & legs) operating directly on o
+function solveTwoBone(R, o, upB, midB, endB, target, pole) {
+  const { B, sub } = R;
+  const S = umXf(o, upB, B[upB].h);
+  const E = umXf(o, midB, B[midB].h);
+  const W = umXf(o, endB, B[endB].h);
+  const l1 = vLen(vSub(E, S)), l2 = vLen(vSub(W, E));
+  const D = vSub(target, S);
+  const rawD = vLen(D);
+  const d = clamp(rawD, Math.abs(l1 - l2) + 0.002, (l1 + l2) * 0.992);
+  const dr = rawD > 1e-5 ? vSc(D, 1 / rawD) : [0, -1, 0];
+  const a = (l1 * l1 - l2 * l2 + d * d) / (2 * d);
+  const h = Math.sqrt(Math.max(0, l1 * l1 - a * a));
+  let pp = vSub(pole, vSc(dr, vDot(pole, dr)));
+  if (vLen(pp) < 1e-4) pp = vCross(dr, [0, 1, 0]);
+  if (vLen(pp) < 1e-4) pp = vCross(dr, [1, 0, 0]);
+  pp = vNrm(pp);
+  const E2 = vAdd(vAdd(S, vSc(dr, a)), vSc(pp, h));
+  const endR0 = getBoneR(o, endB);
+  umTurn(o, sub[B[upB].n], UMX.arc(vSub(E, S), vSub(E2, S)), S);
+  const W2 = umXf(o, endB, B[endB].h);
+  const T2 = vAdd(S, vSc(dr, d));
+  umTurn(o, sub[B[midB].n], UMX.arc(vSub(W2, E2), vSub(T2, E2)), E2);
+  // Restore end bone rotation cleanly
+  const curEndR = getBoneR(o, endB);
+  const curEndRt = [curEndR[0], curEndR[3], curEndR[6], curEndR[1], curEndR[4], curEndR[7], curEndR[2], curEndR[5], curEndR[8]];
+  umTurn(o, sub[B[endB].n], UMX.mul(endR0, curEndRt), umXf(o, endB, B[endB].h));
+}
+
+function buildPaladinPose(R, k, now, animSeed, out) {
+  const { B, bix, sub } = R;
+  const nb = R.nb;
+  const I = UMX.I();
+  // Start in clean T-pose identity
+  for (let b = 0; b < nb; b++) {
+    setBone(out, b, I, B[b].h, B[b].h);
+  }
+
+  // 1. Hips turn + weight transfer + slight breathing
+  const breath = Math.sin(now * 2.1 + (animSeed || 0) * 3.0);
+  const hy = k.hy;
+  umTurn(out, sub.Hips, UMX.ry(hy), B[bix.Hips].h);
+  const off = [k.hx, -k.drop, k.hz];
+  for (let b = 0; b < nb; b++) {
+    out[b * 12 + 3]  += off[0];
+    out[b * 12 + 7]  += off[1];
+    out[b * 12 + 11] += off[2];
+  }
+
+  // 2. Compact knightly stance feet (100% INSIDE the flared gold tabard skirt -> ZERO clipping!)
+  const feet = [
+    ['Left',  [ 0.072, 0.075,  0.032],  0.16],
+    ['Right', [-0.072, 0.075, -0.028], -0.22],
+  ];
+  for (const [sd, ank, fy] of feet) {
+    const upB = bix[sd + 'UpLeg'], legB = bix[sd + 'Leg'], ftB = bix[sd + 'Foot'];
+    const kneePole = UMX.mv(UMX.ry(hy * 0.45 + fy * 0.5), [0, 0.15, 1]);
+    solveTwoBone(R, out, upB, legB, ftB, ank, kneePole);
+    const ftCur = getBoneR(out, ftB);
+    const ftCurT = [ftCur[0], ftCur[3], ftCur[6], ftCur[1], ftCur[4], ftCur[7], ftCur[2], ftCur[5], ftCur[8]];
+    umTurn(out, sub[sd + 'Foot'], UMX.mul(UMX.ry(fy), ftCurT), umXf(out, ftB, B[ftB].h));
+  }
+
+  // 3. Fluid Spine twist, athletic lean, chest breathing & noble head tracking
+  umTurn(out, sub.Spine,  UMX.ry(k.tw * 0.28), umXf(out, bix.Spine,  B[bix.Spine].h));
+  umTurn(out, sub.Spine1, UMX.ry(k.tw * 0.36), umXf(out, bix.Spine1, B[bix.Spine1].h));
+  umTurn(out, sub.Spine2, UMX.ry(k.tw * 0.36), umXf(out, bix.Spine2, B[bix.Spine2].h));
+
+  const cy = hy + k.tw;
+  const bendAx = UMX.mv(UMX.ry(hy + k.tw * 0.5), [1, 0, 0]);
+  const bendA = k.bend + breath * 0.012;
+  umTurn(out, sub.Spine1, UMX.rot(bendAx[0], bendAx[1], bendAx[2], bendA * 0.52), umXf(out, bix.Spine1, B[bix.Spine1].h));
+  umTurn(out, sub.Spine2, UMX.rot(bendAx[0], bendAx[1], bendAx[2], bendA * 0.48), umXf(out, bix.Spine2, B[bix.Spine2].h));
+
+  // Keep gaze locked proudly onto the foe!
+  umTurn(out, sub.Neck, UMX.ry(clamp(-cy * 0.28, -0.22, 0.22)), umXf(out, bix.Neck, B[bix.Neck].h));
+  umTurn(out, sub.Head, UMX.ry(clamp(-cy * 0.58, -0.45, 0.45)), umXf(out, bix.Head, B[bix.Head].h));
+  const headAx = UMX.mv(UMX.ry(cy * 0.25), [1, 0, 0]);
+  umTurn(out, sub.Head, UMX.rot(headAx[0], headAx[1], headAx[2], k.nod - bendA * 0.55), umXf(out, bix.Head, B[bix.Head].h));
+
+  // 4. Clavicle follow (natural shoulder lift & reach toward the hilt -> fluid, broad-shouldered swings!)
+  const gd = vNrm(k.blade);
+  let hilt = k.hilt.slice();
+  // Slight shoulder elevation when lifting sword overhead (y > 0.78)
+  const liftK = smoothstep(0.72, 0.96, hilt[1]);
+  if (liftK > 0.005) {
+    const shR = umXf(out, bix.RightShoulder, B[bix.RightShoulder].h);
+    const shL = umXf(out, bix.LeftShoulder,  B[bix.LeftShoulder].h);
+    const fwdAx = UMX.mv(UMX.ry(cy), [0, 0, 1]);
+    umTurn(out, sub.RightShoulder, UMX.rot(fwdAx[0], fwdAx[1], fwdAx[2], -0.26 * liftK), shR);
+    umTurn(out, sub.LeftShoulder,  UMX.rot(fwdAx[0], fwdAx[1], fwdAx[2],  0.26 * liftK), shL);
+  }
+  // Drop arms softly out of rest T-pose before IK so elbows start cleanly downward
+  umTurn(out, sub.RightArm, UMX.rot(0, 0, 1,  1.05), umXf(out, bix.RightArm, B[bix.RightArm].h));
+  umTurn(out, sub.LeftArm,  UMX.rot(0, 0, 1, -1.05), umXf(out, bix.LeftArm,  B[bix.LeftArm].h));
+
+  // 5. Two-Handed Greatsword Orientation: sharp edge (+Y) aligned with k.edgeHint!
+  // Sword rest frame: +Z = blade axis, +Y = sharp edge, +X = flat normal (and right-hand fingers along -X)
+  let edgeV = vSub(k.edgeHint, vSc(gd, vDot(k.edgeHint, gd)));
+  if (vLen(edgeV) < 0.08) edgeV = vCross([0, 1, 0], gd);
+  if (vLen(edgeV) < 0.08) edgeV = vCross([1, 0, 0], gd);
+  edgeV = vNrm(edgeV);
+  // Right hand fingers axis (-X rest) = cross(+Y edge, +Z blade) or -cross? Check: in RH coords, (-X) = Z x Y
+  let fR = vNrm(vCross(gd, edgeV));
+  // Ensure right-hand fingers stay on the anatomically comfortable side of his chest/forearm
+  const shRPos = umXf(out, bix.RightArm, B[bix.RightArm].h);
+  const shLPos = umXf(out, bix.LeftArm,  B[bix.LeftArm].h);
+  const reachDirR = vNrm(vSub(hilt, shRPos));
+  if (vDot(fR, reachDirR) < -0.35) {
+    edgeV = vSc(edgeV, -1); // Flip to opposite sharp edge of double-edged greatsword so wrist NEVER breaks!
+    fR = vSc(fR, -1);
+  }
+  const swordR = UMX.frame([0, 0, 1], [0, 1, 0], gd, edgeV);
+
+  // Reach clamp so BOTH fists ALWAYS stay firmly locked on the greatsword hilt (never detached!)
+  const maxArmReach = 0.56;
+  const midSh = vLerp(shRPos, shLPos, 0.5);
+  const toHilt = vSub(hilt, midSh);
+  const dHilt = vLen(toHilt);
+  if (dHilt > maxArmReach * 0.90) {
+    hilt = vAdd(midSh, vSc(toHilt, (maxArmReach * 0.90) / dHilt));
+  }
+  const lfTarget = vSub(hilt, vSc(gd, LGRIP));
+
+  // Natural downward-outward elbow poles rotated with chest yaw
+  const poleR = UMX.mv(UMX.ry(cy), [-0.68, -0.68 + 0.55 * liftK, -0.24]);
+  const poleL = UMX.mv(UMX.ry(cy), [ 0.68, -0.68 + 0.55 * liftK, -0.24]);
+
+  // Solve Right Arm IK -> right fist cleanly at hilt
+  const QhR = handRot('Right', gd, fR);
+  const gripOffR = UMX.mv(QhR, vSub(GR, B[bix.RightHand].h));
+  const wristTargetR = vSub(hilt, gripOffR);
+  solveTwoBone(R, out, bix.RightArm, bix.RightForeArm, bix.RightHand, wristTargetR, poleR);
+  {
+    const curR = getBoneR(out, bix.RightHand);
+    const curRt = [curR[0], curR[3], curR[6], curR[1], curR[4], curR[7], curR[2], curR[5], curR[8]];
+    umTurn(out, sub.RightHand, UMX.mul(QhR, curRt), umXf(out, bix.RightHand, B[bix.RightHand].h));
+  }
+  const actualGripR = umXf(out, bix.RightHand, GR);
+
+  // Solve Left Arm IK -> left fist cleanly behind right fist on the lower hilt
+  const actualLf = vSub(actualGripR, vSc(gd, LGRIP));
+  let fL = vSub(actualLf, shLPos);
+  fL = vSub(fL, vSc(gd, vDot(fL, gd)));
+  if (vLen(fL) < 0.08) fL = vSc(fR, -1);
+  fL = vNrm(fL);
+  const QhL = handRot('Left', gd, fL);
+  const gripOffL = UMX.mv(QhL, vSub(GL, B[bix.LeftHand].h));
+  const wristTargetL = vSub(actualLf, gripOffL);
+  solveTwoBone(R, out, bix.LeftArm, bix.LeftForeArm, bix.LeftHand, wristTargetL, poleL);
+  {
+    const curL = getBoneR(out, bix.LeftHand);
+    const curLt = [curL[0], curL[3], curL[6], curL[1], curL[4], curL[7], curL[2], curL[5], curL[8]];
+    umTurn(out, sub.LeftHand, UMX.mul(QhL, curLt), umXf(out, bix.LeftHand, B[bix.LeftHand].h));
+  }
+
+  // 6. Lock Sword bone rigidly into right fist (exact gripR alignment -> zero floating!)
+  setBone(out, bix.Sword, swordR, actualGripR, GR);
+
+  // 7. Close both gauntleted hands' fingers snugly around the leather grip
+  if (bix.RightFingers != null) {
+    const rHandR = getBoneR(out, bix.RightHand);
+    const rfR = UMX.mul(rHandR, UMX.rot(0, 0, 1, 1.60));
+    const knR = umXf(out, bix.RightHand, KNUCK_R);
+    setBone(out, bix.RightFingers, rfR, knR, KNUCK_R);
+  }
+  if (bix.LeftFingers != null) {
+    const lHandR = getBoneR(out, bix.LeftHand);
+    const lfR = UMX.mul(lHandR, UMX.rot(0, 0, 1, -1.55));
+    const knL = umXf(out, bix.LeftHand, KNUCK_L);
+    setBone(out, bix.LeftFingers, lfR, knL, KNUCK_L);
+  }
+}
+
+// Compute live Paladin pose parameters from WGPU_OATHBOUNDLAB.spell (or fallback idle guard)
+function getLivePaladinParams(t, now) {
+  const lab = typeof WGPU_OATHBOUNDLAB !== 'undefined' ? WGPU_OATHBOUNDLAB : null;
+  const sp = lab ? lab.spell : null;
+  if (!sp || !sp.active) {
+    // Live-game driver for wb_oathbound
+    const C = t.ab && t.ab.cast;
+    if (C && C.at != null && now >= C.at) {
+      const u = clamp((now - C.at) / Math.max(0.05, C.T), 0, 1);
+      if (C.id === 'wb_swordplant') return { k: sampleFluidKeys(KEYS_THRUST, 0.42 * u), blendRate: 26 };
+      if (C.id === 'wb_wardflare')  return { k: sampleFluidKeys(KEYS_CLEAVE, 0.40 * u), blendRate: 28 };
+    }
+    const id = t._obId || (t.ab && t.ab.last), at = t._obAt != null ? t._obAt : (t.ab && t.ab.lastAt);
+    const cu = at != null ? now - at : 99;
+    if (id === 'wb_swordplant' && cu >= 0 && cu < 1.15) {
+      const k = sampleFluidKeys(KEYS_THRUST, 0.42 + cu);
+      if (cu < 0.20) {
+        const sh = Math.sin(cu * 58.0) * (1 - cu / 0.20) * 0.012;
+        k.hilt[0] += sh; k.drop += Math.abs(sh) * 0.5;
+      }
+      return { k, blendRate: 28 };
+    }
+    if (id === 'wb_wardflare' && cu >= 0 && cu < 1.15) {
+      return { k: sampleFluidKeys(KEYS_CLEAVE, 0.40 + cu), blendRate: 32 };
+    }
+    const stand = t.wbStandT > now;
+    if (stand || (id === 'wb_laststand' && cu >= 0 && cu < 1.0)) {
+      if (id === 'wb_laststand' && cu >= 0 && cu < 0.46) {
+        return { k: sampleFluidKeys(KEYS_OATH_IN, cu), blendRate: 24 };
+      }
+      const beatPh = (now * 2.0) % 1;
+      const bf = Math.exp(-beatPh * 5.0);
+      const sway = Math.sin(now * 2.4) * 0.015;
+      return {
+        k: {
+          hy: sway, tw: -sway * 0.6, bend: -0.045 - 0.03 * bf, drop: 0.032 + 0.014 * bf,
+          hx: 0.0, hz: 0.0, nod: -0.09 - 0.05 * bf,
+          hilt: [0.0, 0.62 + 0.008 * bf, 0.26],
+          blade: [0.0, -0.996, 0.085],
+          edgeHint: [1.0, 0.0, 0.0],
+        },
+        blendRate: 14,
+      };
+    }
+    const s = t.shotT == null ? 9 : t.shotT, w = t.windup || 0, n = t.shots | 0;
+    if (n > 0 && s >= 0 && s < 0.44 && !(w > 0.25 && t.tg)) {
+      const keys = ((n - 1) & 1) ? KEYS_STRIKE_B : KEYS_STRIKE_A;
+      return { k: sampleFluidKeys(keys, 0.42 + s), blendRate: 30 };
+    }
+    if (w > 0 && t.tg) {
+      const keys = (n & 1) ? KEYS_STRIKE_B : KEYS_STRIKE_A;
+      return { k: sampleFluidKeys(keys, 0.42 * clamp(w, 0, 1)), blendRate: 28 };
+    }
+    return { k: GUARD_POSE, blendRate: 9 };
+  }
+
+  const m = sp.mode | 0;
+  // Mode 0: Fluid 2-Hit Heavy Greatsword Combo (Hit A: High-Right -> Low-Left; Hit B: Low-Left -> High-Right!)
+  if (m === 0) {
+    const keys = sp.strikeAlt === 1 ? KEYS_STRIKE_B : KEYS_STRIKE_A;
+    if (sp.phase === 'windup') {
+      const k = sampleFluidKeys(keys, clamp(sp.t, 0, 0.42));
+      return { k, blendRate: 28 };
+    }
+    if (sp.phase === 'follow') {
+      const k = sampleFluidKeys(keys, 0.42 + sp.t);
+      return { k, blendRate: 30 };
+    }
+    // Cooldown: hold smoothly into ready guard (or transition into next combo swing!)
+    return { k: GUARD_POSE, blendRate: 8 };
+  }
+
+  // Mode 1: Oathbreaker Thrust — Majestic Overhead Paladin Smite Plunge
+  if (m === 1) {
+    if (sp.phase === 'windup') {
+      return { k: sampleFluidKeys(KEYS_THRUST, clamp(sp.t, 0, 0.42)), blendRate: 26 };
+    }
+    if (sp.phase === 'impact') {
+      const k = sampleFluidKeys(KEYS_THRUST, 0.42 + sp.t);
+      // Subtle visceral kinetic shiver right as the greatsword slams into the earth
+      if (sp.t < 0.20) {
+        const sh = Math.sin(sp.t * 58.0) * (1 - sp.t / 0.20) * 0.012;
+        k.hilt[0] += sh;
+        k.drop += Math.abs(sh) * 0.5;
+      }
+      return { k, blendRate: 28 };
+    }
+    return { k: GUARD_POSE, blendRate: 8 };
+  }
+
+  // Mode 2: Rune Cleave — Wide Fluid Dual 220° Full-Body Sweeps
+  if (m === 2) {
+    if (sp.phase === 'windup') {
+      return { k: sampleFluidKeys(KEYS_CLEAVE, clamp(sp.t, 0, 0.40)), blendRate: 28 };
+    }
+    if (sp.phase === 'cleave') {
+      return { k: sampleFluidKeys(KEYS_CLEAVE, 0.40 + sp.t), blendRate: 32 };
+    }
+    return { k: GUARD_POSE, blendRate: 8 };
+  }
+
+  // Mode 3: Final Oath — Commanding Upright Centered Paladin Plant + Rhythmic Surge
+  if (m === 3) {
+    if (sp.phase === 'windup') {
+      return { k: sampleFluidKeys(KEYS_OATH_IN, clamp(sp.t, 0, 0.30)), blendRate: 22 };
+    }
+    if (sp.phase === 'stand') {
+      if (sp.t < 0.16) {
+        return { k: sampleFluidKeys(KEYS_OATH_IN, 0.30 + sp.t), blendRate: 24 };
+      }
+      const bf = sp.beatFlash || 0;
+      const sway = Math.sin(now * 2.4) * 0.015;
+      return {
+        k: {
+          hy: sway, tw: -sway * 0.6, bend: -0.045 - 0.03 * bf, drop: 0.032 + 0.014 * bf,
+          hx: 0.0, hz: 0.0, nod: -0.09 - 0.05 * bf,
+          hilt: [0.0, 0.62 + 0.008 * bf, 0.26],
+          blade: [0.0, -0.996, 0.085],
+          edgeHint: [1.0, 0.0, 0.0],
+        },
+        blendRate: 14,
+      };
+    }
+    return { k: GUARD_POSE, blendRate: 7 };
+  }
+
+  return { k: GUARD_POSE, blendRate: 9 };
+}
+
+// ---- 4. INSTALL HOOK ON obPose (Oathbound ONLY — leaves Varic untouched!) ----
+let installed = false;
+const _tmpPose = new Float32Array(64 * 12);
+
+function install() {
+  if (installed || typeof obPose !== 'function') return false;
+  installed = true;
+  const origObPose = obPose;
+
+  obPose = window.obPose = function (M, t, P, live) {
+    if (!M || !M.S || M.S.mdl !== 'oathbound' || !live || typeof UMX === 'undefined') {
+      return origObPose.apply(this, arguments);
+    }
+    fixSkirtAndBoots(M);
+
+    const R = M.R, nb = R.nb;
+    const now = (typeof G !== 'undefined' && G && G.time != null) ? G.time : performance.now() * 0.001;
+    const dt = t._obFluidTm == null ? 0.016 : clamp(now - t._obFluidTm, 0, 0.06);
+    if (t._obFluidTm != null && dt <= 1e-6 && t._obFluidO && t._obFluidO.length === nb * 12) {
+      R.out.set(t._obFluidO);
+      return R.out;
+    }
+    t._obFluidTm = now;
+
+    const { k, blendRate } = getLivePaladinParams(t, now);
+    buildPaladinPose(R, k, now, t.anim || 0, _tmpPose);
+
+    if (!t._obFluidO || t._obFluidO.length !== nb * 12) {
+      t._obFluidO = new Float32Array(nb * 12);
+      t._obFluidO.set(_tmpPose.subarray(0, nb * 12));
+    } else {
+      const alpha = 1 - Math.exp(-dt * blendRate);
+      umBlendPose(R, t._obFluidO, _tmpPose, alpha, t._obFluidO);
+    }
+
+    R.out.set(t._obFluidO);
+    return R.out;
+  };
+  return true;
+}
+
+return { install, fixSkirtAndBoots };
+})();
+
+}
+
+// ---- 2. HERO VARIC DUNMOOR FLUID & FOOTWORK RIG (v8) ----
+if (!window.VR_FLUID_RIG) {
+/* Ravenswood Keep — Fluid Hero Animation Rig for Varic Dunmoor, the Last Warden (VR_FLUID_RIG v7)
+   Upgrades:
+   - Fixed Warden's Oath greatsword orientation: razor CUTTING EDGE leads straight down in the vertical swing plane
+     from overhead gather -> downswing -> low horizontal forward slam (no flat-side blade slap!).
+   - True anchored martial footwork on all attacks (ZERO ice-skating!):
+     * Removed the tight rear-foot tether clamp that was dragging the planted anchor foot forward with the hips
+     * One boot stays PINNED SOLID on the dais while the stepping boot visibly lifts (dy up to 0.068), swings out
+       wide past the hem, and STOMPS hard on impact, transferring full body weight between anchor & lead foot!
+     * Move #1 · Warden's Cut: Strike A pins rear right boot while left boot steps & stomps forward-left;
+       Strike B pins left boot while right boot executes a true wide passing step-through forward-right!
+     * Move #2 · Warden's Oath: pins rear right boot back while left boot lifts & stomps into a deep forward lunge
+       synchronized with the razor-edge vertical slam!
+     * Move #3 · Hold Fast: decisive wide-planted square Warden stance stomp with rhythmic weight drive!
+     * Move #4 · The Last Gate: rear-right load -> wide 190° pivot-step sweep -> planted left gather ->
+       explosive right-boot Seal-Cut lunge-stomp + crisp two-step martial reset!
+*/
+window.VR_FLUID_RIG = (function () {
+'use strict';
+
+const vAdd   = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const vSub   = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const vSc    = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const vDot   = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const vCross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const vLen   = a => Math.hypot(a[0], a[1], a[2]);
+const vNrm   = a => { const l = vLen(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const vLerp  = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+const clamp  = (x, a, b) => x < a ? a : x > b ? b : x;
+const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+// Exact Varic rest marks (from model_unit_varic.js)
+const GR = [-0.43245, 0.77154, 0.01536];
+const GL = [ 0.43245, 0.77154, 0.01536];
+const LGRIP = 0.064;
+
+// ---- 1. ONE-TIME GENTLE UPPER-ANKLE CLEARANCE (keeps heavy armored boots full-sized & visible beneath hem!) ----
+function fixVaricRobe(M) {
+  if (!M || !M.mesh || !M.R || M._vrRobeFixed) return;
+  M._vrRobeFixed = 1;
+  const m = M.mesh, bix = M.R.bix;
+  if (!m.pos || !m.bone || !m.bw) return;
+  const shinSet = new Set([bix.LeftLeg, bix.RightLeg].filter(x => x != null));
+  const bootSet = new Set([bix.LeftFoot, bix.RightFoot].filter(x => x != null));
+  const n = m.count;
+  for (let k = 0; k < n; k++) {
+    const b0 = m.bone[k * 2] | 0;
+    const y = m.pos[k * 3 + 1];
+    if ((shinSet.has(b0) || bootSet.has(b0)) && y > 0.095 && y < 0.22) {
+      const kS = smoothstep(0.095, 0.16, y);
+      m.pos[k * 3]     *= (1.0 - 0.14 * kS);
+      m.pos[k * 3 + 2] *= (1.0 - 0.20 * kS);
+    }
+  }
+  if (m.gl && m.gl.clear) m.gl.clear();
+}
+
+// ---- 2. FAST, PURPOSEFUL C2 CATMULL-ROM KEYFRAMES WITH ANCHORED MARTIAL FOOTWORK ----
+// Foot channels: lf/rf = [dx, dy, dz] displacement from each boot's exact rest position!
+//   dy = 0.000 -> boot sole planted dead-solid on the stone dais (ZERO floor slide while anchored!)
+//   dy = +0.04..+0.068 -> crisp visible martial step lift as the moving foot strides out/forward!
+//   lfy/rfy = foot yaw (rad), lfp/rfp = foot pitch (rad: + heel rises on toes, - toes up for heel-strike)
+const GUARD_POSE = {
+  hy: -0.14, tw: 0.12, bend: 0.02, drop: 0.018, hx: -0.008, hz: 0.005, nod: -0.03,
+  hilt: [-0.10, 0.67, 0.25], blade: [0.16, 0.76, 0.63], edgeHint: [-0.35, 0.62, 0.70],
+  lf: [ 0.024, 0.000,  0.048], lfy:  0.18, lfp:  0.00,
+  rf: [-0.024, 0.000, -0.048], rfy: -0.26, rfp:  0.00,
+};
+
+// Move 0A: Warden's Cut — Strike A (High-Right -> Low-Left Diagonal Cleave; impact at 0.28s!)
+// Footwork: Right boot steps back-right and PINS SOLID [-0.048, 0, -0.095]; Left boot lifts clearly & STOMPS forward-left!
+const KEYS_CUT_A = [
+  [0.00, GUARD_POSE],
+  // Right boot takes a quick anchor step back-right; hips load back over right leg
+  [0.08, { hy: -0.34, tw: -0.32, bend: -0.03, drop: 0.028, hx: -0.036, hz: -0.036, nod: 0.01,
+    hilt: [-0.16, 0.83, 0.17], blade: [-0.26, 0.88, -0.39], edgeHint: [0.25, 0.40, 0.88],
+    lf: [ 0.024, 0.000,  0.048], lfy:  0.14, lfp:  0.00,
+    rf: [-0.048, 0.024, -0.095], rfy: -0.44, rfp:  0.08 }],
+  // Right boot PLANTS SOLID at [-0.048, 0, -0.095]; Lead left boot skims cleanly forward-left!
+  [0.16, { hy: -0.48, tw: -0.48, bend: -0.06, drop: 0.038, hx: -0.048, hz: -0.048, nod: 0.03,
+    hilt: [-0.17, 0.94, 0.09], blade: [-0.38, 0.58, -0.72], edgeHint: [0.34, 0.22, 0.91],
+    lf: [ 0.056, 0.028,  0.055], lfy:  0.16, lfp: -0.10,
+    rf: [-0.048, 0.000, -0.095], rfy: -0.52, rfp:  0.00 }],
+  // Left boot drives forward-left into heel-strike while rear right stays PINNED at [-0.048, z=-0.095]!
+  [0.23, { hy: -0.10, tw: -0.04, bend:  0.07, drop: 0.054, hx:  0.010, hz:  0.032, nod: 0.01,
+    hilt: [-0.07, 0.85, 0.29], blade: [-0.12, 0.58,  0.80], edgeHint: [0.42, -0.68, 0.60],
+    lf: [ 0.082, 0.018,  0.142], lfy:  0.26, lfp: -0.12,
+    rf: [-0.048, 0.008, -0.095], rfy: -0.32, rfp:  0.16 }],
+  // IMPACT (0.28s): Left boot STOMPS hard forward-left [+0.088, 0, +0.168]; pinned rear right pushes up onto toes!
+  [0.28, { hy:  0.20, tw:  0.32, bend:  0.15, drop: 0.074, hx:  0.042, hz:  0.072, nod: 0.04,
+    hilt: [ 0.06, 0.63, 0.36], blade: [ 0.14, -0.08,  0.98], edgeHint: [0.60, -0.78, 0.15],
+    lf: [ 0.088, 0.000,  0.168], lfy:  0.32, lfp:  0.00,
+    rf: [-0.048, 0.022, -0.095], rfy: -0.06, rfp:  0.34 }],
+  // Follow-through: left stays planted solid; rear right heel stays pivoted on ball of foot
+  [0.37, { hy:  0.34, tw:  0.44, bend:  0.17, drop: 0.076, hx:  0.050, hz:  0.068, nod: 0.04,
+    hilt: [ 0.17, 0.54, 0.28], blade: [ 0.72, -0.38,  0.58], edgeHint: [0.64, -0.56, -0.52],
+    lf: [ 0.088, 0.000,  0.168], lfy:  0.34, lfp:  0.00,
+    rf: [-0.044, 0.020, -0.090], rfy:  0.06, rfp:  0.30 }],
+  // Crisp recovery step: right settles flat while left lifts & steps cleanly back to guard!
+  [0.52, { hy:  0.22, tw:  0.28, bend:  0.10, drop: 0.044, hx:  0.016, hz:  0.026, nod: 0.02,
+    hilt: [ 0.14, 0.57, 0.27], blade: [ 0.62, -0.28,  0.72], edgeHint: [0.54, -0.46, -0.70],
+    lf: [ 0.058, 0.026,  0.105], lfy:  0.24, lfp:  0.10,
+    rf: [-0.032, 0.000, -0.064], rfy: -0.18, rfp:  0.00 }],
+  [0.68, GUARD_POSE],
+];
+
+// Move 0B: Warden's Cut — Strike B (Low-Left -> High-Right Rising Counter-Slash; impact at 0.28s!)
+// Footwork: Left boot PINS SOLID [+0.064, 0, +0.068]; Right boot swings WIDE outside right hem & PASSES FORWARD to stomp!
+const KEYS_CUT_B = [
+  [0.00, { hy:  0.26, tw:  0.32, bend:  0.10, drop: 0.052, hx:  0.036, hz:  0.042, nod: 0.02,
+    hilt: [ 0.15, 0.56, 0.27], blade: [ 0.66, -0.32,  0.68], edgeHint: [-0.54, 0.46, 0.70],
+    lf: [ 0.064, 0.000,  0.068], lfy:  0.28, lfp:  0.00,
+    rf: [-0.044, 0.014, -0.082], rfy: -0.08, rfp:  0.18 }],
+  // Weight sinks onto planted left leg; rear right boot LIFTS CLEARLY and swings out wide to pass!
+  [0.09, { hy:  0.42, tw:  0.44, bend:  0.12, drop: 0.058, hx:  0.048, hz:  0.024, nod: 0.03,
+    hilt: [ 0.19, 0.54, 0.19], blade: [ 0.84, -0.24, -0.48], edgeHint: [-0.46, 0.55, 0.70],
+    lf: [ 0.064, 0.000,  0.068], lfy:  0.38, lfp:  0.00,
+    rf: [-0.072, 0.026, -0.048], rfy:  0.08, rfp:  0.10 }],
+  [0.16, { hy:  0.46, tw:  0.48, bend:  0.10, drop: 0.054, hx:  0.042, hz:  0.012, nod: 0.02,
+    hilt: [ 0.20, 0.55, 0.15], blade: [ 0.76, -0.16, -0.63], edgeHint: [-0.52, 0.58, 0.62],
+    lf: [ 0.064, 0.000,  0.068], lfy:  0.44, lfp:  0.00,
+    rf: [-0.098, 0.028,  0.045], rfy: -0.08, rfp: -0.08 }],
+  // Right boot drives forward past the planted left leg!
+  [0.23, { hy:  0.10, tw:  0.06, bend:  0.06, drop: 0.050, hx: -0.012, hz:  0.048, nod: 0.00,
+    hilt: [ 0.09, 0.62, 0.33], blade: [ 0.50,  0.05,  0.86], edgeHint: [-0.75, 0.55, 0.36],
+    lf: [ 0.064, 0.008,  0.068], lfy:  0.22, lfp:  0.12,
+    rf: [-0.094, 0.018,  0.140], rfy: -0.26, rfp: -0.12 }],
+  // IMPACT (0.28s): Right boot STOMPS hard forward-right [-0.086, 0, +0.172] while left anchors behind on toes!
+  [0.28, { hy: -0.20, tw: -0.30, bend:  0.03, drop: 0.060, hx: -0.044, hz:  0.080, nod: -0.02,
+    hilt: [-0.04, 0.71, 0.36], blade: [-0.14,  0.24,  0.96], edgeHint: [-0.82, 0.56, 0.08],
+    lf: [ 0.064, 0.018,  0.020], lfy: -0.04, lfp:  0.28,
+    rf: [-0.086, 0.000,  0.172], rfy: -0.34, rfp:  0.00 }],
+  [0.37, { hy: -0.36, tw: -0.44, bend: -0.02, drop: 0.048, hx: -0.050, hz:  0.068, nod: -0.03,
+    hilt: [-0.17, 0.82, 0.24], blade: [-0.70,  0.50,  0.50], edgeHint: [-0.50, 0.62, -0.60],
+    lf: [ 0.058, 0.014,  0.014], lfy: -0.08, lfp:  0.22,
+    rf: [-0.086, 0.000,  0.172], rfy: -0.36, rfp:  0.00 }],
+  // Crisp step-back reset: right boot lifts high-clean & steps back to rear guard while left anchors!
+  [0.52, { hy: -0.24, tw: -0.16, bend:  0.00, drop: 0.028, hx: -0.016, hz:  0.024, nod: -0.02,
+    hilt: [-0.14, 0.76, 0.24], blade: [-0.34,  0.68,  0.65], edgeHint: [-0.40, 0.65, -0.64],
+    lf: [ 0.034, 0.000,  0.034], lfy:  0.12, lfp:  0.00,
+    rf: [-0.072, 0.028,  0.052], rfy: -0.30, rfp:  0.10 }],
+  [0.68, GUARD_POSE],
+];
+
+// Move 1: Warden's Oath — Overhead Heave -> RAZOR-EDGE-FIRST Vertical Greatsword Slam + Deep Forward Lunge-Stomp! (0.28s!)
+// Blade orientation fix: edgeHint stays strictly in the vertical YZ swing plane (cutting edge leads straight DOWN!),
+// NEVER [1, 0, 0] (which slapped flat-side first!).
+// Footwork: Right boot steps back & PINS SOLID [-0.052, 0, -0.112]; Left boot lifts & STOMPS hard forward [+0.082, 0, +0.178]!
+const KEYS_OATH = [
+  [0.00, GUARD_POSE],
+  // Right boot takes a decisive rear anchor step while greatsword raises EDGE-FORWARD overhead!
+  [0.10, { hy: -0.05, tw: -0.03, bend: -0.05, drop: 0.018, hx: -0.014, hz: -0.038, nod: -0.06,
+    hilt: [-0.01, 0.88, 0.22], blade: [ 0.01,  0.92,  0.39], edgeHint: [0.00, -0.39,  0.92],
+    lf: [ 0.024, 0.000,  0.048], lfy:  0.14, lfp:  0.00,
+    rf: [-0.052, 0.024, -0.112], rfy: -0.28, rfp:  0.08 }],
+  // Right boot PINS SOLID at [-0.052, 0, -0.112]; Left boot skims low & coiled ready to lunge!
+  [0.18, { hy:  0.00, tw:  0.00, bend: -0.10, drop: 0.016, hx: -0.012, hz: -0.054, nod: -0.12,
+    hilt: [ 0.00, 0.99, 0.14], blade: [ 0.00,  0.76, -0.65], edgeHint: [0.00,  0.65,  0.76],
+    lf: [ 0.052, 0.026,  0.032], lfy:  0.14, lfp: -0.08,
+    rf: [-0.052, 0.000, -0.112], rfy: -0.32, rfp:  0.00 }],
+  // Explosive EDGE-FIRST downward cleave + forward left-boot drive (rear right STAYS PINNED at z=-0.112!)
+  [0.24, { hy:  0.00, tw:  0.02, bend:  0.07, drop: 0.048, hx:  0.012, hz:  0.040, nod: -0.02,
+    hilt: [ 0.00, 0.78, 0.34], blade: [ 0.00,  0.48,  0.88], edgeHint: [0.00, -0.88,  0.48],
+    lf: [ 0.078, 0.018,  0.148], lfy:  0.16, lfp: -0.12,
+    rf: [-0.052, 0.012, -0.112], rfy: -0.24, rfp:  0.18 }],
+  // IMPACT (0.28s): Greatsword slams low & horizontal straight ahead RAZOR-EDGE DOWN! Left boot STOMPS hard, rear heel rises!
+  [0.28, { hy:  0.02, tw:  0.03, bend:  0.22, drop: 0.080, hx:  0.024, hz:  0.082, nod:  0.10,
+    hilt: [ 0.00, 0.40, 0.36], blade: [ 0.00, -0.22,  0.975], edgeHint: [0.00, -0.975, -0.22],
+    lf: [ 0.084, 0.000,  0.178], lfy:  0.18, lfp:  0.00,
+    rf: [-0.052, 0.024, -0.112], rfy: -0.16, rfp:  0.36 }],
+  [0.36, { hy:  0.02, tw:  0.03, bend:  0.25, drop: 0.086, hx:  0.026, hz:  0.086, nod:  0.12,
+    hilt: [ 0.00, 0.36, 0.37], blade: [ 0.00, -0.26,  0.965], edgeHint: [0.00, -0.965, -0.26],
+    lf: [ 0.084, 0.000,  0.178], lfy:  0.18, lfp:  0.00,
+    rf: [-0.052, 0.026, -0.112], rfy: -0.16, rfp:  0.38 }],
+  // Heroic commanded lunge hold (both boots locked on the dais while the flaming-gold wave surges forward!)
+  [0.72, { hy:  0.01, tw:  0.02, bend:  0.20, drop: 0.074, hx:  0.020, hz:  0.074, nod:  0.08,
+    hilt: [ 0.00, 0.39, 0.36], blade: [ 0.00, -0.22,  0.975], edgeHint: [0.00, -0.975, -0.22],
+    lf: [ 0.084, 0.000,  0.178], lfy:  0.18, lfp:  0.00,
+    rf: [-0.052, 0.022, -0.112], rfy: -0.18, rfp:  0.32 }],
+  // Push off lead boot -> clean visible step back into guard!
+  [0.92, { hy: -0.06, tw:  0.02, bend:  0.06, drop: 0.032, hx: -0.006, hz:  0.022, nod:  0.00,
+    hilt: [-0.04, 0.62, 0.31], blade: [ 0.08,  0.35,  0.93], edgeHint: [-0.15, -0.92,  0.36],
+    lf: [ 0.054, 0.026,  0.105], lfy:  0.18, lfp:  0.10,
+    rf: [-0.038, 0.000, -0.078], rfy: -0.22, rfp:  0.00 }],
+  [1.12, GUARD_POSE],
+];
+
+// Move 2: Hold Fast — Decisive Wide-Stance Warden Stomp + Skyward Two-Handed Greatsword Vigil! (locks at 0.24s!)
+const HOLD_POSE = {
+  hy: 0.00, tw: 0.00, bend: -0.05, drop: 0.040, hx: 0.00, hz: 0.010, nod: -0.10,
+  hilt: [0.00, 0.94, 0.22], blade: [0.00, 0.994, 0.11], edgeHint: [0.0, -0.11, 0.994],
+  lf: [ 0.080, 0.000,  0.066], lfy:  0.34, lfp:  0.00,
+  rf: [-0.080, 0.000, -0.052], rfy: -0.36, rfp:  0.00,
+};
+const KEYS_HOLD_IN = [
+  [0.00, GUARD_POSE],
+  // Crisp athletic step-out lifting left boot wide into an unbreakable square Warden stance!
+  [0.11, { hy: -0.04, tw: 0.02, bend: -0.02, drop: 0.028, hx: -0.018, hz: 0.008, nod: -0.04,
+    hilt: [0.00, 0.76, 0.27], blade: [0.02, 0.95, 0.31], edgeHint: [0.0, -0.31, 0.95],
+    lf: [ 0.072, 0.026,  0.064], lfy:  0.28, lfp: -0.08,
+    rf: [-0.058, 0.016, -0.054], rfy: -0.32, rfp:  0.06 }],
+  // STOMP PLANT (0.24s): Both armored boots slam wide into the stone dais!
+  [0.24, { hy:  0.00, tw: 0.00, bend: -0.08, drop: 0.050, hx:  0.000, hz: 0.012, nod: -0.14,
+    hilt: [0.00, 0.98, 0.21], blade: [0.00, 0.996, 0.09], edgeHint: [0.0, -0.09, 0.996],
+    lf: [ 0.084, 0.000,  0.070], lfy:  0.36, lfp:  0.00,
+    rf: [-0.084, 0.000, -0.056], rfy: -0.38, rfp:  0.00 }],
+  [0.36, HOLD_POSE],
+];
+
+// Move 3: The Last Gate — 1.68s 3-Part Heroic Combo with Anchored Martial Footwork!
+//   Part 1: Left anchors while Right lifts & steps wide back-right [-0.084, 0, -0.118]
+//   Part 2: Right stays pinned back-right while Left lifts & STOMPS wide forward-left [+0.098, 0, +0.155] into the 190° sweep!
+//   Part 3: Left steps back & anchors while Right lifts & STOMPS hard forward-right [-0.082, 0, +0.178] on the Seal-Cut!
+function gateSweepPose(deg, y, dirSign, extra) {
+  const a = deg * Math.PI / 180;
+  const s = Math.sin(a), c = Math.cos(a);
+  const bx = s, bz = c;
+  const ex = c * dirSign, ez = -s * dirSign;
+  return Object.assign({
+    hy: 0.38 * s, tw: 0.52 * s, bend: 0.08, drop: 0.066, hx: 0.052 * s, hz: 0.075 * Math.max(0, c), nod: 0.02,
+    hilt: [0.14 * s, y, 0.34 - 0.08 * (1 - c)],
+    blade: [bx, 0.04 + 0.06 * Math.abs(s), bz],
+    edgeHint: [ex, 0.08, ez],
+  }, extra || {});
+}
+
+const KEYS_GATE = [
+  [0.00, GUARD_POSE],
+  // Part 1: Left stays planted; Right lifts clearly & steps wide back-right to load massive rotational torque!
+  [0.16, { hy: -0.24, tw: -0.22, bend: -0.05, drop: 0.030, hx: -0.032, hz: -0.032, nod: -0.04,
+    hilt: [-0.10, 0.86, 0.24], blade: [-0.22, 0.88, 0.42], edgeHint: [0.35, -0.35, 0.86],
+    lf: [ 0.024, 0.000,  0.048], lfy:  0.14, lfp:  0.00,
+    rf: [-0.072, 0.026, -0.105], rfy: -0.48, rfp:  0.10 }],
+  // Right PINS SOLID wide back-right [-0.084, 0, -0.118]; Left skims low ready to drive forward-left!
+  [0.34, { hy: -0.54, tw: -0.60, bend:  0.04, drop: 0.060, hx: -0.058, hz: -0.054, nod: 0.02,
+    hilt: [-0.22, 0.74, 0.14], blade: [-0.82, 0.16, -0.55], edgeHint: [0.56, 0.04, -0.82],
+    lf: [ 0.052, 0.026,  0.044], lfy: -0.06, lfp: -0.08,
+    rf: [-0.084, 0.000, -0.118], rfy: -0.64, rfp:  0.00 }],
+  // Part 2: Blazing 190° horizontal road sweep — Left drives wide-forward & STOMPS at 0.54s while Right stays PINNED!
+  [0.45, gateSweepPose(-76, 0.72, +1, {
+    hx: -0.024, hz: 0.020,
+    lf: [ 0.084, 0.018,  0.128], lfy:  0.12, lfp: -0.10,
+    rf: [-0.084, 0.010, -0.118], rfy: -0.46, rfp:  0.16,
+  })],
+  [0.54, gateSweepPose(  6, 0.70, +1, {
+    hx:  0.024, hz: 0.070,
+    lf: [ 0.098, 0.000,  0.164], lfy:  0.30, lfp:  0.00,
+    rf: [-0.084, 0.022, -0.118], rfy: -0.10, rfp:  0.30,
+  })],
+  // Left stays PINNED at [+0.098, 0, +0.164]; Right skims cleanly around the follow-through turn!
+  [0.64, gateSweepPose( 90, 0.70, +1, {
+    hx:  0.058, hz: 0.062,
+    lf: [ 0.098, 0.000,  0.164], lfy:  0.48, lfp:  0.00,
+    rf: [-0.032, 0.026, -0.062], rfy:  0.32, rfp:  0.16,
+  })],
+  [0.74, gateSweepPose(108, 0.71, +1, { drop: 0.068,
+    hx:  0.054, hz: 0.048,
+    lf: [ 0.098, 0.000,  0.164], lfy:  0.54, lfp:  0.00,
+    rf: [-0.022, 0.000, -0.032], rfy:  0.42, rfp:  0.00,
+  })],
+  // Part 3: Dynamic gather — Left steps back to anchor [+0.042, 0, -0.088], Right skims forward for final lunge!
+  [0.86, { hy:  0.20, tw:  0.12, bend: -0.05, drop: 0.032, hx:  0.018, hz: -0.018, nod: -0.08,
+    hilt: [ 0.08, 0.92, 0.20], blade: [ 0.34, 0.86, -0.38], edgeHint: [-0.30, 0.42, 0.86],
+    lf: [ 0.064, 0.026,  0.035], lfy:  0.26, lfp:  0.08,
+    rf: [-0.032, 0.000, -0.038], rfy:  0.06, rfp:  0.00 }],
+  [0.96, { hy: -0.06, tw: -0.08, bend: -0.10, drop: 0.018, hx: -0.014, hz: -0.044, nod: -0.12,
+    hilt: [-0.02, 1.00, 0.15], blade: [-0.06, 0.74, -0.67], edgeHint: [0.05, 0.67, 0.74],
+    lf: [ 0.044, 0.000, -0.095], lfy:  0.14, lfp:  0.00,
+    rf: [-0.064, 0.028,  0.036], rfy: -0.12, rfp: -0.08 }],
+  [1.02, { hy:  0.02, tw:  0.04, bend:  0.05, drop: 0.048, hx: -0.018, hz:  0.042, nod: -0.02,
+    hilt: [ 0.00, 0.88, 0.31], blade: [ 0.02, 0.48,  0.88], edgeHint: [0.15, -0.86, 0.48],
+    lf: [ 0.044, 0.012, -0.095], lfy:  0.08, lfp:  0.18,
+    rf: [-0.080, 0.018,  0.146], rfy: -0.18, rfp: -0.12 }],
+  // SEAL-CUT IMPACT (1.06s): Right boot STOMPS hard forward-right [-0.084, 0, +0.178]; pinned Left pushes onto toes!
+  [1.06, { hy:  0.14, tw:  0.22, bend:  0.18, drop: 0.080, hx: -0.028, hz:  0.084, nod: 0.08,
+    hilt: [ 0.04, 0.60, 0.36], blade: [ 0.08, -0.22,  0.97], edgeHint: [0.28, -0.94, -0.18],
+    lf: [ 0.044, 0.024, -0.095], lfy:  0.02, lfp:  0.34,
+    rf: [-0.084, 0.000,  0.178], rfy: -0.22, rfp:  0.00 }],
+  [1.18, { hy:  0.22, tw:  0.28, bend:  0.20, drop: 0.084, hx: -0.024, hz:  0.078, nod: 0.10,
+    hilt: [ 0.10, 0.54, 0.32], blade: [ 0.32, -0.44,  0.84], edgeHint: [0.38, -0.82, -0.44],
+    lf: [ 0.044, 0.022, -0.095], lfy:  0.04, lfp:  0.30,
+    rf: [-0.084, 0.000,  0.178], rfy: -0.22, rfp:  0.00 }],
+  // Crisp two-step martial reset: right lifts & steps back while left settles forward to guard!
+  [1.42, { hy:  0.08, tw:  0.14, bend:  0.10, drop: 0.042, hx: -0.006, hz:  0.026, nod: 0.04,
+    hilt: [ 0.06, 0.61, 0.30], blade: [ 0.24, -0.20,  0.95], edgeHint: [0.32, -0.78, -0.54],
+    lf: [ 0.036, 0.000, -0.022], lfy:  0.14, lfp:  0.00,
+    rf: [-0.062, 0.026,  0.068], rfy: -0.24, rfp:  0.10 }],
+  [1.68, GUARD_POSE],
+];
+
+function evalKeysScalar(keys, prop, t) {
+  const n = keys.length;
+  if (t <= keys[0][0]) return keys[0][1][prop];
+  if (t >= keys[n - 1][0]) return keys[n - 1][1][prop];
+  let i = 0;
+  while (i < n - 2 && keys[i + 1][0] <= t) i++;
+  const t0 = keys[i][0], t1 = keys[i + 1][0], h = Math.max(1e-4, t1 - t0);
+  const u = (t - t0) / h, u2 = u * u, u3 = u2 * u;
+  const v0 = keys[i][1][prop], v1 = keys[i + 1][1][prop];
+  const m0 = i > 0 ? (v1 - keys[i - 1][1][prop]) / Math.max(1e-4, t1 - keys[i - 1][0]) : 0;
+  const m1 = i + 2 < n ? (keys[i + 2][1][prop] - v0) / Math.max(1e-4, keys[i + 2][0] - t0) : 0;
+  return v0 * (2 * u3 - 3 * u2 + 1) + m0 * h * (u3 - 2 * u2 + u) + v1 * (-2 * u3 + 3 * u2) + m1 * h * (u3 - u2);
+}
+
+function evalKeysVec(keys, prop, t) {
+  const n = keys.length;
+  if (t <= keys[0][0]) return keys[0][1][prop].slice();
+  if (t >= keys[n - 1][0]) return keys[n - 1][1][prop].slice();
+  let i = 0;
+  while (i < n - 2 && keys[i + 1][0] <= t) i++;
+  const t0 = keys[i][0], t1 = keys[i + 1][0], h = Math.max(1e-4, t1 - t0);
+  const u = (t - t0) / h, u2 = u * u, u3 = u2 * u;
+  const a0 = keys[i][1][prop], a1 = keys[i + 1][1][prop];
+  const out = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const v0 = a0[c], v1 = a1[c];
+    const m0 = i > 0 ? (v1 - keys[i - 1][1][prop][c]) / Math.max(1e-4, t1 - keys[i - 1][0]) : 0;
+    const m1 = i + 2 < n ? (keys[i + 2][1][prop][c] - v0) / Math.max(1e-4, keys[i + 2][0] - t0) : 0;
+    out[c] = v0 * (2 * u3 - 3 * u2 + 1) + m0 * h * (u3 - 2 * u2 + u) + v1 * (-2 * u3 + 3 * u2) + m1 * h * (u3 - u2);
+  }
+  return out;
+}
+
+// Monotone piecewise-linear + cubic-Hermite clamp for foot positions so pinned boots NEVER overshoot/wiggle on the floor!
+function evalFootVec(keys, prop, t) {
+  const n = keys.length;
+  if (t <= keys[0][0]) return keys[0][1][prop].slice();
+  if (t >= keys[n - 1][0]) return keys[n - 1][1][prop].slice();
+  let i = 0;
+  while (i < n - 2 && keys[i + 1][0] <= t) i++;
+  const t0 = keys[i][0], t1 = keys[i + 1][0], h = Math.max(1e-4, t1 - t0);
+  const u = (t - t0) / h;
+  const a0 = keys[i][1][prop], a1 = keys[i + 1][1][prop];
+  // Smoothstep for horizontal step transitions; zero overshoot when a0 === a1 (pinned anchor boot stays 100% LOCKED!)
+  const s = u * u * (3 - 2 * u);
+  return [
+    a0[0] + (a1[0] - a0[0]) * s,
+    Math.max(0.0, a0[1] + (a1[1] - a0[1]) * s),
+    a0[2] + (a1[2] - a0[2]) * s,
+  ];
+}
+
+function sampleFluidKeys(keys, t) {
+  const tMax = keys[keys.length - 1][0];
+  const leadMask = smoothstep(0.0, 0.09, t) * smoothstep(tMax, tMax - 0.12, t);
+  const tFeet  = clamp(t + 0.032 * leadMask, 0, tMax);
+  const tHips  = clamp(t + 0.026 * leadMask, 0, tMax);
+  const tSpine = clamp(t + 0.014 * leadMask, 0, tMax);
+  const tArms  = clamp(t, 0, tMax);
+  const lf = evalFootVec(keys, 'lf', tFeet);
+  const rf = evalFootVec(keys, 'rf', tFeet);
+  return {
+    hy:   evalKeysScalar(keys, 'hy',   tHips),
+    hx:   evalKeysScalar(keys, 'hx',   tHips),
+    hz:   evalKeysScalar(keys, 'hz',   tHips),
+    drop: evalKeysScalar(keys, 'drop', tHips),
+    tw:   evalKeysScalar(keys, 'tw',   tSpine),
+    bend: evalKeysScalar(keys, 'bend', tSpine),
+    nod:  evalKeysScalar(keys, 'nod',  tSpine),
+    hilt:     evalKeysVec(keys, 'hilt', tArms),
+    blade:    vNrm(evalKeysVec(keys, 'blade', tArms)),
+    edgeHint: vNrm(evalKeysVec(keys, 'edgeHint', tArms)),
+    lf, lfy: evalKeysScalar(keys, 'lfy', tFeet), lfp: evalKeysScalar(keys, 'lfp', tFeet),
+    rf, rfy: evalKeysScalar(keys, 'rfy', tFeet), rfp: evalKeysScalar(keys, 'rfp', tFeet),
+  };
+}
+
+// ---- 3. 40-BONE ANALYTICAL KINEMATIC SOLVER + ANCHORED FOOTWORK + 3-AXIS ROBE CLOTH SPRING ----
+function setBone(o, b, R3, pW, restH) {
+  const k = b * 12;
+  o[k]     = R3[0]; o[k + 1] = R3[1]; o[k + 2] = R3[2];
+  o[k + 4] = R3[3]; o[k + 5] = R3[4]; o[k + 6] = R3[5];
+  o[k + 8] = R3[6]; o[k + 9] = R3[7]; o[k + 10] = R3[8];
+  const rH = UMX.mv(R3, restH);
+  o[k + 3]  = pW[0] - rH[0];
+  o[k + 7]  = pW[1] - rH[1];
+  o[k + 11] = pW[2] - rH[2];
+}
+
+function getBoneR(o, b) {
+  const k = b * 12;
+  return [o[k], o[k + 1], o[k + 2], o[k + 4], o[k + 5], o[k + 6], o[k + 8], o[k + 9], o[k + 10]];
+}
+
+function handRot(side, gripDir, fingDir) {
+  const g0 = [0, 0, 1];
+  const f0 = side === 'Left' ? [1, 0, 0] : [-1, 0, 0];
+  const g1 = vNrm(gripDir);
+  let f1 = vSub(fingDir, vSc(g1, vDot(fingDir, g1)));
+  if (vLen(f1) < 0.08) f1 = vCross([0, 1, 0], g1);
+  if (vLen(f1) < 0.08) f1 = vCross([1, 0, 0], g1);
+  f1 = vNrm(f1);
+  return UMX.frame(g0, f0, g1, f1);
+}
+
+function solveTwoBone(R, o, upB, midB, endB, target, pole) {
+  const { B, sub } = R;
+  const S = umXf(o, upB, B[upB].h);
+  const E = umXf(o, midB, B[midB].h);
+  const W = umXf(o, endB, B[endB].h);
+  const l1 = vLen(vSub(E, S)), l2 = vLen(vSub(W, E));
+  const D = vSub(target, S);
+  const rawD = vLen(D);
+  const d = clamp(rawD, Math.abs(l1 - l2) + 0.002, (l1 + l2) * 0.992);
+  const dr = rawD > 1e-5 ? vSc(D, 1 / rawD) : [0, -1, 0];
+  const a = (l1 * l1 - l2 * l2 + d * d) / (2 * d);
+  const h = Math.sqrt(Math.max(0, l1 * l1 - a * a));
+  let pp = vSub(pole, vSc(dr, vDot(pole, dr)));
+  if (vLen(pp) < 1e-4) pp = vCross(dr, [0, 1, 0]);
+  if (vLen(pp) < 1e-4) pp = vCross(dr, [1, 0, 0]);
+  pp = vNrm(pp);
+  const E2 = vAdd(vAdd(S, vSc(dr, a)), vSc(pp, h));
+  const endR0 = getBoneR(o, endB);
+  umTurn(o, sub[B[upB].n], UMX.arc(vSub(E, S), vSub(E2, S)), S);
+  const W2 = umXf(o, endB, B[endB].h);
+  const T2 = vAdd(S, vSc(dr, d));
+  umTurn(o, sub[B[midB].n], UMX.arc(vSub(W2, E2), vSub(T2, E2)), E2);
+  const curEndR = getBoneR(o, endB);
+  const curEndRt = [curEndR[0], curEndR[3], curEndR[6], curEndR[1], curEndR[4], curEndR[7], curEndR[2], curEndR[5], curEndR[8]];
+  umTurn(o, sub[B[endB].n], UMX.mul(endR0, curEndRt), umXf(o, endB, B[endB].h));
+}
+
+function curlFingerChain(R, out, handB, b1, b2, angle1, angle2) {
+  if (b1 == null) return;
+  const { B } = R;
+  const hR = getBoneR(out, handB);
+  const r1 = UMX.mul(hR, UMX.rot(0, 0, 1, angle1));
+  const p1 = umXf(out, handB, B[b1].h);
+  setBone(out, b1, r1, p1, B[b1].h);
+  if (b2 != null) {
+    const r2 = UMX.mul(r1, UMX.rot(0, 0, 1, angle2));
+    const p2 = umXf(out, b1, B[b2].h);
+    setBone(out, b2, r2, p2, B[b2].h);
+  }
+}
+
+function buildVaricPose(R, k, now, animSeed, out) {
+  const { B, bix, sub } = R;
+  const nb = R.nb;
+  const I = UMX.I();
+  for (let b = 0; b < nb; b++) setBone(out, b, I, B[b].h, B[b].h);
+
+  // 1. Unified organic Hips rotation: yaw + forward lean + athletic lateral weight-shift roll
+  const breath = Math.sin(now * 2.1 + (animSeed || 0) * 3.0);
+  const idleShift = Math.sin(now * 1.35 + (animSeed || 0) * 2.1) * 0.008;
+  const hy = k.hy;
+  const bendA = k.bend + breath * 0.012;
+  const hipPivot = B[bix.Hips].h;
+  umTurn(out, sub.Hips, UMX.ry(hy), hipPivot);
+  const hipBendAx = UMX.mv(UMX.ry(hy), [1, 0, 0]);
+  umTurn(out, sub.Hips, UMX.rot(hipBendAx[0], hipBendAx[1], hipBendAx[2], bendA * 0.14), hipPivot);
+  const hipRollAx = UMX.mv(UMX.ry(hy), [0, 0, 1]);
+  umTurn(out, sub.Hips, UMX.rot(hipRollAx[0], hipRollAx[1], hipRollAx[2], -hy * 0.08 - k.hx * 0.30), hipPivot);
+
+  const off = [k.hx + idleShift, -k.drop - breath * 0.004, k.hz];
+  for (let b = 0; b < nb; b++) {
+    out[b * 12 + 3]  += off[0];
+    out[b * 12 + 7]  += off[1];
+    out[b * 12 + 11] += off[2];
+  }
+
+  // 2. Anchored Symmetrical Martial Footwork!
+  //    Rear anchor foot stays PINNED SOLID (generous rear allowance -0.215m behind hips = zero ice-skating!),
+  //    while lead stepping foot strides boldly out beneath the front hem (capped at +0.125m ahead of hips = zero skirt poke!).
+  const lfD = k.lf || GUARD_POSE.lf;
+  const rfD = k.rf || GUARD_POSE.rf;
+  const feet = [
+    ['Left',  lfD, k.lfy != null ? k.lfy : GUARD_POSE.lfy, k.lfp || 0],
+    ['Right', rfD, k.rfy != null ? k.rfy : GUARD_POSE.rfy, k.rfp || 0],
+  ];
+  for (const [sd, disp, fy, fp] of feet) {
+    const upB = bix[sd + 'UpLeg'], legB = bix[sd + 'Leg'], ftB = bix[sd + 'Foot'];
+    const toeB = bix[sd + 'ToeBase'];
+    const sideSign = sd === 'Left' ? 1 : -1;
+    const dx = k.hx + clamp(disp[0] - k.hx, -0.140, 0.140);
+    const dy = clamp(disp[1], 0.0, 0.032);
+    const dz = k.hz + clamp(disp[2] - k.hz, -0.215, 0.118);
+    const restH = B[ftB].h;
+    const ankTarget = [restH[0] + dx, restH[1] + dy, restH[2] + dz];
+
+    const kneePole = UMX.mv(UMX.ry(fy * 0.72 + hy * 0.28), [0.16 * sideSign, 0.14, 1.0]);
+    solveTwoBone(R, out, upB, legB, ftB, ankTarget, kneePole);
+
+    // Rotate boot around its TRUE anatomical ankle center (z = 0.005 in rest, avoiding LeftFoot.h.z = -0.0745 offset!)
+    const ftCur = getBoneR(out, ftB);
+    const ftCurT = [ftCur[0], ftCur[3], ftCur[6], ftCur[1], ftCur[4], ftCur[7], ftCur[2], ftCur[5], ftCur[8]];
+    const Rfoot = UMX.mul(UMX.ry(fy), UMX.rot(1, 0, 0, fp));
+    const trueAnkleRest = [0.088 * sideSign, 0.065, 0.005];
+    const ftPiv = umXf(out, ftB, trueAnkleRest);
+    umTurn(out, sub[sd + 'Foot'], UMX.mul(Rfoot, ftCurT), ftPiv);
+
+    // Keep toes planted flat on the stone dais when the heel rises on push-off (fp > 0)
+    if (toeB != null && fp > 0.02) {
+      const toeAx = UMX.mv(UMX.ry(fy), [1, 0, 0]);
+      const toePiv = umXf(out, toeB, B[toeB].h);
+      umTurn(out, sub[sd + 'ToeBase'] || [toeB], UMX.rot(toeAx[0], toeAx[1], toeAx[2], -fp * 0.85), toePiv);
+    }
+  }
+
+  // 3. Distributed organic Spine twist & lean
+  umTurn(out, sub.Spine,  UMX.ry(k.tw * 0.28), umXf(out, bix.Spine,  B[bix.Spine].h));
+  umTurn(out, sub.Spine1, UMX.ry(k.tw * 0.36), umXf(out, bix.Spine1, B[bix.Spine1].h));
+  umTurn(out, sub.Spine2, UMX.ry(k.tw * 0.36), umXf(out, bix.Spine2, B[bix.Spine2].h));
+
+  const cy = hy + k.tw;
+  const bendAx = UMX.mv(UMX.ry(hy + k.tw * 0.5), [1, 0, 0]);
+  umTurn(out, sub.Spine,  UMX.rot(bendAx[0], bendAx[1], bendAx[2], bendA * 0.26), umXf(out, bix.Spine,  B[bix.Spine].h));
+  umTurn(out, sub.Spine1, UMX.rot(bendAx[0], bendAx[1], bendAx[2], bendA * 0.30), umXf(out, bix.Spine1, B[bix.Spine1].h));
+  umTurn(out, sub.Spine2, UMX.rot(bendAx[0], bendAx[1], bendAx[2], bendA * 0.30), umXf(out, bix.Spine2, B[bix.Spine2].h));
+
+  const chestRollAx = UMX.mv(UMX.ry(cy), [0, 0, 1]);
+  umTurn(out, sub.Spine2, UMX.rot(chestRollAx[0], chestRollAx[1], chestRollAx[2], k.tw * 0.08), umXf(out, bix.Spine2, B[bix.Spine2].h));
+
+  umTurn(out, sub.Neck, UMX.ry(clamp(-cy * 0.28, -0.22, 0.22)), umXf(out, bix.Neck, B[bix.Neck].h));
+  umTurn(out, sub.Head, UMX.ry(clamp(-cy * 0.58, -0.45, 0.45)), umXf(out, bix.Head, B[bix.Head].h));
+  const headAx = UMX.mv(UMX.ry(cy * 0.25), [1, 0, 0]);
+  umTurn(out, sub.Head, UMX.rot(headAx[0], headAx[1], headAx[2], k.nod - bendA * 0.50), umXf(out, bix.Head, B[bix.Head].h));
+
+  // 4. Clavicle follow & arm T-pose drop before IK
+  const gd = vNrm(k.blade);
+  let hilt = k.hilt.slice();
+  const liftK = smoothstep(0.74, 0.98, hilt[1]);
+  const lowK  = smoothstep(0.55, 0.34, hilt[1]);
+  const shR = umXf(out, bix.RightShoulder, B[bix.RightShoulder].h);
+  const shL = umXf(out, bix.LeftShoulder,  B[bix.LeftShoulder].h);
+  const fwdAx = UMX.mv(UMX.ry(cy), [0, 0, 1]);
+  const shTilt = -0.26 * liftK + 0.14 * lowK;
+  if (Math.abs(shTilt) > 0.004) {
+    umTurn(out, sub.RightShoulder, UMX.rot(fwdAx[0], fwdAx[1], fwdAx[2],  shTilt), shR);
+    umTurn(out, sub.LeftShoulder,  UMX.rot(fwdAx[0], fwdAx[1], fwdAx[2], -shTilt), shL);
+  }
+  umTurn(out, sub.RightArm, UMX.rot(0, 0, 1,  1.05), umXf(out, bix.RightArm, B[bix.RightArm].h));
+  umTurn(out, sub.LeftArm,  UMX.rot(0, 0, 1, -1.05), umXf(out, bix.LeftArm,  B[bix.LeftArm].h));
+
+  // 5. Two-handed greatsword orientation (edgeV = cutting edge & crossguard axis!)
+  let edgeV = vSub(k.edgeHint, vSc(gd, vDot(k.edgeHint, gd)));
+  if (vLen(edgeV) < 0.08) edgeV = vCross([0, 1, 0], gd);
+  if (vLen(edgeV) < 0.08) edgeV = vCross([1, 0, 0], gd);
+  edgeV = vNrm(edgeV);
+  let fR = vNrm(vCross(gd, edgeV));
+  const shRPos = umXf(out, bix.RightArm, B[bix.RightArm].h);
+  const shLPos = umXf(out, bix.LeftArm,  B[bix.LeftArm].h);
+  const reachDirR = vNrm(vSub(hilt, shRPos));
+  if (vDot(fR, reachDirR) < -0.45) {
+    edgeV = vSc(edgeV, -1);
+    fR = vSc(fR, -1);
+  }
+  const swordR = UMX.frame([0, 0, 1], [0, 1, 0], gd, edgeV);
+
+  const maxArmReach = 0.56;
+  const midSh = vLerp(shRPos, shLPos, 0.5);
+  const toHilt = vSub(hilt, midSh);
+  const dHilt = vLen(toHilt);
+  if (dHilt > maxArmReach * 0.92) {
+    hilt = vAdd(midSh, vSc(toHilt, (maxArmReach * 0.92) / dHilt));
+  }
+
+  const poleR = UMX.mv(UMX.ry(cy), [-0.66, -0.66 + 0.56 * liftK - 0.15 * lowK, -0.22]);
+  const poleL = UMX.mv(UMX.ry(cy), [ 0.66, -0.66 + 0.56 * liftK - 0.15 * lowK, -0.22]);
+
+  const QhR = handRot('Right', gd, fR);
+  const gripOffR = UMX.mv(QhR, vSub(GR, B[bix.RightHand].h));
+  const wristTargetR = vSub(hilt, gripOffR);
+  solveTwoBone(R, out, bix.RightArm, bix.RightForeArm, bix.RightHand, wristTargetR, poleR);
+  {
+    const curR = getBoneR(out, bix.RightHand);
+    const curRt = [curR[0], curR[3], curR[6], curR[1], curR[4], curR[7], curR[2], curR[5], curR[8]];
+    umTurn(out, sub.RightHand, UMX.mul(QhR, curRt), umXf(out, bix.RightHand, B[bix.RightHand].h));
+  }
+  const actualGripR = umXf(out, bix.RightHand, GR);
+
+  const actualLf = vSub(actualGripR, vSc(gd, LGRIP));
+  let fL = vSub(actualLf, shLPos);
+  fL = vSub(fL, vSc(gd, vDot(fL, gd)));
+  if (vLen(fL) < 0.08) fL = vSc(fR, -1);
+  fL = vNrm(fL);
+  const QhL = handRot('Left', gd, fL);
+  const gripOffL = UMX.mv(QhL, vSub(GL, B[bix.LeftHand].h));
+  const wristTargetL = vSub(actualLf, gripOffL);
+  solveTwoBone(R, out, bix.LeftArm, bix.LeftForeArm, bix.LeftHand, wristTargetL, poleL);
+  {
+    const curL = getBoneR(out, bix.LeftHand);
+    const curLt = [curL[0], curL[3], curL[6], curL[1], curL[4], curL[7], curL[2], curL[5], curL[8]];
+    umTurn(out, sub.LeftHand, UMX.mul(QhL, curLt), umXf(out, bix.LeftHand, B[bix.LeftHand].h));
+  }
+
+  setBone(out, bix.Sword, swordR, actualGripR, GR);
+
+  curlFingerChain(R, out, bix.RightHand, bix.RightIndex1,  bix.RightIndex2,  1.25, 1.10);
+  curlFingerChain(R, out, bix.RightHand, bix.RightMiddle1, bix.RightMiddle2, 1.30, 1.15);
+  curlFingerChain(R, out, bix.RightHand, bix.RightRing1,   bix.RightRing2,   1.30, 1.10);
+  curlFingerChain(R, out, bix.RightHand, bix.RightThumb1,  bix.RightThumb2,  0.55, 0.45);
+
+  curlFingerChain(R, out, bix.LeftHand,  bix.LeftIndex1,   bix.LeftIndex2,  -1.25, -1.10);
+  curlFingerChain(R, out, bix.LeftHand,  bix.LeftMiddle1,  bix.LeftMiddle2, -1.30, -1.15);
+  curlFingerChain(R, out, bix.LeftHand,  bix.LeftRing1,    bix.LeftRing2,   -1.30, -1.10);
+  curlFingerChain(R, out, bix.LeftHand,  bix.LeftThumb1,   bix.LeftThumb2,  -0.55, -0.45);
+}
+
+// ---- 4. REAL 3-AXIS DAMPED PENDULUM CLOTH SPRING ON VARIC'S LOWER ROBE HEM (1,233 VERTS!) ----
+function applyRobeClothSpring(R, out, t, k, dt, now) {
+  if (!R.bix || R.bix.Hem == null) return;
+  const hemB = R.bix.Hem;
+  const C = t._vrCloth || (t._vrCloth = {
+    yaw: 0, vy: 0, pYaw: k.hy,
+    pitch: 0, vp: 0, pBend: k.bend, pHz: k.hz,
+    roll: 0, vr: 0, pHx: k.hx,
+  });
+
+  const lf = k.lf || GUARD_POSE.lf;
+  const rf = k.rf || GUARD_POSE.rf;
+  const strideZ = Math.abs(lf[2] - rf[2]);
+  const strideX = Math.abs(lf[0] - rf[0]);
+  const footMidX = 0.5 * (lf[0] + rf[0]) - k.hx;
+  const footMidZ = 0.5 * (lf[2] + rf[2]) - k.hz;
+
+  if (dt > 0.0005) {
+    const dYaw  = (k.hy - C.pYaw) / dt;
+    const dFwd  = ((k.hz - C.pHz) * 6.4 + (k.bend - C.pBend) * 1.2) / dt;
+    const dSide = ((k.hx - C.pHx) * 7.5 + dYaw * 0.20);
+
+    const ky = 48, cy = 9.0;
+    C.vy += (-dYaw * 0.34 * ky * 0.12 - ky * C.yaw - cy * C.vy) * dt;
+    C.yaw = clamp(C.yaw + C.vy * dt, -0.32, 0.32);
+
+    const kp = 46, cp = 9.0;
+    const gravPitch = -k.bend * 0.10 - footMidZ * 0.24;
+    C.vp += ((dFwd * 0.052 + gravPitch - C.pitch) * kp - cp * C.vp) * dt;
+    C.pitch = clamp(C.pitch + C.vp * dt, -0.12, 0.12);
+
+    const kr = 46, cr = 9.0;
+    const gravRoll = k.hy * 0.05;
+    C.vr += ((-dSide * 0.068 + gravRoll - C.roll) * kr - cr * C.vr) * dt;
+    C.roll = clamp(C.roll + C.vr * dt, -0.10, 0.10);
+
+    C.pYaw = k.hy; C.pBend = k.bend; C.pHz = k.hz; C.pHx = k.hx;
+  }
+
+  const breezeY = Math.sin(now * 2.3 + (t.anim || 0) * 3.0) * 0.028;
+  const breezeP = Math.cos(now * 1.85 + 1.1) * 0.020;
+  const breezeR = Math.sin(now * 2.05 + 2.4) * 0.018;
+
+  const piv = umXf(out, R.bix.Hips, R.B[R.bix.Hips].h);
+  const hemSub = R.sub.Hem || [hemB];
+  umTurn(out, hemSub, UMX.ry(C.yaw + breezeY), piv);
+  const axX = UMX.mv(UMX.ry(k.hy), [1, 0, 0]);
+  umTurn(out, hemSub, UMX.rot(axX[0], axX[1], axX[2], C.pitch + breezeP), piv);
+  const axZ = UMX.mv(UMX.ry(k.hy), [0, 0, 1]);
+  umTurn(out, hemSub, UMX.rot(axZ[0], axZ[1], axZ[2], C.roll + breezeR), piv);
+
+  // Lift hem cleanly during deep anchored lunges so both front stomping boot & rear pushing boot shine clearly!
+  const strideLift = Math.max(0, strideZ - 0.12) * 0.16 + Math.max(0, strideX - 0.06) * 0.12;
+  const liftFix = k.drop * 0.60 + strideLift;
+  const shiftX = clamp(footMidX * 0.30, -0.020, 0.020);
+  const shiftZ = clamp(footMidZ * 0.30, -0.020, 0.020);
+  for (const b of hemSub) {
+    out[b * 12 + 3]  += shiftX;
+    out[b * 12 + 7]  += liftFix;
+    out[b * 12 + 11] += shiftZ;
+  }
+}
+
+// Compute live Varic pose parameters directly from WGPU_VARICLAB.spell!
+function getLiveVaricParams(t, now) {
+  const lab = typeof WGPU_VARICLAB !== 'undefined' ? WGPU_VARICLAB : null;
+  const sp = lab ? lab.spell : null;
+  if (!sp || !sp.active) {
+    // Live-game driver for Hero Varic Dunmoor (ch_varic)
+    const C = t.ab && t.ab.cast;
+    if (C && C.at != null && now >= C.at) {
+      const u = clamp((now - C.at) / Math.max(0.05, C.T), 0, 1);
+      if (C.id === 'ch_wardensoath') return { k: sampleFluidKeys(KEYS_OATH, 0.28 * u), blendRate: 36 };
+      if (C.id === 'ch_holdfast')    return { k: sampleFluidKeys(KEYS_HOLD_IN, 0.24 * u), blendRate: 30 };
+      if (C.id === 'ch_lastgate')    return { k: sampleFluidKeys(KEYS_GATE, 0.34 * u), blendRate: 36 };
+    }
+    const id = t._obId || (t.ab && t.ab.last), at = t._obAt != null ? t._obAt : (t.ab && t.ab.lastAt);
+    const cu = at != null ? now - at : 99;
+    if (id === 'ch_wardensoath' && cu >= 0 && cu < 0.88) {
+      const k = sampleFluidKeys(KEYS_OATH, 0.28 + cu);
+      if (cu < 0.14) {
+        const sh = Math.sin(cu * 68.0) * (1 - cu / 0.14) * 0.010;
+        k.hilt[1] += sh;
+      }
+      return { k, blendRate: 38 };
+    }
+    if (id === 'ch_lastgate' && cu >= 0 && cu < 1.68) {
+      const k = sampleFluidKeys(KEYS_GATE, cu);
+      const dtSeal = cu - 1.06;
+      if (dtSeal >= 0 && dtSeal < 0.14) {
+        const sh = Math.sin(dtSeal * 64.0) * (1 - dtSeal / 0.14) * 0.009;
+        k.hilt[0] += sh;
+      }
+      return { k, blendRate: 40 };
+    }
+    const holdDur = (typeof G !== 'undefined' && G && G.zones && G.zones.some(z => z && z.k === 'ch_holdfast' && z.t === t && z.until > now));
+    if (holdDur || (id === 'ch_holdfast' && cu >= 0 && cu < 5.0)) {
+      if (id === 'ch_holdfast' && cu >= 0 && cu < 0.36) {
+        return { k: sampleFluidKeys(KEYS_HOLD_IN, cu), blendRate: 32 };
+      }
+      const beatPh = (now * 2.0) % 1;
+      const bf = Math.exp(-beatPh * 5.0);
+      const sway = Math.sin(now * 2.4) * 0.022;
+      const shiftX = Math.sin(now * 1.9) * 0.016;
+      return {
+        k: {
+          hy: sway, tw: -sway * 0.5, bend: -0.05 - 0.04 * bf, drop: 0.040 + 0.018 * bf,
+          hx: shiftX, hz: 0.010 + 0.010 * bf, nod: -0.10 - 0.06 * bf,
+          hilt: [0.0, 0.94 + 0.024 * bf, 0.22 - 0.012 * bf],
+          blade: [0.0, 0.994, 0.11 - 0.03 * bf],
+          edgeHint: [0.0, -0.11, 0.994],
+          lf: [ 0.080 + 0.008 * bf, 0.000,  0.066 + 0.010 * bf], lfy:  0.34 + sway * 0.5, lfp: 0.00,
+          rf: [-0.080 - 0.008 * bf, 0.000, -0.052 - 0.008 * bf], rfy: -0.36 + sway * 0.5, rfp: 0.00,
+        },
+        blendRate: 18,
+      };
+    }
+    const s = t.shotT == null ? 9 : t.shotT, w = t.windup || 0, n = t.shots | 0;
+    if (n > 0 && s >= 0 && s < 0.42 && !(w > 0.25 && t.tg)) {
+      const keys = ((n - 1) & 1) ? KEYS_CUT_B : KEYS_CUT_A;
+      return { k: sampleFluidKeys(keys, 0.28 + s), blendRate: 42 };
+    }
+    if (w > 0 && t.tg) {
+      const keys = (n & 1) ? KEYS_CUT_B : KEYS_CUT_A;
+      return { k: sampleFluidKeys(keys, 0.28 * clamp(w, 0, 1)), blendRate: 40 };
+    }
+    return { k: GUARD_POSE, blendRate: 12 };
+  }
+
+  const m = sp.mode | 0;
+
+  if (m === 0) {
+    const keys = sp.strikeAlt === 1 ? KEYS_CUT_B : KEYS_CUT_A;
+    if (sp.phase === 'windup') return { k: sampleFluidKeys(keys, clamp(sp.t, 0, 0.28)), blendRate: 40 };
+    if (sp.phase === 'follow') return { k: sampleFluidKeys(keys, 0.28 + sp.t), blendRate: 42 };
+    return { k: GUARD_POSE, blendRate: 12 };
+  }
+
+  if (m === 1) {
+    if (sp.phase === 'windup') return { k: sampleFluidKeys(KEYS_OATH, clamp(sp.t, 0, 0.28)), blendRate: 38 };
+    if (sp.phase === 'oath_slam') {
+      const k = sampleFluidKeys(KEYS_OATH, 0.28 + sp.t);
+      if (sp.t < 0.14) {
+        const sh = Math.sin(sp.t * 68.0) * (1 - sp.t / 0.14) * 0.010;
+        k.hilt[1] += sh;
+      }
+      return { k, blendRate: 38 };
+    }
+    return { k: GUARD_POSE, blendRate: 12 };
+  }
+
+  if (m === 2) {
+    if (sp.phase === 'windup') return { k: sampleFluidKeys(KEYS_HOLD_IN, clamp(sp.t, 0, 0.24)), blendRate: 32 };
+    if (sp.phase === 'hold') {
+      if (sp.t < 0.12) return { k: sampleFluidKeys(KEYS_HOLD_IN, 0.24 + sp.t), blendRate: 32 };
+      const bf = sp.beatFlash || 0;
+      const sway = Math.sin(now * 2.4) * 0.022;
+      const shiftX = Math.sin(now * 1.9) * 0.016;
+      return {
+        k: {
+          hy: sway, tw: -sway * 0.5, bend: -0.05 - 0.04 * bf, drop: 0.040 + 0.018 * bf,
+          hx: shiftX, hz: 0.010 + 0.010 * bf, nod: -0.10 - 0.06 * bf,
+          hilt: [0.0, 0.94 + 0.024 * bf, 0.22 - 0.012 * bf],
+          blade: [0.0, 0.994, 0.11 - 0.03 * bf],
+          edgeHint: [0.0, -0.11, 0.994],
+          lf: [ 0.080 + 0.008 * bf, 0.000,  0.066 + 0.010 * bf], lfy:  0.34 + sway * 0.5, lfp: 0.00,
+          rf: [-0.080 - 0.008 * bf, 0.000, -0.052 - 0.008 * bf], rfy: -0.36 + sway * 0.5, rfp: 0.00,
+        },
+        blendRate: 18,
+      };
+    }
+    return { k: GUARD_POSE, blendRate: 10 };
+  }
+
+  if (m === 3) {
+    if (sp.phase === 'combo') {
+      const k = sampleFluidKeys(KEYS_GATE, clamp(sp.t, 0, 1.68));
+      const dtSeal = sp.t - 1.06;
+      if (dtSeal >= 0 && dtSeal < 0.14) {
+        const sh = Math.sin(dtSeal * 64.0) * (1 - dtSeal / 0.14) * 0.009;
+        k.hilt[0] += sh;
+      }
+      return { k, blendRate: 40 };
+    }
+    return { k: GUARD_POSE, blendRate: 12 };
+  }
+
+  return { k: GUARD_POSE, blendRate: 12 };
+}
+
+// ---- 5. INSTALL HOOK ON obPose (Varic 'varic' ONLY!) ----
+let installed = false;
+const _tmpPose = new Float32Array(64 * 12);
+
+function install() {
+  if (installed || typeof obPose !== 'function') return false;
+  installed = true;
+  const origObPose = obPose;
+
+  obPose = window.obPose = function (M, t, P, live) {
+    if (!M || !M.S || M.S.mdl !== 'varic' || !live || typeof UMX === 'undefined') {
+      return origObPose.apply(this, arguments);
+    }
+    fixVaricRobe(M);
+
+    const R = M.R, nb = R.nb;
+    const now = (typeof G !== 'undefined' && G && G.time != null) ? G.time : performance.now() * 0.001;
+    const dt = t._vrFluidTm == null ? 0.016 : clamp(now - t._vrFluidTm, 0, 0.06);
+    if (t._vrFluidTm != null && dt <= 1e-6 && t._vrFluidO && t._vrFluidO.length === nb * 12) {
+      R.out.set(t._vrFluidO);
+      return R.out;
+    }
+    t._vrFluidTm = now;
+
+    const { k, blendRate } = getLiveVaricParams(t, now);
+    buildVaricPose(R, k, now, t.anim || 0, _tmpPose);
+
+    if (!t._vrFluidO || t._vrFluidO.length !== nb * 12) {
+      t._vrFluidO = new Float32Array(nb * 12);
+      t._vrFluidO.set(_tmpPose.subarray(0, nb * 12));
+    } else {
+      const alpha = 1 - Math.exp(-dt * blendRate);
+      umBlendPose(R, t._vrFluidO, _tmpPose, alpha, t._vrFluidO);
+    }
+
+    R.out.set(t._vrFluidO);
+    applyRobeClothSpring(R, R.out, t, k, dt, now);
+    return R.out;
+  };
+  return true;
+}
+
+return { install, isInstalled: () => installed };
+})();
+
+}
+
+// ---- 3. NIGHTBLADE BACKSTAB & LOW-DAGGER TELEPORT RIG ----
+if (!window.NB_BACKSTAB_RIG) {
+/* Ravenswood Keep — Nightblades Fast Underarm Backstab Rig (NB_BACKSTAB_RIG v3)
+   CRITICAL REST-SPACE GEOMETRY (from tools/ok_rig.py):
+   - Engine space: +Y up, +Z forward, +X left, -X right.
+   - Forearms hang DOWN (-Y) at rest, while daggers (tip - grip) ALREADY point FORWARD (+Z, perpendicular to forearm!).
+   - Therefore handR/handL MUST aim the dagger's true rest axis [0, 0, 1] directly along wantBladeW (never dir0[hand]!),
+     so the blades NEVER tip upward toward the sky during teleports (out/hopR/hopL/back) or underarm stabs (cutR/cutL/plunge)!
+*/
+window.NB_BACKSTAB_RIG = (function () {
+'use strict';
+
+let installed = false;
+
+const D2R = Math.PI / 180;
+function norm3(v) {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+function cross3(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function dot3(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+function qMul(a, b) {
+  return [
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+  ];
+}
+function qConj(q) { return [-q[0], -q[1], -q[2], q[3]]; }
+function qNorm(q) {
+  const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+  return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
+}
+function qAxis(ax, rad) {
+  const s = Math.sin(rad * 0.5), c = Math.cos(rad * 0.5);
+  const a = norm3(ax);
+  return [a[0] * s, a[1] * s, a[2] * s, c];
+}
+function qRotV(q, v) {
+  const qv = [v[0], v[1], v[2], 0];
+  const r = qMul(qMul(q, qv), qConj(q));
+  return [r[0], r[1], r[2]];
+}
+function qFromTo(aIn, bIn) {
+  const a = norm3(aIn), b = norm3(bIn);
+  const d = dot3(a, b);
+  if (d > 0.9999) return [0, 0, 0, 1];
+  if (d < -0.9999) {
+    let ax = cross3([1, 0, 0], a);
+    if (Math.hypot(ax[0], ax[1], ax[2]) < 1e-3) ax = cross3([0, 0, 1], a);
+    return qAxis(ax, Math.PI);
+  }
+  const c = cross3(a, b);
+  return qNorm([c[0], c[1], c[2], 1 + d]);
+}
+function qEulerYXZ(yawDeg, pitchDeg, rollDeg) {
+  const qy = qAxis([0, 1, 0], yawDeg * D2R);
+  const qx = qAxis([1, 0, 0], pitchDeg * D2R);
+  const qz = qAxis([0, 0, 1], rollDeg * D2R);
+  return qMul(qMul(qy, qx), qz);
+}
+function easeSmooth(u) {
+  const t = Math.max(0, Math.min(1, u));
+  return t * t * (3 - 2 * t);
+}
+function lerp(a, b, t) { return a + (b - a) * t; }
+function lerp3(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]; }
+
+function evalKeys(keys, u) {
+  if (u <= keys[0].t) return keys[0];
+  const last = keys[keys.length - 1];
+  if (u >= last.t) return last;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const a = keys[i], b = keys[i + 1];
+    if (u >= a.t && u <= b.t) {
+      const f = (u - a.t) / Math.max(1e-5, b.t - a.t);
+      const e = a.snap ? Math.pow(f, 0.52) : easeSmooth(f);
+      const out = {};
+      for (const k in a) {
+        if (k === 't' || k === 'snap') continue;
+        out[k] = Array.isArray(a[k]) ? lerp3(a[k], b[k], e) : lerp(a[k], b[k], e);
+      }
+      return out;
+    }
+  }
+  return last;
+}
+
+function sampleClipBase(clip, u, nb) {
+  const fIdx = Math.max(0, Math.min(clip.n - 1, u * (clip.n - 1)));
+  const i0 = Math.min(clip.n - 2, Math.floor(fIdx));
+  const i1 = i0 + 1;
+  const f = fIdx - i0;
+  const qOut = new Float32Array(nb * 4);
+  const tOut = new Float32Array(3);
+  const a0 = i0 * nb * 4, b0 = i1 * nb * 4;
+  for (let k = 0; k < nb * 4; k += 4) {
+    let ax = clip.q[a0 + k], ay = clip.q[a0 + k + 1], az = clip.q[a0 + k + 2], aw = clip.q[a0 + k + 3];
+    let bx = clip.q[b0 + k], by = clip.q[b0 + k + 1], bz = clip.q[b0 + k + 2], bw = clip.q[b0 + k + 3];
+    if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
+    const x = ax + (bx - ax) * f, y = ay + (by - ay) * f, z = az + (bz - az) * f, w = aw + (bw - aw) * f;
+    const l = 1 / (Math.hypot(x, y, z, w) || 1);
+    qOut[k] = x * l; qOut[k + 1] = y * l; qOut[k + 2] = z * l; qOut[k + 3] = w * l;
+  }
+  for (let k = 0; k < 3; k++) tOut[k] = clip.t[i0 * 3 + k] + (clip.t[i1 * 3 + k] - clip.t[i0 * 3 + k]) * f;
+  return { q: qOut, t: tOut };
+}
+
+function getRestDirs(R) {
+  const bix = R.bix, bones = R.bones, dir0 = {};
+  const nextMap = { armR: 'foreR', foreR: 'handR', handR: 'fingR', armL: 'foreL', foreL: 'handL', handL: 'fingL' };
+  for (const nm of ['armR', 'foreR', 'handR', 'armL', 'foreL', 'handL']) {
+    const bi = bix[nm];
+    if (bi == null) continue;
+    const b = bones[bi], cn = nextMap[nm];
+    const childH = (cn && bix[cn] != null) ? bones[bix[cn]].h : b.t;
+    dir0[nm] = norm3([childH[0] - b.h[0], childH[1] - b.h[1], childH[2] - b.h[2]]);
+  }
+  return dir0;
+}
+
+function setQ(arr, off, bi, q) {
+  if (bi == null) return;
+  const k = off + bi * 4;
+  arr[k] = q[0]; arr[k + 1] = q[1]; arr[k + 2] = q[2]; arr[k + 3] = q[3];
+}
+
+// Aims upper arm -> forearm -> ACTUAL DAGGER BLADE AXIS ([0, 0, 1] at rest!) cleanly along wantBladeW!
+function aimArmAndBlade(qArr, off, dir0, parentWorldQ, armBi, foreBi, handBi, armName, foreName, wantArmW, wantForeW, wantBladeW, twistDeg) {
+  const wantArmL = qRotV(qConj(parentWorldQ), norm3(wantArmW));
+  const qArm = qFromTo(dir0[armName], wantArmL);
+  setQ(qArr, off, armBi, qArm);
+  const armWorldQ = qMul(parentWorldQ, qArm);
+
+  const wantForeL = qRotV(qConj(armWorldQ), norm3(wantForeW));
+  const qFore = qMul(qFromTo(dir0[foreName], wantForeL), qAxis(dir0[foreName], twistDeg * D2R));
+  setQ(qArr, off, foreBi, qFore);
+  const foreWorldQ = qMul(armWorldQ, qFore);
+
+  // CRITICAL: At rest, the dagger blade runs along +Z ([0, 0, 1]), NOT down along the arm!
+  // Aiming [0, 0, 1] directly onto wantBladeW guarantees the knife NEVER points up at the sky!
+  const wantBladeL = qRotV(qConj(foreWorldQ), norm3(wantBladeW));
+  const qHand = qFromTo([0, 0, 1], wantBladeL);
+  setQ(qArr, off, handBi, qHand);
+}
+
+// Re-pose EVERY frame of teleport clips (out, hopR, hopL, back) so daggers stay LOW & pointing forward-down throughout vanish AND emerge!
+function rebuildTeleportClip(R, clip, dir0, leadSgn, isBack) {
+  const bix = R.bix, nb = R.bones.length;
+  for (let f = 0; f < clip.n; f++) {
+    const u = f / Math.max(1, clip.n - 1);
+    const off = f * nb * 4;
+    const isEmerge = u >= 0.48;
+    const e = isEmerge ? easeSmooth((u - 0.48) / 0.52) : easeSmooth(u / 0.48);
+
+    // Smooth low crouch folding into smoke (u < 0.48) and stepping out low & coiled (u >= 0.48)
+    const hipYaw = isEmerge ? lerp(-8 * leadSgn, -18 * leadSgn, e) : lerp(0, -10 * leadSgn, e);
+    const chYaw  = isEmerge ? lerp(-8 * leadSgn, -16 * leadSgn, e) : lerp(0, -8 * leadSgn, e);
+    const pitch  = isEmerge ? lerp(18, 13, e) : lerp(12, 22, e);
+    const qHips  = qEulerYXZ(hipYaw, pitch * 0.5, 0);
+    const qSpine = qEulerYXZ(chYaw * 0.45, pitch * 0.5, 0);
+    const qChest = qEulerYXZ(chYaw * 0.55, pitch * 0.35, 0);
+    const qNeck  = qEulerYXZ(-(hipYaw + chYaw) * 0.45, -pitch * 0.45, 0);
+    const qHead  = qEulerYXZ(-(hipYaw + chYaw) * 0.35, -pitch * 0.35, 0);
+    setQ(clip.q, off, bix.hips, qHips);
+    setQ(clip.q, off, bix.spine, qSpine);
+    setQ(clip.q, off, bix.chest, qChest);
+    setQ(clip.q, off, bix.neck, qNeck);
+    setQ(clip.q, off, bix.head, qHead);
+    clip.t[f * 3 + 1] = isEmerge ? lerp(-0.11, -0.072, e) : lerp(-0.072, -0.135, e);
+    clip.t[f * 3 + 2] = isEmerge ? lerp(-0.04, -0.055, e) : lerp(-0.02, -0.04, e);
+
+    const chestW = qMul(qMul(qHips, qSpine), qChest);
+    const clavR = qEulerYXZ(-6, 4, 0), clavL = qEulerYXZ(6, 4, 0);
+    setQ(clip.q, off, bix.clavR, clavR);
+    setQ(clip.q, off, bix.clavL, clavL);
+    const clavRW = qMul(chestW, clavR), clavLW = qMul(chestW, clavL);
+
+    // Arms stay LOW by hips; BOTH daggers explicitly aimed forward-downward ([±0.12, -0.28, 0.95]) — NEVER pointing up!
+    const leadArm   = (!isBack && isEmerge) ? [-0.28 * leadSgn, -0.78, -0.54] : [-0.32 * leadSgn, -0.88, 0.34];
+    const leadFore  = (!isBack && isEmerge) ? [-0.08 * leadSgn, -0.18,  0.98] : [-0.14 * leadSgn, -0.45, 0.88];
+    const leadBlade = (!isBack && isEmerge) ? [-0.05 * leadSgn, -0.04,  0.99] : [-0.12 * leadSgn, -0.35, 0.93];
+
+    const offArm    = [ 0.34 * leadSgn, -0.88,  0.34];
+    const offFore   = [ 0.14 * leadSgn, -0.44,  0.88];
+    const offBlade  = [ 0.12 * leadSgn, -0.34,  0.93];
+
+    if (leadSgn > 0) {
+      aimArmAndBlade(clip.q, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', leadArm, leadFore, leadBlade, 0);
+      aimArmAndBlade(clip.q, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', offArm,  offFore,  offBlade,  0);
+    } else {
+      aimArmAndBlade(clip.q, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', leadArm, leadFore, leadBlade, 0);
+      aimArmAndBlade(clip.q, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', offArm,  offFore,  offBlade,  0);
+    }
+  }
+}
+
+function rebuildStabClip(R, clip, dir0, mode) {
+  const bix = R.bix, nb = R.bones.length;
+  const orig = { n: clip.n, q: clip.q.slice(), t: clip.t.slice() };
+  const N = 28;
+  const qNew = new Float32Array(N * nb * 4);
+  const tNew = new Float32Array(N * 3);
+
+  const isPlunge = (mode === 'plunge');
+  const sgn = (mode === 'cutL') ? -1 : 1;
+
+  // Fast, vicious 1-2 UNDERARM backstabs — elbows stay low by ribs, blades point LEVEL/FORWARD into the victim's back!
+  const keysDoubleUnderarm = [
+    { t: 0.00, hipY: -0.072, hipZ: -0.055, hipYaw: -18 * sgn, spPitch: 15, chYaw: -16 * sgn, chPitch: 10,
+      sArm: [-0.28 * sgn, -0.78, -0.54], sFore: [-0.08 * sgn, -0.18, 0.98], sBlade: [-0.04 * sgn, -0.04, 0.99], sTwist: 0,
+      oArm: [ 0.34 * sgn, -0.88,  0.34], oFore: [ 0.14 * sgn, -0.44, 0.88], oBlade: [ 0.10 * sgn, -0.32, 0.94], oTwist: 0, cape: 14, snap: true },
+    { t: 0.14, hipY: -0.084, hipZ: -0.075, hipYaw: -24 * sgn, spPitch: 17, chYaw: -20 * sgn, chPitch: 11,
+      sArm: [-0.26 * sgn, -0.76, -0.60], sFore: [-0.06 * sgn, -0.14, 0.99], sBlade: [-0.02 * sgn,  0.02, 1.00], sTwist: 0,
+      oArm: [ 0.32 * sgn, -0.86,  0.38], oFore: [ 0.12 * sgn, -0.38, 0.92], oBlade: [ 0.08 * sgn, -0.24, 0.97], oTwist: 0, cape: 18, snap: true },
+    // 0.28: FAST UNDERARM STAB #1! Controlled depth — blade drives cleanly INTO the back (stops in torso, never pokes out chest!)
+    { t: 0.28, hipY: -0.088, hipZ:  0.045, hipYaw:  12 * sgn, spPitch: 19, chYaw:  18 * sgn, chPitch: 11,
+      sArm: [-0.20 * sgn, -0.68,  0.48], sFore: [ 0.02 * sgn,  0.04, 0.99], sBlade: [ 0.04 * sgn,  0.06, 0.99], sTwist: 0,
+      oArm: [ 0.28 * sgn, -0.78, -0.56], oFore: [ 0.08 * sgn, -0.18, 0.98], oBlade: [ 0.04 * sgn, -0.04, 0.99], oTwist: 0, cape: 32 },
+    // 0.42: Rapid rip-out of hand #1; hand #2 coiled low at hip aimed dead-forward!
+    { t: 0.42, hipY: -0.080, hipZ: -0.055, hipYaw:  18 * sgn, spPitch: 17, chYaw:  16 * sgn, chPitch: 10,
+      sArm: [-0.30 * sgn, -0.78, -0.54], sFore: [-0.10 * sgn, -0.22, 0.97], sBlade: [-0.08 * sgn, -0.14, 0.98], sTwist: 0,
+      oArm: [ 0.26 * sgn, -0.76, -0.60], oFore: [ 0.06 * sgn, -0.14, 0.99], oBlade: [ 0.02 * sgn,  0.02, 1.00], oTwist: 0, cape: 22, snap: true },
+    // 0.56: FAST UNDERARM STAB #2! Controlled depth — off-hand drives cleanly into the back!
+    { t: 0.56, hipY: -0.090, hipZ:  0.052, hipYaw: -14 * sgn, spPitch: 20, chYaw: -20 * sgn, chPitch: 11,
+      sArm: [-0.36 * sgn, -0.78, -0.52], sFore: [-0.14 * sgn, -0.28, 0.95], sBlade: [-0.10 * sgn, -0.24, 0.96], sTwist: 0,
+      oArm: [ 0.20 * sgn, -0.66,  0.50], oFore: [-0.02 * sgn,  0.06, 0.99], oBlade: [-0.04 * sgn,  0.08, 0.99], oTwist: 0, cape: 36 },
+    // 0.74: Snappy underarm yank-back!
+    { t: 0.74, hipY: -0.070, hipZ: -0.055, hipYaw:   6 * sgn, spPitch: 14, chYaw:   8 * sgn, chPitch:  8,
+      sArm: [-0.34 * sgn, -0.84, -0.42], sFore: [-0.12 * sgn, -0.34, 0.93], sBlade: [-0.10 * sgn, -0.28, 0.95], sTwist: 0,
+      oArm: [ 0.30 * sgn, -0.80, -0.52], oFore: [ 0.10 * sgn, -0.28, 0.95], oBlade: [ 0.08 * sgn, -0.22, 0.97], oTwist: 0, cape: 18 },
+    // 1.00: Coiled low stealth crouch matching back/hop teleport start!
+    { t: 1.00, hipY: -0.072, hipZ: -0.020, hipYaw:   0,       spPitch: 14, chYaw:   0,       chPitch:  8,
+      sArm: [-0.32 * sgn, -0.88,  0.34], sFore: [-0.14 * sgn, -0.44, 0.88], sBlade: [-0.12 * sgn, -0.34, 0.93], sTwist: 0,
+      oArm: [ 0.32 * sgn, -0.88,  0.34], oFore: [ 0.14 * sgn, -0.44, 0.88], oBlade: [ 0.12 * sgn, -0.34, 0.93], oTwist: 0, cape: 12 },
+  ];
+
+  // Quietus: Low dual-underarm viper coil -> EXPLOSIVE SIMULTANEOUS TWIN-DAGGER UNDERARM SPINE DRIVE -> sharp low rip-out!
+  const keysQuietusUnderarm = [
+    { t: 0.00, hipY: -0.076, hipZ: -0.060, hipYaw: 0, spPitch: 16, chYaw: 0, chPitch: 10,
+      rArm: [-0.28, -0.78, -0.54], rFore: [-0.08, -0.16, 0.98], rBlade: [-0.04, -0.02, 0.99], rTwist: 0,
+      lArm: [ 0.28, -0.78, -0.54], lFore: [ 0.08, -0.16, 0.98], lBlade: [ 0.04, -0.02, 0.99], lTwist: 0, cape: 16, snap: true },
+    { t: 0.16, hipY: -0.092, hipZ: -0.088, hipYaw: 0, spPitch: 18, chYaw: 0, chPitch: 12,
+      rArm: [-0.26, -0.74, -0.62], rFore: [-0.06, -0.12, 0.99], rBlade: [-0.02,  0.04, 1.00], rTwist: 0,
+      lArm: [ 0.26, -0.74, -0.62], lFore: [ 0.06, -0.12, 0.99], lBlade: [ 0.02,  0.04, 1.00], lTwist: 0, cape: 22, snap: true },
+    // 0.30: EXPLOSIVE TWIN-UNDERARM SPINE THRUST! Controlled depth — both blades bury cleanly into the back (never through chest!)
+    { t: 0.30, hipY: -0.096, hipZ:  0.065, hipYaw: 0, spPitch: 22, chYaw: 0, chPitch: 12,
+      rArm: [-0.20, -0.66,  0.52], rFore: [ 0.06,  0.06, 0.99], rBlade: [ 0.06,  0.08, 0.99], rTwist: 0,
+      lArm: [ 0.20, -0.66,  0.52], lFore: [-0.06,  0.06, 0.99], lBlade: [-0.06,  0.08, 0.99], lTwist: 0, cape: 40 },
+    { t: 0.44, hipY: -0.098, hipZ:  0.070, hipYaw: 0, spPitch: 23, chYaw: 0, chPitch: 13,
+      rArm: [-0.18, -0.64,  0.54], rFore: [ 0.08,  0.08, 0.99], rBlade: [ 0.08,  0.08, 0.99], rTwist: 0,
+      lArm: [ 0.18, -0.64,  0.54], lFore: [-0.08,  0.08, 0.99], lBlade: [-0.08,  0.08, 0.99], lTwist: 0, cape: 36, snap: true },
+    { t: 0.66, hipY: -0.068, hipZ: -0.072, hipYaw: 0, spPitch: 12, chYaw: 0, chPitch:  6,
+      rArm: [-0.40, -0.76, -0.52], rFore: [-0.16, -0.32, 0.93], rBlade: [-0.14, -0.26, 0.95], rTwist: 0,
+      lArm: [ 0.40, -0.76, -0.52], lFore: [ 0.16, -0.32, 0.93], lBlade: [ 0.14, -0.26, 0.95], lTwist: 0, cape: 24 },
+    { t: 1.00, hipY: -0.072, hipZ: -0.020, hipYaw: 0, spPitch: 14, chYaw: 0, chPitch:  8,
+      rArm: [-0.32, -0.88,  0.34], rFore: [-0.14, -0.44, 0.88], rBlade: [-0.12, -0.34, 0.93], rTwist: 0,
+      lArm: [ 0.32, -0.88,  0.34], lFore: [ 0.14, -0.44, 0.88], lBlade: [ 0.12, -0.34, 0.93], lTwist: 0, cape: 12 },
+  ];
+
+  for (let f = 0; f < N; f++) {
+    const u = f / (N - 1);
+    const base = sampleClipBase(orig, u, nb);
+    const off = f * nb * 4;
+    qNew.set(base.q, off);
+    const k = evalKeys(isPlunge ? keysQuietusUnderarm : keysDoubleUnderarm, u);
+
+    tNew[f * 3 + 0] = base.t[0];
+    tNew[f * 3 + 1] = k.hipY;
+    tNew[f * 3 + 2] = k.hipZ;
+
+    const qHips  = qEulerYXZ(k.hipYaw, k.spPitch * 0.45, 0);
+    const qSpine = qEulerYXZ(k.chYaw * 0.45, k.spPitch * 0.55, 0);
+    const qChest = qEulerYXZ(k.chYaw * 0.55, k.chPitch, 0);
+    const qNeck  = qEulerYXZ(-(k.hipYaw + k.chYaw) * 0.45, -(k.spPitch + k.chPitch) * 0.45, 0);
+    const qHead  = qEulerYXZ(-(k.hipYaw + k.chYaw) * 0.35, -(k.spPitch + k.chPitch) * 0.35, 0);
+
+    setQ(qNew, off, bix.hips,  qHips);
+    setQ(qNew, off, bix.spine, qSpine);
+    setQ(qNew, off, bix.chest, qChest);
+    setQ(qNew, off, bix.neck,  qNeck);
+    setQ(qNew, off, bix.head,  qHead);
+
+    const chestW = qMul(qMul(qHips, qSpine), qChest);
+    const clavR = qEulerYXZ(-6, 5, 0), clavL = qEulerYXZ(6, 5, 0);
+    setQ(qNew, off, bix.clavR, clavR);
+    setQ(qNew, off, bix.clavL, clavL);
+    const clavRW = qMul(chestW, clavR), clavLW = qMul(chestW, clavL);
+
+    if (isPlunge) {
+      aimArmAndBlade(qNew, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', k.rArm, k.rFore, k.rBlade, k.rTwist);
+      aimArmAndBlade(qNew, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', k.lArm, k.lFore, k.lBlade, k.lTwist);
+    } else if (sgn > 0) {
+      aimArmAndBlade(qNew, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', k.sArm, k.sFore, k.sBlade, k.sTwist);
+      aimArmAndBlade(qNew, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', k.oArm, k.oFore, k.oBlade, k.oTwist);
+    } else {
+      aimArmAndBlade(qNew, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', k.sArm, k.sFore, k.sBlade, k.sTwist);
+      aimArmAndBlade(qNew, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', k.oArm, k.oFore, k.oBlade, k.oTwist);
+    }
+
+    setQ(qNew, off, bix.robeB,  qEulerYXZ(0, -k.cape * 0.65, 0));
+    setQ(qNew, off, bix.robeB2, qEulerYXZ(0, -k.cape * 0.45, 0));
+    setQ(qNew, off, bix.robeF,  qEulerYXZ(0,  k.spPitch * 0.30, 0));
+  }
+
+  clip.n = N;
+  clip.q = qNew;
+  clip.t = tNew;
+  clip.len = (N - 1) / 30;
+}
+
+function install() {
+  if (installed) return true;
+  if (typeof OK2 === 'undefined' || !OK2 || !OK2.ready() || !OK2.R || !OK2.CL) return false;
+  const CL = OK2.CL;
+  if (!CL.cutR || !CL.cutL || !CL.plunge || !CL.out || !CL.hopR || !CL.hopL || !CL.back) return false;
+  const dir0 = getRestDirs(OK2.R);
+  // 1) Fix EVERY teleport clip (out, hopR, hopL, back) so daggers stay LOW & pointing forward-down, NEVER pointing up!
+  rebuildTeleportClip(OK2.R, CL.out,  dir0,  1, false);
+  rebuildTeleportClip(OK2.R, CL.hopR, dir0,  1, false);
+  rebuildTeleportClip(OK2.R, CL.hopL, dir0, -1, false);
+  rebuildTeleportClip(OK2.R, CL.back, dir0,  1, true);
+  // 2) Rebuild cutR, cutL, and plunge with true level/forward underarm backstabs!
+  rebuildStabClip(OK2.R, CL.cutR,   dir0, 'cutR');
+  rebuildStabClip(OK2.R, CL.cutL,   dir0, 'cutL');
+  rebuildStabClip(OK2.R, CL.plunge, dir0, 'plunge');
+  installed = true;
+  return true;
+}
+
+return { install, isInstalled: () => installed };
+})();
+
+}
+
+// ---- 4. SABLE LANCER WARHORSE REARING RUNEFALL RIG ----
+if (!window.SL_REAR_RIG) {
+/* Ravenswood Keep — Sable Lancer Warhorse Rearing Runefall Rig Override (SL_REAR_RIG v1)
+   Upgrades WL2's 40-bone 'skyfall' (Runefall) clip in place with a dramatic, weight-driven
+   warhorse rear-up onto planted hind hooves, pawing front legs, arched neck, billowing cloak,
+   and an explosive front-hoof slam synced with the downward lance drive at t = 0.64s!
+   (All live anchors t.wlTip / t.wlGrip automatically follow the modified bones.)
+*/
+window.SL_REAR_RIG = (function () {
+  'use strict';
+  let installed = false;
+
+  function qMul(ax, ay, az, aw, bx, by, bz, bw) {
+    return [
+      aw * bx + ax * bw + ay * bz - az * by,
+      aw * by - ax * bz + ay * bw + az * bx,
+      aw * bz + ax * by - ay * bx + az * bw,
+      aw * bw - ax * bx - ay * by - az * bz,
+    ];
+  }
+  function qAxisX(a) { const h = a * 0.5; return [Math.sin(h), 0, 0, Math.cos(h)]; }
+  function qAxisY(a) { const h = a * 0.5; return [0, Math.sin(h), 0, Math.cos(h)]; }
+  function qAxisZ(a) { const h = a * 0.5; return [0, 0, Math.sin(h), Math.cos(h)]; }
+  function qNorm(q) {
+    const l = 1 / (Math.hypot(q[0], q[1], q[2], q[3]) || 1);
+    return [q[0] * l, q[1] * l, q[2] * l, q[3] * l];
+  }
+  function sm(a, b, x) {
+    const u = Math.max(0, Math.min(1, (x - a) / Math.max(1e-5, b - a)));
+    return u * u * (3 - 2 * u);
+  }
+  function easeOutCubic(u) { const v = 1 - Math.max(0, Math.min(1, u)); return 1 - v * v * v; }
+  function easeInBack(u) { const x = Math.max(0, Math.min(1, u)); return x * x * (2.4 * x - 1.4); }
+
+  function sampleOrig(c, nb, sec) {
+    const n = c.n;
+    const u = Math.max(0, Math.min(n - 1, sec * 30));
+    const i0 = Math.min(n - 2, Math.floor(u));
+    const i1 = i0 + 1;
+    const f = u - i0;
+    const qOut = new Float32Array(nb * 4);
+    const a = i0 * nb * 4, b = i1 * nb * 4, src = c.q;
+    for (let k = 0; k < nb * 4; k += 4) {
+      const ax = src[a + k], ay = src[a + k + 1], az = src[a + k + 2], aw = src[a + k + 3];
+      let bx = src[b + k], by = src[b + k + 1], bz = src[b + k + 2], bw = src[b + k + 3];
+      if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
+      const x = ax + (bx - ax) * f, y = ay + (by - ay) * f, z = az + (bz - az) * f, w = aw + (bw - aw) * f;
+      const l = 1 / (Math.hypot(x, y, z, w) || 1);
+      qOut[k] = x * l; qOut[k + 1] = y * l; qOut[k + 2] = z * l; qOut[k + 3] = w * l;
+    }
+    const tOut = [
+      c.t[i0 * 3] + (c.t[i1 * 3] - c.t[i0 * 3]) * f,
+      c.t[i0 * 3 + 1] + (c.t[i1 * 3 + 1] - c.t[i0 * 3 + 1]) * f,
+      c.t[i0 * 3 + 2] + (c.t[i1 * 3 + 2] - c.t[i0 * 3 + 2]) * f,
+    ];
+    return { q: qOut, t: tOut };
+  }
+
+  function applyLocal(qArr, bix, rx, ry, rz) {
+    if (bix == null || bix < 0) return;
+    const k = bix * 4;
+    let d = [0, 0, 0, 1];
+    if (rx) { const qx = qAxisX(rx); d = qMul(d[0], d[1], d[2], d[3], qx[0], qx[1], qx[2], qx[3]); }
+    if (ry) { const qy = qAxisY(ry); d = qMul(d[0], d[1], d[2], d[3], qy[0], qy[1], qy[2], qy[3]); }
+    if (rz) { const qz = qAxisZ(rz); d = qMul(d[0], d[1], d[2], d[3], qz[0], qz[1], qz[2], qz[3]); }
+    const out = qNorm(qMul(qArr[k], qArr[k + 1], qArr[k + 2], qArr[k + 3], d[0], d[1], d[2], d[3]));
+    qArr[k] = out[0]; qArr[k + 1] = out[1]; qArr[k + 2] = out[2]; qArr[k + 3] = out[3];
+  }
+
+  function install() {
+    if (installed) return true;
+    if (typeof WL2 === 'undefined' || !WL2 || !WL2.ready() || !WL2.CL || !WL2.CL.skyfall || !WL2.R) return false;
+
+    const R = WL2.R;
+    const B = R.bix;
+    const nb = R.bones.length;
+    const origSky = WL2.CL.skyfall;
+    const origReady = WL2.CL.ready;
+    if (!origSky || !origReady) return false;
+
+    // Build a cinematic 48-frame (1.57s @ 30fps) warhorse rear-up -> hoof slam -> recover Runefall clip!
+    // Exact timings:
+    //   0.00..0.14s: crouch & gather weight onto haunches
+    //   0.14..0.54s: dramatic full rear-up (-44 deg), front hooves pawing in mid-air, lance raised skyward
+    //   0.54..0.68s: explosive front-hoof slam + downward lance drive (exact Runefall trigger at 0.64s!)
+    //   0.68..1.57s: heavy hoof impact bounce & majestic settle back to battle ready
+    const N = 48;
+    const qNew = new Float32Array(N * nb * 4);
+    const tNew = new Float32Array(N * 3);
+
+    for (let i = 0; i < N; i++) {
+      const sec = i / 30;
+      // Map our 1.57s timeline cleanly onto the original skyfall clip's rider/lance rhythm
+      // Original skyfall drives lance down around 0.62s -> match 0.64s cleanly!
+      const origSec = Math.min(origSky.len, sec * (origSky.len / 1.38));
+      const base = sampleOrig(origSky, nb, origSec);
+
+      // Rearing envelope: 0 -> 1 (up at 0.10..0.42s), held proud at peak (0.42..0.54s), slammed hard (0.54..0.67s)
+      const gather = Math.sin(sm(0.0, 0.16, sec) * Math.PI) * (1 - sm(0.14, 0.24, sec));
+      const rise = easeOutCubic((sec - 0.08) / 0.34);
+      const drop = sm(0.53, 0.67, sec);
+      const rear = Math.max(0, rise * (1 - drop));
+      // Impact recoil dip right as front hooves smash the Alpine turf at 0.64..0.92s!
+      const slamU = (sec - 0.63) / 0.28;
+      const slamDip = (slamU > 0 && slamU < 1) ? Math.sin(slamU * Math.PI) * Math.exp(-slamU * 1.4) : 0;
+
+      // Subtle mid-air horse hover & pawing energy at apex
+      const pawPh = (sec - 0.18) * 14.0;
+      const pawL = rear * (0.55 + 0.45 * Math.sin(pawPh));
+      const pawR = rear * (0.55 + 0.45 * Math.sin(pawPh + 2.35));
+
+      // 1) HIPS: dramatic -50 deg (-0.88 rad) rear pitch, centered cleanly on the rune dais!
+      const hipPitch = -0.88 * rear + 0.08 * gather + 0.12 * slamDip;
+      const hipRoll  = 0.05 * rear * Math.sin(pawPh * 0.5);
+      applyLocal(base.q, B.hips, hipPitch, 0, hipRoll);
+      // Proud upward spine lift
+      applyLocal(base.q, B.spine, -0.12 * rear + 0.06 * slamDip, 0, 0);
+
+      // Keep hind hooves planted & horse centered directly over the circular flagstone pedestal!
+      base.t[1] += -0.038 * gather + 0.015 * rear - 0.042 * slamDip;
+      base.t[2] += -0.02 * gather + 0.14 * rear + 0.04 * slamDip;
+
+      // 2) HIND LEGS: counter-rotate hips pitch so hind legs remain braced vertical on the dais!
+      const hindCounter = -hipPitch * 0.90;
+      applyLocal(base.q, B.hThighL, hindCounter + 0.10 * rear + 0.18 * gather, 0, 0.06 * rear);
+      applyLocal(base.q, B.hShinL,  -0.24 * rear - 0.22 * gather - 0.14 * slamDip, 0, 0);
+      applyLocal(base.q, B.hCanL,   0.16 * rear + 0.12 * gather, 0, 0);
+      applyLocal(base.q, B.hHoofL,  0.04 * rear, 0, 0);
+
+      applyLocal(base.q, B.hThighR, hindCounter + 0.05 * rear + 0.18 * gather, 0, -0.06 * rear);
+      applyLocal(base.q, B.hShinR,  -0.20 * rear - 0.22 * gather - 0.14 * slamDip, 0, 0);
+      applyLocal(base.q, B.hCanR,   0.14 * rear + 0.12 * gather, 0, 0);
+      applyLocal(base.q, B.hHoofR,  0.04 * rear, 0, 0);
+
+      // 3) FRONT LEGS: reach HIGH & FORWARD out in front of the chest so hooves read unmistakably from isometric 57°!
+      applyLocal(base.q, B.fArmL,  -1.08 * rear - 0.28 * pawL + 0.16 * slamDip, 0,  0.10 * rear);
+      applyLocal(base.q, B.fForeL,  0.96 * rear + 0.30 * pawL - 0.12 * slamDip, 0, 0);
+      applyLocal(base.q, B.fCanL,   0.38 * rear + 0.18 * pawL, 0, 0);
+      applyLocal(base.q, B.fHoofL,  0.22 * rear, 0, 0);
+
+      applyLocal(base.q, B.fArmR,  -0.84 * rear - 0.32 * pawR + 0.16 * slamDip, 0, -0.10 * rear);
+      applyLocal(base.q, B.fForeR,  0.82 * rear + 0.32 * pawR - 0.12 * slamDip, 0, 0);
+      applyLocal(base.q, B.fCanR,   0.34 * rear + 0.20 * pawR, 0, 0);
+      applyLocal(base.q, B.fHoofR,  0.20 * rear, 0, 0);
+
+      // 4) NECK, HEAD, TAIL & BARDING: proud S-curve stallion crest (neck high, nose tucked cleanly!)
+      applyLocal(base.q, B.neck,  -0.08 * rear - 0.10 * slamDip, 0.06 * Math.sin(pawPh * 0.5) * rear, 0);
+      applyLocal(base.q, B.neck2,  0.22 * rear - 0.08 * slamDip, 0, 0);
+      applyLocal(base.q, B.head,   0.34 * rear + 0.10 * Math.sin(pawPh) * rear, 0, 0);
+      applyLocal(base.q, B.tail,  0.48 * rear + 0.18 * slamDip, 0, 0);
+      applyLocal(base.q, B.tail2, 0.35 * rear + 0.20 * slamDip, 0, 0);
+      applyLocal(base.q, B.bdF,   0.48 * rear - 0.18 * slamDip, 0, 0);
+      applyLocal(base.q, B.bdB,   0.38 * rear + 0.15 * slamDip, 0, 0);
+
+      // 5) RIDER & LANCE: counter-pitch upright in saddle, hoist crackling lance sky-high, then drive down hard!
+      const riderCounter = -hipPitch * 0.68;
+      applyLocal(base.q, B.rSpine, riderCounter * 0.55 + 0.16 * slamDip, 0, 0);
+      applyLocal(base.q, B.rChest, riderCounter * 0.45 + 0.14 * slamDip, -0.10 * rear + 0.14 * slamDip, 0);
+      applyLocal(base.q, B.rHead,  0.14 * rear - 0.12 * slamDip, 0, 0);
+      // Raise lance extra high & steady into the sky during the rear, then snap down into the lane!
+      applyLocal(base.q, B.armR,  -0.28 * rear + 0.34 * slamDip, 0, -0.10 * rear);
+      applyLocal(base.q, B.foreR, -0.14 * rear + 0.16 * slamDip, 0, 0);
+      // Shield/rein arm braces forward on the reins during the rear
+      applyLocal(base.q, B.armL,  -0.25 * rear + 0.10 * slamDip, 0, 0.10 * rear);
+      // Dramatic billowing dark cloak wings!
+      applyLocal(base.q, B.clkL,   0.52 * rear - 0.25 * slamDip, 0,  0.18 * rear);
+      applyLocal(base.q, B.clkR,   0.52 * rear - 0.25 * slamDip, 0, -0.18 * rear);
+
+      qNew.set(base.q, i * nb * 4);
+      tNew[i * 3]     = base.t[0];
+      tNew[i * 3 + 1] = base.t[1];
+      tNew[i * 3 + 2] = base.t[2];
+    }
+
+    WL2.CL.skyfall = Object.assign({}, origSky, {
+      n: N,
+      loop: 0,
+      q: qNew,
+      t: tNew,
+      len: (N - 1) / 30,
+    });
+    installed = true;
+    return true;
+  }
+
+  return { install, isInstalled: () => installed };
+})();
+
+}
+
+// ---- AUTO-INSTALL HOOKS FOR LIVE GAMEPLAY ----
+try { if (window.OB_FLUID_RIG) window.OB_FLUID_RIG.install(); } catch (e) { if (typeof console !== 'undefined') console.warn('OB_FLUID_RIG:', e); }
+try { if (window.VR_FLUID_RIG) window.VR_FLUID_RIG.install(); } catch (e) { if (typeof console !== 'undefined') console.warn('VR_FLUID_RIG:', e); }
+
+// Nightblades (OK2) and Sable Lancers (WL2) load lazily via assetReady('model_ok2' / 'model_wl2')
+function tryInstallOk2() {
+  try {
+    if (window.NB_BACKSTAB_RIG && !window.NB_BACKSTAB_RIG.isInstalled()) {
+      if (typeof OK2 !== 'undefined' && OK2 && OK2.R && OK2.CL && OK2.CL.cutR) {
+        // Install even before texture finishes decoding as soon as R & CL are decoded!
+        if (!OK2.ready()) {
+          const origReady = OK2.ready;
+          const ok = window.NB_BACKSTAB_RIG.install();
+          if (ok) return true;
+        } else {
+          return window.NB_BACKSTAB_RIG.install();
+        }
+      }
+    }
+  } catch (e) { if (typeof console !== 'undefined') console.warn('NB_BACKSTAB_RIG:', e); }
+  return false;
+}
+
+function tryInstallWl2() {
+  try {
+    if (window.SL_REAR_RIG && !window.SL_REAR_RIG.isInstalled()) {
+      if (typeof WL2 !== 'undefined' && WL2 && WL2.R && WL2.CL && WL2.CL.skyfall) {
+        return window.SL_REAR_RIG.install();
+      }
+    }
+  } catch (e) { if (typeof console !== 'undefined') console.warn('SL_REAR_RIG:', e); }
+  return false;
+}
+
+if (typeof assetReady === 'function') {
+  assetReady('model_ok2', () => {
+    if (!tryInstallOk2()) {
+      let tries = 0;
+      const iv = setInterval(() => { if (tryInstallOk2() || ++tries > 60) clearInterval(iv); }, 250);
+    }
+  });
+  assetReady('model_wl2', () => {
+    if (!tryInstallWl2()) {
+      let tries = 0;
+      const iv = setInterval(() => { if (tryInstallWl2() || ++tries > 60) clearInterval(iv); }, 250);
+    }
+  });
+}
 })();
 
 /* The Chronomancers on a rig and clips made from scratch (the owner, 27 Nov 2026: "Conclave Chronomancer": the old wizard
