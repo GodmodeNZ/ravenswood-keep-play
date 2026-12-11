@@ -1,4 +1,4 @@
-const BUILD_TAG = '7a3c9b35+@2026-12-11';   // the play log's build version (playlog.js)
+const BUILD_TAG = '7a82d068+@2026-12-11';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
