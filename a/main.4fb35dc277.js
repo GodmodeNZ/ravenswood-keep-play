@@ -1,4 +1,4 @@
-const BUILD_TAG = '7a82d068+@2026-12-11';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'b95d0d0f@2026-12-13';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -38206,6 +38206,8 @@ const SOC_DRAW = {};
 function socFxReg() {
   if (SOC_FXR) return; SOC_FXR = 1;
   for (const id of SOC_IDS) SFX_CUSTOM[id] = () => {};   // (the casts below draw their own moments; the generic recipe would double them)
+  // The rig draws the crossed edges on contact. Keep the original area effect for the legacy model.
+  if (typeof TP2 !== 'undefined' && TP2.S.on) SFX_CUSTOM.so_crush = () => {};
   Object.assign(SFX_DRAW, SOC_DRAW);
 }
 setTimeout(() => { try { if (typeof SFX_CUSTOM !== 'undefined') socFxReg(); } catch (e) { /* (a tool's sandbox) */ } }, 0);
@@ -38762,6 +38764,10 @@ SOC_DRAW.socsweep = q => {
 /* =====================================================================================================
    6. TEMPLARS OF THE FORD (once the Hammer Templars)
    ===================================================================================================== */
+// The rig paints the swept sector and the landing itself. Keep the area recipes for the old model.
+function tpRigFx() {
+  return typeof TP2 !== 'undefined' && TP2.S.on && TP2.ready() && typeof NEWMODELS !== 'undefined' && NEWMODELS;
+}
 // Whirling Flurry (once Shield Fervour): grounded wide-arc sweeping cuts across a broad ~210° frontal-flank arc before him,
 // each striking every walker in that sweeping arc and Judging it (so a foe that stays in it bursts); the last cut, both blades
 // flung wide together, strikes hardest. Whirling Edge (tpWhirl) fills his Blade Momentum.
@@ -38787,7 +38793,9 @@ socDef('so_hallow', { name: 'Whirling Flurry', short: 'Flurry', glyph: 'whirl', 
       t.ang = Math.atan2(t.tg.x - t.x, t.tg.y - t.y);
     }
     const castAng = t.ang || 0, fx = Math.sin(castAng), fz = Math.cos(castAng);
-    t.cd = Math.max(t.cd, n * iv + .2); A.busyT = Math.max(A.busyT || 0, G.time + n * iv + .1); t.socFerv = { at: G.time, n, iv };
+    t.cd = Math.max(t.cd, n * iv + .2); A.busyT = Math.max(A.busyT || 0, G.time + n * iv + .1);
+    // The stance and every sweep face the same sector as the damage, even if his basic target changes.
+    t.socFerv = { at: G.time, n, iv, yaw: castAng, range: Rinit };
     if (st.caps && st.caps.tpWhirl) { tpMomAdd(t, st, TP_MOM.max); soEv('tal:tpWhirl'); }   // Whirling Edge
     for (let k = 0; k < n; k++) G.delayed.push({ t: .15 + k * iv, fn: () => {
       if (!abLive(t)) return; const s = t.st || effStats(t), R0 = s.range * (1 + socBy(ab, 'reach', t)), last = k === n - 1;
@@ -38800,8 +38808,8 @@ socDef('so_hallow', { name: 'Whirling Flurry', short: 'Flurry', glyph: 'whirl', 
       if (s.caps && s.caps.tpWhirl) t.tpMomT = G.time;   // (the whirl keeps his Momentum up)
       const kind = last ? 2 : k % 2;
       t.shotT = 0; t.soSlamAt = G.time; t.tpCut = kind; G.shake = Math.max(G.shake, last ? .04 : 0);
-      tpCutFx(t, R0, kind); sfx('swordSwing', { kind: last ? 'big' : 'fast' });
-      if (last) socFx('so_hallow', t, t, C => v2Area(C, t.x, t.y, R0, { sp: 'spark', n: 6, sp2: 'gold', n2: 6, shake: 0 }));
+      tpCutFx({ x: t.x, y: t.y, ang: castAng }, R0, kind); sfx('swordSwing', { kind: last ? 'big' : 'fast' });
+      if (last && !tpRigFx()) socFx('so_hallow', t, t, C => v2Area(C, t.x, t.y, R0, { sp: 'spark', n: 6, sp2: 'gold', n2: 6, shake: 0 }));
     } });
   } });
 
@@ -38812,6 +38820,12 @@ function tpStarFall(t, s, c, x, z, k, vk, wave) {
   inSplash(x, z, wave, true, o => { if (o === c || !socFoe(o) || !canTarget(t, s, o)) return; soAbHit(t, s, o, .6 * k, 'phys'); if (!o.dead) soJudge(o, 1, t); });
   G.shake = Math.max(G.shake, .08); sfx('so_hammerfall', 1);
   socFx('so_hammerfall', t, c, C => {
+    if (tpRigFx()) {
+      // Keep the foe and the returning blade visible through the impact.
+      v2Spray(C, 'spark', x, z, .17, 9, { r: wave * .45, sp: 1.4 });
+      flashLight(x, z, .38, C.P.light, 1.8, .18);
+      return;
+    }
     v2Hit(C, x, z, .35, 1.05 * C.S * k, { sp: 'spark', n: 7, sp2: 'gold', n2: 7, shake: .06 });
     v2Area(C, x, z, wave, { sp: 'dust', n: 5, deep: 1 });
   });
@@ -38823,13 +38837,22 @@ socDef('so_hammerfall', { name: 'Sword of Heaven', short: 'Heaven', glyph: 'boun
   text: (t, st, ab) => `A sword falls from the sky on the toughest ground foe: ${xD(st, 3.6)} and 3 Judgement. Ground foes within ${gNf(socBy(ab, 'wave', t))} cells take ${xD(st, .6)} and a Judgement.`,
   pick: (t, st, ab) => abToughest(abFoes(t, st, abReach(t, st, ab), abWalker)),
   cast(t, st, c, ab) {
-    t.soThrow = { x: c.x, z: c.y }; t.socThrowC = c; t.cd = Math.max(t.cd, 1.6); sfx('so_hammerfall', 0);
-    socFx('so_hammerfall', t, c, C => v2Shaft(C, c.x, c.y, { foe: c, w: .08, h: 4, life: .7, fin: .6, delay: .45 }));
-    soLater(t, 1, s => tpStarFall(t, s, c, c.dead ? t.soThrow.x : c.x, c.dead ? t.soThrow.z : c.y, 1, 1.5, socBy(ab, 'wave', t)));
+    // Remember the cast independently of his next target. Each returning sword needs the actual point of impact.
+    const flight = t.soThrow = { x: c.x, z: c.y, at: G.time, yaw: Math.atan2(c.x - t.x, c.y - t.y),
+      star: !!(st.caps && st.caps.tpStar), reach: abReach(t, st, ab), wave: socBy(ab, 'wave', t) };
+    t.socThrowC = c; t.cd = Math.max(t.cd, 1.6); sfx('so_hammerfall', 0);
+    if (!tpRigFx())
+      socFx('so_hammerfall', t, c, C => v2Shaft(C, c.x, c.y, { foe: c, w: .08, h: 4, life: .7, fin: .6, delay: .45 }));
+    soLater(t, 1, s => {
+      const x = c.dead ? t.soThrow.x : c.x, z = c.dead ? t.soThrow.z : c.y;
+      flight.hit = { x, z, at: G.time };
+      tpStarFall(t, s, c, x, z, 1, 1.5, socBy(ab, 'wave', t));
+    });
     if (st.caps && st.caps.tpStar) soLater(t, 1.4, s => {   // Second Star: the other sword, on the next toughest walker (or the same, alone)
       const L = abFoes(t, s, abReach(t, s, ab), abWalker), c2 = abToughest(L.filter(o => o !== c)) || (!c.dead && c);
-      if (!c2) return; soEv('cap:tpStar'); t.tpStar2 = { x: c2.x, z: c2.y, at: G.time };
-      socFx('so_hammerfall', t, c2, C => v2Shaft(C, c2.x, c2.y, { foe: c2, w: .07, h: 4, life: .5, fin: .6, delay: 0 }));
+      if (!c2) return; soEv('cap:tpStar'); flight.hit2 = t.tpStar2 = { x: c2.x, z: c2.y, at: G.time };
+      if (!tpRigFx())
+        socFx('so_hammerfall', t, c2, C => v2Shaft(C, c2.x, c2.y, { foe: c2, w: .07, h: 4, life: .5, fin: .6, delay: 0 }));
       tpStarFall(t, s, c2, c2.x, c2.y, 1, 0, socBy(ab, 'wave', t));   // (the second sword just as hard, with no Judgement: forces_zzz..._own_silver.js, 23 Nov 2026)
     });
   } });
@@ -93372,18 +93395,6 @@ const CREEP_EXTRA = {};
 const LEAD_CH = {};
 function creepModel(type) {
   if (MESH['c_' + type]) return MESH['c_' + type];
-  if (typeof isGnollRigType === 'function' && isGnollRigType(type)) {
-    const ak = gnollAssetKey(type, null), st = GNOLL_STYLE[type] || GNOLL_STYLE.gnoll;
-    const gm = getGnollMesh(ak);
-    const mn = gm ? gm.min : [-.38, 0, -.24], mx = gm ? gm.max : [.38, 1.0, .24];
-    return MESH['c_' + type] = {
-      gnollRig: true, type, assetKey: ak,
-      bob: 0, fly: false, float: false, alpha: 1,
-      bounds: [[mn[0], Math.min(0, mn[1]), mn[2]], [mx[0], Math.max(1.0, mx[1]), mx[2]]],
-      castPose: st.castCol ? [1] : null, castCol: st.castCol, castTip: [0, .9, .2],
-      limbs: [], body: { min: mn, max: mx, pos: new Float32Array(0) },
-    };
-  }
   // until a creep has a body of its own, it borrows its cousin's (re-tinted through CREEPS[type].tint)
   if (!CREEP_EXTRA[type] && CREEPS[type] && CREEPS[type].fallback) return MESH['c_' + type] = creepModel(CREEPS[type].fallback);
   const g = new Geo(type.length * 97), limbs = [];
@@ -101109,12 +101120,8 @@ function creepCastK(c) {
 }
 // the glow at the focus while the pose holds
 function drawCreepCast(c, s, model, k) {
-  const col = model.castCol; if (!col) return;
-  const tip = s && s.tips && s.tips.cast;
-  const sz = (.5 + .4 * k) * k;
-  if (tip) { QADD.bill(RD, tip[0], tip[1], tip[2], sz, sz, [col[0], col[1], col[2], .9 * k], 1, 0); return; }
-  const P = model.castTip; if (!P) return;
-  const sc = cscale(c.type) * (c.elite ? ELITE_SC : 1) * (c.grow || 1), cy = Math.cos(s.yaw), sy = Math.sin(s.yaw);
+  const P = model.castTip, col = model.castCol; if (!P || !col) return;
+  const sc = cscale(c.type) * (c.elite ? ELITE_SC : 1) * (c.grow || 1), cy = Math.cos(s.yaw), sy = Math.sin(s.yaw), sz = (.5 + .4 * k) * k;
   const x = c.x + c.ox + (P[0] * cy + P[2] * sy) * sc, z = c.y + c.oy + (-P[0] * sy + P[2] * cy) * sc, y = creepBaseY(c) + P[1] * sc;
   QADD.bill(RD, x, y, z, sz, sz, [col[0], col[1], col[2], .9 * k], 1, 0);
 }
@@ -139754,12 +139761,9 @@ const LB2 = (() => {
                 where it gives it (t.tpCut: 0 right, 1 left, 2 the Twin Cut, set on every blow with t.soSlamAt: the
                 dual-wield kit), else they are taken in turn. Each is begun its own hit frame early so the blade is
                 through the foe on the game's blow, and is paced to the blows' own interval; the edge leads every cut
-     cross      Cross-Cut (so_crush): two cuts in a rhythm: the left blade's sweep (frame 8), then the right's long
-                falling diagonal on the game's blow, 0.58 s after the cast
-     flurry5-7  Whirling Flurry (so_hallow), choreographed whole for the 5, 6 and 7 cuts the game counts (t.socFerv): the
-                first cut (0.15 s after the cast) throws his right blade out and pulls him into the whirl, arms wide, one
-                blade high and one low changing places with every cut (one every 0.3 s); he sheds the turn to face the foe
-                on the last cut, where both blades close before him; then his guard
+     cross      Cross-Cut (so_crush): gather, step and strike diagonally with both blades at 0.58 s, then open the guard.
+     flurry5-7  Whirling Flurry (so_hallow): alternating sweeps across the cast sector, first at 0.15 s, then every
+                0.3 s. Extra pairs repeat the middle of the seven-cut clip. The last blow opens both arms together.
      heaven     Sword of Heaven (so_hammerfall): reared back, the right sword hurled into the sky at 0.3 s (it is hidden in
                 his hand and drawn in flight here, in place of the code-built hammer), both arms raised until it falls at 1 s,
                 caught again at 1.35 s. With the Second Star (st.caps.tpStar) clip heaven2 plays: the left sword is thrown in
@@ -139923,6 +139927,23 @@ const TP2 = (() => {
     try { const st = t.st, C = (st && st.caps) || {}, every = C.tpRhythm >= 2 && tpMomFull(t, st) ? 2 : 3; tw = (t.tpCutN || 0) + 1 >= every && tpTwinOn(t, st); } catch (e) {}
     return tw ? twinOf(t) : t.tpSide ? 'cutA' : 'cutB';
   };
+  // Keep the first cut, the cadence and the two-handed finish on their own beats with Short / Extended Flurry.
+  // Repeat only the alternating middle pair. A short flurry skips a pair and blends into the last gather.
+  function flurryTime(F, u) {
+    const n = F && F.n || 5, iv = F && F.iv || FL_IV;
+    const nc = n > 7 ? 6 + n % 2 : Math.max(5, n), c = 'flurry' + nc;
+    const end = FL_AT + (n - 1) * iv, beat = (u - FL_AT) / iv;
+    let s = u < FL_AT ? u : FL_AT + beat * FL_IV;
+    if (u >= end) s = FL_AT + (nc - 1) * FL_IV + u - end;
+    else if (n > nc && beat >= 3) s -= Math.min(n - nc, 2 * Math.floor((beat - 1) / 2)) * FL_IV;
+    else if (n < nc && beat > n - 2) {
+      const mix = sm01((beat - n + 2) / .56);
+      return { c, s, skip: s + (nc - n) * FL_IV, mix };
+    }
+    return { c, s };
+  }
+  const twoStars = t => t.soThrow && t.ab && t.soThrow.at === t.ab.lastAt && t.soThrow.star != null ?
+    t.soThrow.star : !!(t.st && t.st.caps && t.st.caps.tpStar);
   function ctl(t, live) {
     if (!live) return { c: 'idle', s: typeof UM_SHOW !== 'undefined' && UM_SHOW != null ? UM_SHOW : 0, rate: 0, mv: 'idle' };
     const now = G.time, A = t.ab, ph = now + (t.anim || 0) * 3;
@@ -139938,13 +139959,12 @@ const TP2 = (() => {
     // is not taken from them)
     if (A && A.last && A.lastAt != null && now >= A.lastAt) {
       const u = now - A.lastAt, own = c => { t._tpShots = t.shots; if (t.soSlamAt != null && t.soSlamAt <= now) t._tpSlam = t.soSlamAt; return c; };
-      let m = MV[A.last]; if (m === 'heaven' && t.st && t.st.caps && t.st.caps.tpStar && CL.heaven2) m = 'heaven2';   // (the Second Star: both swords thrown and caught in turn)
+      let m = MV[A.last]; if (m === 'heaven' && twoStars(t) && CL.heaven2) m = 'heaven2';
       const c0 = m && CL[m];
-      if (c0 && u < c0.len) return own({ c: m, s: u, rate: 40, mv: 'ab' + A.lastAt });
-      if (A.last === 'so_hallow') {   // (the Whirling Flurry, choreographed whole for 5, 6 and 7 cuts: the first lands 0.15 s in, then one every 0.3 s; the last is both blades)
-        const F = t.socFerv, n = F && F.n ? F.n : 5, iv = F && F.iv ? F.iv : FL_IV, nc = Math.max(5, Math.min(7, n)), c = CL['flurry' + nc];
-        const tg = FL_AT + (n - 1) * iv, tc = FL_AT + (nc - 1) * FL_IV, sc = u <= tg ? u * tc / tg : tc + (u - tg);   // (another count or pace: its last cut is still on the game's last)
-        if (c && sc < c.len) return own({ c: 'flurry' + nc, s: sc, rate: 40, mv: 'ab' + A.lastAt });
+      if (c0 && u < c0.len) return own({ c: m, s: u, rate: 40, mv: 'ab' + A.lastAt, age: u });
+      if (A.last === 'so_hallow') {
+        const frame = flurryTime(t.socFerv, u);
+        if (CL[frame.c] && frame.s < CL[frame.c].len) return own({ ...frame, rate: 48, mv: 'ab' + A.lastAt, age: u });
       }
     }
     // Parry and Riposte (the dual-wield kit: t.tpParryAt at the blow he parries, the answering Twin Cut PARRY later): the Twin
@@ -139981,7 +140001,7 @@ const TP2 = (() => {
   // the sword is out of his hand: Sword of Heaven's flight (the game's own times)
   const flying = t => { const A = t && t.ab; if (!A || A.last !== 'so_hammerfall' || A.lastAt == null || typeof G === 'undefined') return -1; const u = G.time - A.lastAt; return u > OUT_AT && u < BACK_AT ? u : -1; };
   // the Second Star (the dual-wield kit's capstone): the left sword follows the right, STAR2 behind it (its own seconds, as the right's)
-  const flying2 = t => { const A = t && t.ab, C = t && t.st && t.st.caps; if (!A || !C || !C.tpStar || A.last !== 'so_hammerfall' || A.lastAt == null || typeof G === 'undefined') return -1; const u = G.time - A.lastAt - STAR2; return u > OUT_AT && u < BACK_AT ? u : -1; };
+  const flying2 = t => { const A = t && t.ab; if (!A || !twoStars(t) || A.last !== 'so_hammerfall' || A.lastAt == null || typeof G === 'undefined') return -1; const u = G.time - A.lastAt - STAR2; return u > OUT_AT && u < BACK_AT ? u : -1; };
   let PT = null, PV = null, OUT = null;
   const _a = new Float32Array(16), _b = new Float32Array(16), _c = new Float32Array(16), _d = new Float32Array(16), _e = new Float32Array(16);
   const mine = t => S.on && MESH_ && t && t._tpDrawn != null && typeof G !== 'undefined' && G && G.time - t._tpDrawn < .3 && G.time >= t._tpDrawn;
@@ -139997,9 +140017,27 @@ const TP2 = (() => {
     M4.trs(_a, x, 0, z, yaw + wob, 0, 0, sx, sy, sz); if (bm) item(bm, _a, opts);
     const lift = bm ? BASE_H * K * bk * sy : 0;
     const head = (typeof umHeadAt === 'function' ? umHeadAt(U) : 1.24) * (typeof UM_TIER !== 'undefined' ? UM_TIER[tr] : 1 + .056 * tr), s = Math.max(.2, head - lift) / HEADY;
-    M4.trs(_a, x, lift, z, yaw + wob, 0, 0, sx, sy, sz); M4.trs(_b, 0, 0, 0, 0, 0, 0, s, s, s); M4.mul(_c, _a, _b);
     if (!PT || PT.q.length !== NB * 4) { PT = newPose(); OUT = new Float32Array(NB * 12); }
     const P = ctl(t, live); sample(CL[P.c], P.s, PT);
+    if (P.skip != null) {
+      if (!PV || PV.q.length !== NB * 4) PV = newPose();
+      follow(PT, sample(CL[P.c], P.skip, PV), P.mix);
+    }
+    // Turn the figure alone. Retargeting a basic attack must not drag a sweep round after it has started.
+    let face = yaw + wob;
+    if (P.age != null) {
+      const f = P.c === 'cross' ? null : P.c.startsWith('flurry') ? t.socFerv : t.soThrow;
+      if (t._tpCast !== P.mv) {
+        t._tpCast = P.mv;
+        t._tpAim = f && f.yaw != null ? f.yaw : t.tg && !t.tg.dead ? Math.atan2(t.tg.x - x, t.tg.y - z) : yaw;
+        t._tpOrigin = t._tpFace == null ? yaw : t._tpFace;
+      }
+      const turn = (a, b, k) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
+      const aim = turn(t._tpOrigin, t._tpAim, sm01(P.age / (P.c.startsWith('flurry') ? .12 : .23)));
+      face = turn(face, aim, sm01((CL[P.c].len - P.s) / .23));
+    }
+    if (live) t._tpFace = face;
+    M4.trs(_a, x, lift, z, face, 0, 0, sx, sy, sz); M4.trs(_b, 0, 0, 0, 0, 0, 0, s, s, s); M4.mul(_c, _a, _b);
     let pose = PT;
     if (live) {
       const now = G.time, dt = t._tpT == null ? 1 : Math.max(0, Math.min(.1, now - t._tpT)); t._tpT = now;
@@ -140020,12 +140058,15 @@ const TP2 = (() => {
         if (P.c === 'idle') { if (u >= 0 && u < REST.down) k = 1 - Math.exp(-dt * REST.rate * sm01(u / REST.in)); }
         else if (up >= 0 && up < REST.t) k = Math.min(k, 1 - Math.exp(-dt * Math.min(Math.max(P.rate, REST.lo), REST.hi) * sm01(up / REST.ramp)));
       }
+      // Ease through the guard, then sample the attack directly. Otherwise smoothing moves fast contacts a frame late.
+      if (P.age != null) k += (1 - k) * sm01((P.age - .05) / .085);
       follow(t._tpP, PT, k); pose = t._tpP;
     }
     toBones(pose, OUT);
     const w = (b, m) => { const q = at(OUT, b, m); return M4.xf(_c, q[0], q[1], q[2]); };
     const grip = live ? w(BI.swordR, MK.gripR) : null, tipR = live ? w(BI.swordR, MK.tipR) : null;
-    const fly = live ? flying(t) : -1, fly2 = live && SWORDL_ ? flying2(t) : -1, gripL = fly2 >= 0 ? w(BI.swordL, MK.gripL) : null;
+    const fly = live && SWORD_ && t.soThrow ? flying(t) : -1, fly2 = live && SWORDL_ && t.soThrow ? flying2(t) : -1;
+    const gripL = fly2 >= 0 ? w(BI.swordL, MK.gripL) : null;
     if (fly >= 0) {   // (the right sword is in the air: its bone collapsed to his fist, so its triangles draw nothing)
       const b = BI.swordR, g = b * 12, q = at(OUT, b, MK.gripR);
       for (let k = 0; k < 12; k++) OUT[g + k] = 0; OUT[g + 3] = q[0]; OUT[g + 7] = q[1]; OUT[g + 11] = q[2];
@@ -140036,9 +140077,14 @@ const TP2 = (() => {
     S.scale = s; S.lift = lift; S.headY = HEADY * s + lift;
     if (live) {
       t._tpTipL = w(BI.swordL, MK.tipL); t._tpGrip = grip; t._tpScale = s;
-      if (fly2 >= 0) { t._tpGripL = gripL; try { flySword(t, fly2, 0, 'L'); } catch (e) {} }
-      t.tipW = fly >= 0 ? t._tpTipL : tipR; t.tipYaw = yaw; t.tipAt = G.time; t._tpDrawn = G.time; t._tpClip = P.c; t._tpClipS = P.s;
-      try { if (fly < 0) trail(t, 'R', w, s); else t._tpTrR = null; if (fly2 < 0) trail(t, 'L', w, s); else t._tpTrL = null; slash(t, s); } catch (e) { TR.err = TR.err || e.message; }
+      t.tipW = fly >= 0 ? t._tpTipL : tipR; t.tipYaw = face; t.tipAt = G.time; t._tpDrawn = G.time; t._tpClip = P.c; t._tpClipS = P.s;
+      try {
+        if (fly2 >= 0) { t._tpGripL = gripL; flySword(t, fly2, 0, 'L'); }
+        if (fly < 0) trail(t, 'R', w, s); else t._tpTrR = null;
+        if (fly2 < 0) trail(t, 'L', w, s); else t._tpTrL = null;
+        slash(t, s);
+        if (P.age != null && !TR.off && !SFX_OFF && vfxReady()) spellLight(t, P, s, tipR);
+      } catch (e) { TR.err = TR.err || e.message; }
     }
     return true;
   }
@@ -140125,27 +140171,165 @@ const TP2 = (() => {
     }
     if (now - t._tpSl[0].at > TR.slash) t._tpSl = null;
   }
-  /* Sword of Heaven's flight, in place of the code-built hammer (soFlyingHammer's path and times: up out of his hand into the
-     sky, gone into the light, falling point first on its foe, then back to his hand, turning end over end) */
+  // Spell silhouettes at map zoom. The short, edge-following trails still show the exact path at close range.
+  const ICE = [.42, .74, 1.18], AMBER = [1.17, .69, .21], PEARL = [1.28, 1.21, .96];
+  const sat = x => Math.max(0, Math.min(1, x)), mix = (a, b, u) => a + (b - a) * u;
+  function flare(x, y, z, size, gain, tint) {
+    vfxSprite(VX, x, y, z, size, size, 0, tint, .45 * gain, VT.GLOW, 1);
+    vfxSprite(VX, x, y, z, size * .58, size * .85, 0, PEARL, gain, VT.STAR, 1);
+  }
+  // Taper a coloured plane of light into a narrow incandescent ridge. Draw only the part swept so far.
+  function crescent(point, a, b, width, alpha, tint, batch = VX) {
+    if (b <= a || alpha <= .01) return;
+    const lite = vfxLite(), count = lite ? 12 : 24, px = vfxPx();
+    for (let pass = lite ? 1 : 0; pass < 3; pass++) {
+      const soft = pass === 0, hot = pass === 2;
+      vfxRb.begin(batch, soft ? VT.GLOW : VT.SOLID, soft ? 1 : hot ? .55 : .28, .04);
+      for (let i = 0; i <= count; i++) {
+        const u = i / count, q = a + (b - a) * u, p = point(q), profile = Math.sin(Math.PI * u);
+        const w = width * Math.pow(profile, .68) * (soft ? 3.5 : hot ? .22 * px : 1);
+        vfxRb.pt(p[0], p[1], p[2], w, hot ? TR.hot : tint, alpha * (soft ? .47 : hot ? .96 : .61), u);
+      }
+      vfxRb.end();
+    }
+  }
+  function spellLight(t, P, s, tipR) {
+    const age = P.age, a = t._tpAim, x = t.x, z = t.y, dx = Math.sin(a), dz = Math.cos(a);
+    if (P.c === 'cross') {
+      const d = age - hitOf('cross'), r = (t.st && t.st.range) || 1.6;
+      if (d < -.04) {
+        const k = sm01((d + .41) / .25);
+        for (const p of [tipR, t._tpTipL]) flare(p[0], p[1], p[2], .16 * s, .86 * k, AMBER);
+      }
+      if (d < -.1 || d >= .39) return;
+      // Put just the contact mark in the camera plane. A side-on cast must still read as an X in a crowd.
+      const h = .55 * s, cx = x + dx * r * .69, cz = z + dz * r * .69;
+      const R = RD.right, U = RD.up;
+      for (const side of [-1, 1]) {
+        const u = d + side * .012, head = sat(.5 + u / .145), tail = sm01((u - .105) / .23);
+        crescent(q => {
+          const across = (2 * q - 1) * .45 * side * s, up = (.5 - q) * .98 * s;
+          const bow = -.16 * s * (2 * q - 1) ** 2 + .36 * u;
+          return [cx + across * R[0] + up * U[0] + dx * bow, h + up * U[1], cz + across * R[2] + up * U[2] + dz * bow];
+        }, tail, head, .102 * s, .87 * (1 - sm01((u - .065) / .25)), side < 0 ? ICE : AMBER, VXO);
+      }
+      if (d >= 0) {
+        flare(cx, h, cz, .38 * s, 1 - sm01(d / .18), AMBER);
+        const radius = r * (1 - (1 - d / .39) ** 3);
+        vfxFan(VX, x, .055, z, .81 * radius, radius, 0, 2 * Math.PI, 48, ICE, .52 * (1 - d / .39), VT.FAN, 1);
+      }
+    } else if (P.c.startsWith('flurry')) {
+      const F = t.socFerv || {}, n = F.n || 5, iv = F.iv || FL_IV, r = F.range || (t.st && t.st.range) || 1.6;
+      const k = Math.min(n - 1, Math.floor((age - FL_AT + .105) / iv));
+      if (k < 0) return;
+      const d = age - FL_AT - k * iv, last = k === n - 1;
+      if (d > (last ? .38 : .195)) return;
+      const angle = Math.acos(TP_FLURRY.cosArc);
+      const head = last ? sat((d + .02) / .15) : sat(.5 + d / .205);
+      const tail = last ? sm01((d - .075) / .30) : sm01((d + .015) / .22);
+      const fade = 1 - sm01((d - .075) / (last ? .29 : .12));
+      if (last && d > 0) {
+        const outer = r * (.42 + .58 * (1 - (1 - d / .38) ** 3));
+        vfxFan(VX, x, .05, z, .79 * outer, outer, Math.PI / 2 - a - angle, Math.PI / 2 - a + angle, 36, AMBER, .67 * fade, VT.FAN, 1);
+      }
+      for (const side of last ? [-1, 1] : [k % 2 ? -1 : 1]) {
+        const tint = last ? AMBER : side > 0 ? ICE : PEARL;
+        const sweep = q => {
+          const theta = a + side * angle * (last ? q : 2 * q - 1);
+          const rad = r * (last ? .68 + .31 * q : .77 + .15 * Math.sin(Math.PI * q));
+          const y = last ? .46 + side * .105 * (1 - q) : .43 + side * (.29 - .39 * q);
+          return [x + Math.sin(theta) * rad, s * y, z + Math.cos(theta) * rad];
+        };
+        crescent(sweep, tail, head, s * (last ? .13 : .082), fade, tint);
+        if (head > 0 && head < 1) {
+          const p = sweep(head);
+          flare(p[0], p[1], p[2], s * (last ? .24 : .14), fade, tint);
+        }
+      }
+    } else if (P.c === 'heaven' || P.c === 'heaven2') {
+      // A glint passes from the point to the fist as the sword is released and again at the catch.
+      for (const left of P.c === 'heaven2' ? [false, true] : [false]) {
+        const u = age - (left ? STAR2 : 0), p = left ? t._tpTipL : tipR;
+        const k = u <= OUT_AT ? sm01((u - .07) / .23) : u >= BACK_AT ? 1 - sm01((u - BACK_AT) / .15) : 0;
+        if (k > 0) flare(p[0], p[1], p[2], .25 * s, k, left ? ICE : AMBER);
+      }
+    }
+  }
+
+  // Preview the same priority as Second Star without touching abFoes' selection buffer or reserving a target.
+  // The simulation still chooses its foe at 1.40. With no eligible second hit, the sword loops home overhead.
+  function nextStar(t, flight) {
+    const st = t.st, first = t.socThrowC;
+    let best = null;
+    if (st && flight.reach) for (const c of G.creeps) {
+      if (c === first || c.dead || !abWalker(c) || (c.x - t.x) ** 2 + (c.y - t.y) ** 2 > flight.reach ** 2 ||
+          !canTarget(t, st, c)) continue;
+      if (!best || abByTough(c, best) < 0) best = c;
+    }
+    return best || (first && !first.dead ? first : null);
+  }
+  // A single unbroken flight: spring from the casting hand, turn over the foe, fall, pause, then arc back
+  // to the moving catch pose. Each hand has its own launch, impact and trail, including simultaneous flights.
   function flySword(t, s, K, side) {
-    const L = side === 'L', SW = L ? SWORDL_ : SWORD_, GM = L ? MK.gripL : MK.gripR;
-    if (!SW || !IDENT) return;
-    const E_ = q => q * q * (3 - 2 * q), cl = (v, a, b) => v < a ? a : v > b ? b : v;
-    const c = t.socThrowC; let f = t.soThrow; if (!f) return; if (!L && c && !c.dead) { f.x = c.x; f.z = c.y; }
-    const A = t.ab, st2 = t.tpStar2, known = st2 && st2.x != null && A && A.lastAt != null && st2.at >= A.lastAt;   // (the kit names the Second Star's spot only as it lands)
-    if (L) { if (!known && s >= .62) return; if (known) f = st2; }
-    const g = (L ? t._tpGripL : t._tpGrip) || [t.x, 1, t.y], sc = t._tpScale || 1;
-    let px, py, pz, ry = 0, rx = 0, rz = 0, glow = .35;
-    if (s < .62) { const v = E_(cl((s - .3) / .32, 0, 1)); px = g[0]; pz = g[2]; py = g[1] + v * 4; rx = -Math.PI / 2; rz = s * 16; }   // up into the sky, point first, turning on its own line
-    else if (s < .82) return;   // gone into the light
-    else if (s < 1) { const v = (s - .82) / .18; px = f.x; pz = f.z; py = 4.6 * (1 - v * v) + .45 * sc; rx = Math.PI / 2; glow = .8; }   // falling on its foe, point first
-    else { const v = E_(cl((s - 1) / .35, 0, 1)); px = f.x + (g[0] - f.x) * v; pz = f.z + (g[2] - f.z) * v; py = .45 * sc + (g[1] - .45 * sc) * v + Math.sin(v * Math.PI) * .7; ry = Math.atan2(g[0] - f.x, g[2] - f.z); rx = Math.PI / 2 + v * Math.PI * 5; }   // back to his hand, end over end (it comes in point up)
-    // (the sword at rest lies along +z from its grip: the grip's middle is brought to the origin, then turned and placed)
-    M4.trs(_d, px, py, pz, ry, rx, rz, sc, sc, sc); M4.trs(_e, -GM[0], -GM[1], -GM[2]); M4.mul(_d, _d, _e.slice());
-    const it = item(SW, _d.slice()); it.sec = [0, 0]; it.bones = IDENT;
-    if (typeof QADD !== 'undefined' && typeof RD !== 'undefined') {
-      QADD.bill(RD, px, py, pz, .4 * (1 + glow), .4 * (1 + glow), [1, .88, .55, glow], 1, 0);
-      if (s >= .82 && s < 1) QADD.beam(RD, [px, py + 1.2, pz], [px, py, pz], .12, [1, .9, .6, .5]);   // a streak of light behind it as it falls
+    const left = side === 'L', mesh = left ? SWORDL_ : SWORD_, mark = left ? MK.gripL : MK.gripR;
+    const flight = t.soThrow, grip = left ? t._tpGripL : t._tpGrip;
+    if (!mesh || !IDENT || !flight || !grip) return;
+    const key = left ? '_tpFlightL' : '_tpFlightR', sign = left ? 1 : -1, scale = t._tpScale || 1;
+    const hit = left ? flight.hit2 : flight.hit;
+    const aim = t._tpAim == null ? t.ang || 0 : t._tpAim;
+    if (!t[key] || t[key].cast !== flight) t[key] = { cast: flight, start: grip.slice(), trail: [] };
+    const arc = t[key], g = arc.start;
+    if (!left && t.socThrowC && !t.socThrowC.dead && !hit) {
+      flight.x = t.socThrowC.x; flight.z = t.socThrowC.y;
+    }
+    // The second blade rises independently while the first is still aloft.
+    if (left && !hit && s < 1 && (s >= .65 || !arc.foe)) arc.foe = nextStar(t, flight);
+    const foe = arc.foe, miss = left && !hit && (!foe || foe.dead || s > 1.04);
+    const tx = hit ? hit.x : foe ? foe.x : flight.x, tz = hit ? hit.z : foe ? foe.y : flight.z;
+    const turn = sm01((s - .40) / .39), drop = sat((s - .75) / .25), back = sm01((s - 1.045) / (BACK_AT - 1.045));
+    const arcH = 2.35 + .52 * scale, reach = miss ? turn * .32 : turn;
+    const bend = sign * (.34 * Math.sin(Math.PI * turn) + .45 * Math.sin(Math.PI * back));
+    const px = mix(mix(g[0], tx, reach), grip[0], back) + Math.cos(aim) * bend;
+    const pz = mix(mix(g[2], tz, reach), grip[2], back) - Math.sin(aim) * bend;
+    const high = mix(g[1], arcH, 1 - (1 - sat((s - OUT_AT) / .37)) ** 2);
+    const fall = miss ? 0 : drop * drop, landing = .43 * scale;
+    const py = mix(mix(high, landing, fall), grip[1], back) + Math.sin(Math.PI * back) * (miss ? .14 : .82);
+    const pitch = Math.PI * (-.5 + sm01((s - .47) / .31) + sm01((s - 1.045) / .275));
+    const roll = sign * Math.PI * 2 * (turn + back);
+    M4.trs(_d, px, py, pz, aim, pitch, roll, scale);
+    M4.trs(_e, -mark[0], -mark[1], -mark[2]); M4.mul(_d, _d, _e);
+    const it = item(mesh, _d.slice()); it.sec = [0, 0]; it.bones = IDENT;
+    if (TR.off || SFX_OFF || !vfxReady()) return;
+    const tint = left ? ICE : AMBER, p = M4.xf(_d, ...(left ? MK.tipL : MK.tipR));
+    const H = arc.trail;
+    if (!H.length || s > H[H.length - 1].s) H.push({ p, s });
+    while (H.length && (s - H[0].s > .145 || H.length > 16)) H.shift();
+    if (H.length > 1) {
+      for (let pass = 0; pass < 2; pass++) {
+        vfxRb.begin(VX, pass ? VT.SOLID : VT.GLOW, 1, .035);
+        for (const h of H) {
+          const u = 1 - (s - h.s) / .145;
+          vfxRb.pt(...h.p, scale * u * (pass ? .028 : .225), pass ? PEARL : tint, u * (pass ? .88 : .55), u);
+        }
+        vfxRb.end();
+      }
+    }
+    flare(...p, .22 * scale, .86, tint);
+    if (!miss && s > .62 && s < 1) {
+      const u = (s - .62) / .38, r = (flight.wave || .9) * (.96 - .48 * u);
+      vfxFlat(VX, tx, tz, .06, r, r, sign * u * .7, tint, .72 * sm01(u * 3), VT.SUN, 1);
+      if (drop > 0) vfxStreak(VX, px, py, pz, 0, -1, 0, .48 + drop * 1.16, .26 * scale, tint, .8 * drop, VT.SHAFT, 1);
+    }
+    if (hit) {
+      const u = sat((G.time - hit.at) / .32), r = (flight.wave || .9) * (1 - (1 - u) ** 3);
+      vfxFlat(VX, tx, tz, .045, r, r, sign * (.7 + .25 * u), tint, .65 * (1 - u), VT.SUN, 1);
+      vfxFan(VX, tx, .05, tz, r * .78, r, 0, Math.PI * 2, 40, tint, .8 * (1 - u), VT.FAN, 1);
+      if (!vfxLite()) for (let i = 0; i < 8; i++) {
+        const a = i * Math.PI / 4 + aim, dx = Math.sin(a), dz = Math.cos(a), lift = i % 2 ? .18 : .46;
+        vfxStreak(VX, tx + dx * r * .84, .11 + 4 * u * (1 - u) * lift, tz + dz * r * .84, dx, (1 - 2 * u) * 4 * lift, dz,
+          .12 + .13 * u, .043 * scale, tint, 1 - u, VT.SPARK, 1);
+      }
+      flare(tx, .2, tz, .51 * scale, 1 - sm01(u * 2), tint);
     }
   }
   /* the Model Lab's row: his code-built body or the new rig */
@@ -158809,9 +158993,9 @@ const SPELL_HELP = {
     cc_grandorb: { when: "Any foe within {reach+0.5} cells.", aim: "Itself while it gathers; then the orb is hurled at the thickest knot of foes in reach.", tips: ["Stand Magelings together: every Mageling within 2 cells feeds its missiles into the orb.", "Their strikes stop landing while the orb gathers: cast it as a crowd comes, not as one foe slips past.", "Cast it where the other Magelings' missiles fly, so the orb stores more."] },
 
     // Frostweavers (cc_rimeweaver)
-    cc_glacialglyph: { when: "Any foe within {reach} cells, air or ground.", aim: "The toughest foe in reach.", tips: ["A foe stunned in ice is where Frost Orb lands hardest: with Cold Eye or Frozen Lance it crits.", "Its AoE chill holds packs in the Pyroclasts' fire and the Golem Wardens' reach."] },
+    cc_glacialglyph: { when: "Any foe within {reach} cells, air or ground.", aim: "The toughest foe in reach.", tips: ["A foe stunned in ice is where Frost Spear lands hardest: with Cold Eye or Frozen Lance it crits.", "Its slow holds a foe in the Pyroclasts' fire and the Golem Wardens' reach."] },
     cc_rimelance: { when: "A foe within {reach} cells that is not already stunned in ice; a boss or elite first.", aim: "The toughest such foe: a boss or elite before the rest.", tips: ["Lock the boss, then let the whole Conclave crit it while it is stunned in ice.", "Bosses are held for less than half as long, so time it for their worst moment."] },
-    cc_hoarbloom: { when: "Any foe within {reach} cells.", aim: "The toughest foe in reach; the piercing cryogenic beam hits and slows foes behind it too.", tips: ["Aim Shatterbloom down a crowded lane: the piercing Frost Beam continuously damages and slows every foe in line without shattering.", "Use Ice Coffin to lock a boss, then Frost Orb and Shatterbloom to control the pack behind it."] },
+    cc_hoarbloom: { when: "A foe within {reach} cells without a bloom, with other foes near it, or a boss or elite.", aim: "The toughest such foe.", tips: ["Bloom the toughest foe at the front of a crowd: when it falls, or the bloom runs out, the burst freezes the pack behind it.", "The burst stuns the pack round it in ice, ready for crits on the stunned."] },
 
     // Chronomancers (cc_chronomancer)
     cc_dilation: { when: "Two or more foes, flyers too, within 1 cell of one foe in {reach} cells, or a boss or elite at the centre.", aim: "The densest spot: on the foe with the most others within 1 cell.", tips: ["Drop it on corners and switchbacks where foes slow down and bunch anyway.", "Lay it where the other schools already strike, so the slowed foes stay in their fire.", "Slowed foes stay longer in Pyre Sigil and under Grand Orrery's planets."] },
