@@ -1,4 +1,4 @@
-const BUILD_TAG = 'c44cd5e8+@2026-12-13';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'f2f5908e+@2026-12-13';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -97818,7 +97818,7 @@ function grPaintBack(cv, C) {
    Not carried over from a scene: normal, roughness and emissive maps, its lights, its alpha cards. */
 const SCENE3D_ON = (() => { try { const q = new URLSearchParams(location.search); return q.get('scene3d') !== '0' && q.get('hive') !== 'paint'; } catch (e) { return true; } })();
 const SCENE3D_FORCE = (() => { try { return new URLSearchParams(location.search).get('scene3d') === '1'; } catch (e) { return false; } })();
-const scene3dWanted = () => { try { return SCENE3D_ON && typeof deskHud === 'function' && deskHud(); } catch (e) { return false; } };   // (before view.js has run, as when test.html's eager assets are here before the main script ends, deskHud is not yet declared: typeof throws)
+const scene3dWanted = () => { try { return SCENE3D_ON && !(typeof MAP_LITE !== 'undefined' && MAP_LITE); } catch (e) { return false; } };   // (desktops always load 3D maps regardless of window width/pane aspect; phones/tablets set MAP_LITE in maplite.js)
 /* (C.refit: { DZ, DX, entry } lays a packed scene somewhere else on the field without packing it again: the data's fit, its baked
    floor's rect and its way in (entry: scene x, z) are moved once, here) */
 const scene3dData = C => { let D = null; try { D = (0, eval)('typeof ' + C.data + " !== 'undefined' ? " + C.data + ' : null'); } catch (e) { return null; }
