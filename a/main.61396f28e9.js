@@ -1,4 +1,4 @@
-const BUILD_TAG = 'f2f5908e+@2026-12-13';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'd3cd17f9+@2026-12-13';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -88552,7 +88552,7 @@ function emberUse(map, own, unlocked, ship = EMBER_SHIP) {
    holds it to "Pasted.": nothing left out). The Snowy Pass: owner, 1 Dec 2026, "quite like these settings", "yes make them the default" (the first, from the panel in play_fog7); 2 Dec 2026, this one: "prefer these settings"; 4 Dec 2026, cloud shadow speed +25%: "default cloud speed is good around here", and on the battlefield +90%: "make the battlefield cloud shadow +90% default too". A browser with the
    tools unlocked and settings of its own for the map still shows its own (emberUse). */
 const EMBER_SHIP_TEXT = {
-  snowpass: 'ember-light v1 snowpass clV=0.25 clF=0.9 pSat=-0.06 vib=0.2 tint=-0.04 gam=0.1 gsK=0.34 gsC=#8a2aea gsB=-0.18 gmK=0.56 gmC=#2f9392 ghK=0.56 ghC=#8572e3 ghB=0.04 bluS=-0.18 bluL=-0.18 blm=0.12 blmS=0.8 vig=0.2 shp=0.48 ao=0.7',
+  snowpass: 'ember-light v1 snowpass sunAz=113 sun=0.54 sky=-0.06 gnd=0.56 fog=0.22 trSky=0.2 clK=0.76 clV=0.25 clF=0.9 urim=-0.62 ufeet=-0.06 usat=-1 ulTopS=0.45 ulTopF=0.3 pSat=-0.06 vib=0.2 tint=-0.04 gam=0.1 gsK=0.38 gsC=#2a7dea gsB=-0.26 gmK=0.72 gmC=#2f935f ghK=0.32 ghC=#72e394 ghB=-0.16 bluS=-0.18 bluL=-0.18 blm=0.22 blmT=-0.14 blmS=0.8 vig=0.28 shp=0.48 ao=1',
 };
 const EMBER_SHIP_SAID = {};
 for (const m in EMBER_SHIP_TEXT) { const r = emberAdjRead(EMBER_SHIP_TEXT[m], m); EMBER_SHIP_SAID[m] = r.say; if (r.a) EMBER_SHIP[m] = r.a; }
