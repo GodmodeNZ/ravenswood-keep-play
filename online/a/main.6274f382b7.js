@@ -1,4 +1,4 @@
-const BUILD_TAG = 'b95d0d0f@2026-12-13';   // the play log's build version (playlog.js)
+const BUILD_TAG = '666a5794@2026-12-13';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -23907,24 +23907,91 @@ function sbForkArcs(F, clock, seed, lv) {
       const E = [o[0] + (up[0] * cu + ax[0] * ca + sd[0] * cs) * L, o[1] + (up[1] * cu + ax[1] * ca + sd[1] * cs) * L, o[2] + (up[2] * cu + ax[2] * ca + sd[2] * cs) * L];
       draw(bolt(o, E, 2, .34, h), Math.pow(1 - f, 1.4) * k0 * .9, .7, false, h); } }
 }
+// A single clock for the bound, the jaw and the wake. sbWolfLunge applies the bite at .45 of T.
+// The wolf's shoulders stop short of the mark so its muzzle, not its hips, reaches the prey.
+function sbWolfBound(v, d, scale, big) {
+  const u = Math.max(0, Math.min(1, (v - .09) / .36)), back = Math.max(0, Math.min(1, (v - .56) / .4));
+  const reach = Math.max(0, d - Math.min(d * .58, .34 * scale)), span = Math.min(1, d / 1.3);
+  const lift = (big ? .47 : .26) * span;
+  const out = sbEase(u), home = sbEase(back), loop = Math.sin(Math.PI * back);
+  // Gather into the haunches, sail low over the grass and plant. Come back in a shorter bound on the outside.
+  const fwd = reach * (out - home) - .075 * Math.sin(Math.PI * Math.min(1, v / .18)) * span;
+  const side = span * (.14 * Math.sin(Math.PI * out) + .46 * loop);
+  const h = lift * (4 * u * (1 - u) + .38 * loop) + .11 * span * out * (1 - sbEase(Math.max(0, Math.min(1, (v - .45) / .1))));
+  const frame = v < .1 ? 30 * v : v < .45 ? 3 + 6 * (v - .1) / .35 : v < .57 ? 9 + 7 * (v - .45) / .12 : 16 + 4 * (v - .57) / .43;
+  return { fwd, side, h, frame };
+}
+const sbWolfTurn = (a, b, u) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * sbEase(Math.max(0, Math.min(1, u)));
+function sbHeelWolf(t, w, side, x, z, yaw, s, now) {
+  const home = sbLocal(x, z, yaw, (side ? .36 : -.36) * s, (side ? -.05 : .08) * s);
+  const v = w && now != null ? (now - w.at) / w.T : -1;
+  if (v < 0 || v >= 1) {
+    if (side) return;
+    const A = t.ab, cs = A && A.cast, bar = cs && cs.id === 'sb_packhowl';
+    const call = now == null || !A ? -1 : bar ? (now - cs.at) / cs.T
+      : A.last === 'sb_packhowl' && !(A.castOff && A.castOff.at === A.lastAt) ? (now - A.lastAt) / SBC_SCENT_REL : -1;
+    const singing = call >= 0 && call < 1;
+    const cue = now == null ? null : { owner: t, side, clip: singing ? 'howl' : 'idle', sec: singing ? call * 1.15 : now + (t.anim || 0) * 4 };
+    sbDrawWolf(home[0], home[1], 0, yaw, .95 * s, 1, cue);
+    if (singing && typeof vfxReady === 'function' && vfxReady()) {
+      // Frost breath catches the light as the muzzle rises alongside the hunter.
+      const p = sbLocal(home[0], home[1], yaw, 0, .24 * s);
+      for (let i = 0; i < 3; i++) {
+        const a = (call - .1 - .09 * i) * 1.4;
+        if (a > 0 && a < 1) vfxSprite(VX, p[0] + a * .19, (.48 + a * .59) * s, p[1], .11 + .15 * a, .26, i + a, sbcK().ice, .55 * Math.sin(a * Math.PI), VT.WISP, 1);
+      }
+    }
+    return;
+  }
+  // Only follow a moving target to contact. A death or despawn leaves the wolf its last visible mark.
+  const c = w.c;
+  if (!w._landed && c && !c.dead) { w._px = c.x; w._pz = c.y; }
+  if (v >= .45) w._landed = true;
+  const dx = (w._px ?? w.x) - home[0], dz = (w._pz ?? w.z) - home[1];
+  const d = Math.hypot(dx, dz), aim = d > .001 ? Math.atan2(dx, dz) : yaw;
+  const ux = Math.sin(aim), uz = Math.cos(aim), sign = side ? 1 : -1;
+  const at = u => {
+    const a = sbWolfBound(u, d, s, w.big);
+    a.x = home[0] + ux * a.fwd + sign * uz * a.side;
+    a.z = home[1] + uz * a.fwd - sign * ux * a.side;
+    return a;
+  };
+  const p = at(v), returning = v > .56;
+  let face = sbWolfTurn(yaw, aim, v / .15);
+  // Bank onto the outside arc, then swing the nose back in towards the owner at heel.
+  if (v > .5) {
+    const turn = sbEase(Math.min(1, (v - .5) / .23)), settle = sbEase(Math.max(0, (v - .79) / .21));
+    // Unwrap once against the attack line. Recomputing the shortest turn mid-bank can reverse it at pi.
+    const offset = Math.atan2(Math.sin(yaw - aim), Math.cos(yaw - aim));
+    face = aim + sign * Math.PI * (turn + settle) + offset * settle;
+  }
+  const k = .95 * s * (1 + (w.big ? .22 * sbBell(v, .22, .56) : 0));
+  const cue = { owner: t, side, clip: returning ? 'run' : 'leap', sec: returning ? (v - .56) * .52 : p.frame / 30, exact: v > .17 && v <= .56 };
+  sbDrawWolf(p.x, p.z, p.h, face, k, 1, cue);
+  if (v <= .1 || v >= .98 || d < .45 || typeof vfxReady !== 'function' || !vfxReady()) return;
+  const lite = vfxLite(), K = sbcK(), n = lite ? 5 : 10;
+  // Twin ribbons shed from the shoulders. Sample the same curve backwards, including on slow frames.
+  const length = returning ? .18 : .25, strength = (w.big ? .76 : .55) * (returning ? .55 : 1);
+  for (let j = 0; j < (lite ? 1 : 2); j++) {
+    vfxRb.begin(VX, VT.GLOWS, 1, 0);
+    for (let i = 0; i <= n; i++) {
+      const b = i / n, u = v - length * b, a = at(Math.max(.09, u));
+      const sway = (j ? -.09 : .09) * Math.sin(b * 4 + v * 6), fade = Math.max(0, Math.min(1, (u - .09) * 9, (.98 - v) * 9));
+      vfxRb.pt(a.x + uz * sway, a.h + (.24 + j * .07 + .06 * Math.sin(b * 6)) * k, a.z - ux * sway,
+        (1 - b) * (j ? .054 : .16) * k, j ? K.pale : w.big ? K.ice : K.wind, Math.sin(b * Math.PI) * strength * fade, b);
+    }
+    vfxRb.end();
+  }
+}
 function sbExtra(t, tier, x, z, yaw, K) {
   const u = t.def.unit, live = !inIcon && typeof G !== 'undefined' && G.time != null && G.towers && G.towers.includes(t), now = live ? G.time : null, n = sbNow(), a = live ? sbAnim(t) : (t.ab && t.ab.last ? sbAnim(t) : null);
   if (u !== 'sb_standingstone') sbDrawRegalia(t, u, x, z, yaw, K);
   const S = live && sbOn() ? sbS() : null;
   if (u === 'sb_wolfguard') {   // the spirit wolf at heel; out on a lunge or a pounce
     const s3 = sbS3(tier) * K;
-    const home = sbLocal(x, z, yaw, -.36 * s3, .08 * s3), wolf = (w, side) => {
-      let px = home[0] + side * .0, pz = home[1], h = 0, wy = yaw;
-      if (side) { const hb = sbLocal(x, z, yaw, .36 * s3, -.05 * s3); px = hb[0]; pz = hb[1]; }
-      if (w && now != null) {
-        const v = (now - w.at) / w.T;
-        if (v >= 0 && v < 1) { const out = v < .45 ? sbEase(v / .45) : v < .6 ? 1 : 1 - sbEase((v - .6) / .4); px += (w.x - px) * out; pz += (w.z - pz) * out; h = Math.sin(Math.PI * Math.min(1, v / .45)) * (w.big ? .45 : .25) * (v < .45 ? 1 : 0); wy = v < .6 ? Math.atan2(w.x - px, w.z - pz) || yaw : yaw + Math.PI * (v < .85 ? 1 : 0); }
-      }
-      sbDrawWolf(px, pz, h + .02 * Math.sin(n * 3 + side), wy, s3 * (w && w.big && now != null && now - w.at < w.T ? 1.25 : 1) * .95, 1);
-    };
-    wolf(t.sbWolf, 0);
-    if (t.sbWolf2 && now != null && now - t.sbWolf2.at < t.sbWolf2.T) wolf(t.sbWolf2, 1);
-    if (a && a.id === 'sb_stormspear' && a.u < .45) { const [sx, sz] = sbLocal(x, z, yaw, .16 * s3, .1 * s3); const k = 1 - a.u / .45, sd = Math.floor(n * 18); vfxBolt(VX, sx + .3 * Math.sin(sd), 4, sz + .3 * Math.cos(sd), sx, (SB_SH + .8) * s3, sz, .055, [1.5, 1.6, 1.9], [.55, .75, 1.4], .85 * k, sd, .14, 12, 2, 1); vfxSprite(VX, sx, (SB_SH + .75) * s3, sz, .32 * k, .32 * k, 0, vfxC('#b8d4ff'), .55 * k, VT.GLOW, 1); }
+    sbHeelWolf(t, t.sbWolf, 0, x, z, yaw, s3, now);
+    if (t.sbWolf2) sbHeelWolf(t, t.sbWolf2, 1, x, z, yaw, s3, now);
+    if (a && a.id === 'sb_stormspear' && a.u < .45 && t._wgDrawn !== n) { const [sx, sz] = sbLocal(x, z, yaw, .16 * s3, .1 * s3); const k = 1 - a.u / .45, sd = Math.floor(n * 18); vfxBolt(VX, sx + .3 * Math.sin(sd), 4, sz + .3 * Math.cos(sd), sx, (SB_SH + .8) * s3, sz, .055, [1.5, 1.6, 1.9], [.55, .75, 1.4], .85 * k, sd, .14, 12, 2, 1); vfxSprite(VX, sx, (SB_SH + .75) * s3, sz, .32 * k, .32 * k, 0, vfxC('#b8d4ff'), .55 * k, VT.GLOW, 1); }
     if (a && a.id === 'sb_packhowl') { const k = sbBell(a.u, .1, .7); QADD.bill(RD, x, .95 * s3, z, .32 * k, .32 * k, [.6, .8, 1.2, .3 * k], 1, 0); }   // (a soft breath of light at the howl, not a ring round him: the owner)
   } else if (u === 'sb_windrunner') {
     if (a && a.id === 'sb_galearrow') {   // the gale wound into the drawn bow: wisps of wind spiralling in to the arrow, a soft light where they meet (no rings: flat quads)
@@ -24025,7 +24092,7 @@ function sbDrawField(S) {
         // the old Crosswind spot's rings; Headwind's zone (z.ux set: a cone round the Windrunner at his full reach) is drawn
         // by its own wedge and streaks, and these full rings at that size swamped the map (owner, 23 Nov 2026)
         if (z.ux == null) for (let q = 0; q < 3; q++) QADD.ground(z.x, z.z, .04 + q * .002, z.r * (.5 + .25 * q), z.r * (.5 + .25 * q), [.8, 1, .95, .3 * fade], 4, .08, n * (3 + q) * (q % 2 ? -1 : 1));
-      } else if (z.ab === 'sb_packhowl') {   // the spirit pack circling the warrior, darting out to bite
+      } else if (z.ab === 'sb_packhowl' && !z.follow) {   // legacy pack only. The live hunt sends the actual heel wolves.
         const t = z.src, m = z.n || 2;
         for (let q = 0; q < m; q++) {
           const ang = n * 1.6 + q * TAU / m, b = z.bites && z.bites[q], v = b ? (n - b.at) / .4 : 9;
@@ -34735,15 +34802,50 @@ const SBC_DRAW = {
     vfxFlat(VX, q.x, q.z, .045, .44, .44, -q.age * .9, K.spirit, .5 * e, VT.GLYPH, 1);
     vfxSprite(VXO, q.x, q.h + .55, q.z, .15, .15, q.age * 1.5, K.spiritH, .8 * e, VT.STAR, 1);
   },
-  // a spear planted through a foe into the ground, its copper head glowing, standing until the pin ends
+  // Narrow rain streaks fall inside the live hunting radius. They break into tiny ripples on the road.
+  sbcscent(q) {
+    const e = sbcE(q, .23, .36); if (e <= .01) return;
+    const z = q.zone, K = sbcK(), lite = vfxLite(), n = lite ? 15 : 44;
+    const beat = Math.max(0, z.tick / z.every), reach = z.r * sbEase(Math.min(1, q.age / .41));
+    vfxFan(VX, z.x, .042, z.z, reach * .95, reach, 0, TAU, lite ? 22 : 40, K.ice, (.29 + .23 * beat) * e, VT.FAN, 1, -.15 * q.age, 3);
+    // A cool wash on the road separates the pale drops from sunlit grass.
+    vfxFlat(VX, z.x, z.z, .037, reach * 1.25, reach * 1.25, 0, [.025, .14, .28], e * .4, VT.GLOW, 0);
+    for (let i = 0; i < n; i++) {
+      const t = q.age * 1.84 + i * .618, u = t % 1, seed = Math.floor(t) * 71 + i;
+      const a = vtHash(seed, q.seed) * TAU, r = Math.sqrt(vtHash(seed, 91)) * reach;
+      const x = z.x + Math.sin(a) * r, y = z.z + Math.cos(a) * r;
+      if (u < .74) {
+        const h = 1.65 * (1 - u / .74);
+        vfxStreak(VX, x - .29 * h, h + .04, y, .29, -1, 0, .34, .024 * vfxPx(), K.iceH, .86 * e * Math.sin(u * 3.5), VT.SPARK, 1);
+      } else if (!lite) {
+        const f = (u - .74) / .26, s = .08 + .16 * f;
+        vfxFlat(VX, x, y, .044, s, s, a, K.iceH, .77 * e * (1 - f), VT.WRING, 1);
+      }
+    }
+  },
+  // A current leaves the animated tip exactly as the pin lands. The mark stays with the victim,
+  // winding in between the successive bolts and going out after the last one.
   sbcspear(q) {
     const c = q.foe; if (c && !c.dead) { q.x = c.x; q.z = c.y; }
-    const e = sbcE(q, .05, .3); if (e <= .01) return; const K = sbcK(), dx = q.dx, dz = q.dz;
-    vfxStreak(VX, q.x, .06, q.z, dx, -1, dz, 1.15, .028, K.wood, e, VT.SOLID, 0);
-    vfxStreak(VX, q.x, .06, q.z, dx, -1, dz, 1.15, .05, K.bolt, .35 * e, VT.SPARK, 1);
-    vfxSprite(VX, q.x - dx * .06, .14, q.z - dz * .06, .12, .12, 0, K.copperH, .75 * e, VT.GLOW, 1);
-    vfxFlat(VX, q.x, q.z, .04, .4, .4, q.seed, K.crack, .6 * e, VT.CRACK, 0);
-    if (!vfxLite() && vtHash(Math.floor(q.age * 14), q.seed) > .55) { const an = vtHash(Math.floor(q.age * 14), 3) * TAU; vfxBolt(VX, q.x - dx * .9, 1.05, q.z - dz * .9, q.x + Math.cos(an) * .35, .05, q.z + Math.sin(an) * .35, .025 * vfxPx(), K.bolt, K.hot, .7 * e, Math.floor(q.age * 14) * 13, .2, 6, 0, 1); }
+    const K = sbcK(), lite = vfxLite(), e = sbcE(q, .025, .28), age = q.age;
+    const x = q.x, z = q.z, tx = x - q.dx, tz = z - q.dz;
+    const next = Math.max(0, Math.ceil((age - .3) / .45)), until = .3 + next * .45 - age;
+    const charge = next < q.count ? Math.max(0, 1 - until / .32) : 0;
+    const seed = q.seed + Math.floor(age * 17);
+    if (age < .17) {
+      const tip = q.owner.tipW, anchored = tip && q.owner._wgClip === 'storm' && G.time - q.owner._wgDrawn < .1;
+      const start = anchored ? tip : [q.owner.x, towerTop(q.owner), q.owner.y];
+      vfxBolt(VX, start[0], start[1], start[2], x, .12, z, .048, K.spirit, K.iceH, .92 * (1 - age / .17), seed, .12, 8, lite ? 0 : 1);
+    }
+    vfxFlat(VX, x, z, .04, .52, .52, q.seed, K.crack, .8 * e, VT.CRACK, 0);
+    vfxStreak(VX, x, .06, z, q.dx, -1, q.dz, 1.1, .046, K.spirit, .72 * e, VT.SOLID, 0);
+    vfxStreak(VX, x, .06, z, q.dx, -1, q.dz, 1.1, .027, K.iceH, e, VT.SPARK, 1);
+    vfxSprite(VX, tx, 1.05, tz, .18 + .13 * charge, .18 + .13 * charge, age, K.spirit, e * (.48 + .45 * charge), VT.GLOW, 1);
+    vfxSprite(VX, tx, 1.05, tz, .12, .12, age * 4, K.hot, e * (.54 + .46 * charge), VT.STAR, 1);
+    if (!lite) for (let i = 0; i < 2; i++) {
+      const a = i * Math.PI + age * 6, r = .46 - .31 * charge;
+      vfxBolt(VX, tx, 1.05, tz, x + Math.cos(a) * r, .05, z + Math.sin(a) * r, .017 * vfxPx(), K.spirit, K.bolt, e * (.43 + .44 * charge), seed + 19 * i, .24, 7, 0, 0);
+    }
   },
   // a hailstone the size of a hut falling: its shadow growing on the road under it, a frost trail behind it
   sbcstone(q) {
@@ -34819,8 +34921,8 @@ sbcSet('sb_packhowl', { name: 'Scent of Rain', short: 'Scent', glyph: 'rain', hu
     sbWolfLunge(t, st, null, SBC.scent.k, i ? 'b' : 'a', { c, down: true, T: .5 }); sfx('glaiveHit', 1);
     sbcFx('sb_packhowl', t, c, C => {   // the scent: a thread of rain-mist from the warrior to its prey, droplets shaken off it as the wolf lands
       const K = sbcK(), h = hitH(c);
-      v2Beam(C, t.x, .35, t.y, c.x, h * .6, c.y, { w: .05, life: .45, grow: .18, col: K.rain, ccol: K.pale, wob: .06, foe: c, tube: 0 });
-      v2At(C, .24, () => { if (c.dead) return; v2Spray(C, 'spark', c.x, c.y, h, 7, { sp: .8, col: '#9cc8f0' }); v2Spray(C, 'wisp', c.x, c.y, h * .6, 3, { sp: .4, col: '#cfe6ff' }); sfxAdd({ k: 'vflash', x: c.x, z: c.y, h: h * .6, s: .4, life: .14, col: K.rain, a: .5 * sfxZk() }); });
+      v2Beam(C, t.x, .23, t.y, c.x, h * .6, c.y, { w: .028, life: .26, grow: .2, L: VT.GLOWS, col: K.rain, ccol: K.rain, wob: .04, sag: -.42, foe: c, tube: 0, glow: 0, ends: 0 });
+      v2At(C, .225, () => { if (c.dead) return; v2Spray(C, 'spark', c.x, c.y, h, 7, { sp: .8, col: '#9cc8f0' }); v2Spray(C, 'wisp', c.x, c.y, h * .6, 3, { sp: .4, col: '#cfe6ff' }); sfxAdd({ k: 'vflash', x: c.x, z: c.y, h: h * .6, s: .4, life: .14, col: K.rain, a: .5 * sfxZk() }); });
     });
     }
   },
@@ -34835,7 +34937,7 @@ function sbcScentCall(C) {
   const t = C.t, K = sbcK(), top = towerTop(t), z = G.hazards.find(h => h.k === 'sb_zone' && h.ab === 'sb_packhowl' && h.src === t && G.time - h.born < .1);
   sfxAdd({ k: 'vflash', x: t.x, z: t.y, h: top + .1, s: .45, life: .3, col: K.rain, a: .55 * sfxZk() });
   v2Spray(C, 'wisp', t.x, t.y, top * .8, 5, { sp: .35, col: '#cfe6ff', up: 1.2 });
-  if (z) sfxAdd({ k: 'sbcring', x: t.x, z: t.y, r: z.r, col: K.rain, spin: .15, seed: R(TAU), life: z.T, alive: () => G.hazards.includes(z) && z.t > 0 });
+  if (z) sfxAdd({ k: 'sbcscent', zone: z, seed: R(TAU), life: z.T, alive: () => G.hazards.includes(z) && z.t > 0 });
 }
 
 // Stormpin
@@ -34846,7 +34948,7 @@ sbcSet('sb_stormspear', { name: 'Stormpin', short: 'Pin', glyph: 'boltup', hue: 
   text: (t, st, ab) => `The wolf and spear take down the toughest ground foe: ${xD(st, SBC.pin.thrust)}, stunned ${gNf(byT(ab.by.pin, t))}s (bosses briefly). Then ${sbcPinN(t, ab)} thunderbolts hit it, ${xD(st, SBC.pin.sky)} each, chaining to 3 more foes.`,
   pick: (t, st, ab) => abToughest(abFoes(t, st, sbcWolfR(t, st), abWalker)),
   cast(t, st, c, ab) {
-    const n = sbcPinN(t, ab), pin = byT(ab.by.pin, t), P = { x: c.x, z: c.y };
+    const n = sbcPinN(t, ab), pin = byT(ab.by.pin, t), P = { x: c.x, z: c.y }, [ux, uz] = abDir(t, c);
     sbWolfLunge(t, st, null, 1, 'a', { c, m: .5, T: .5, big: true, down: true, free: true, noTwin: true });
     G.delayed.push({ t: .07, fn: () => { if (abLive(t)) sfx('wgPin', 0); } });   // (the owner's Stormpin mix, whole: its thud on the pin at 0.4 s; audio.js S.wgPin)
     G.delayed.push({ t: .4, fn: () => {
@@ -34854,18 +34956,21 @@ sbcSet('sb_stormspear', { name: 'Stormpin', short: 'Pin', glyph: 'boltup', hue: 
       if (!c.dead) { P.x = c.x; P.z = c.y; sbHit(t, s, c, abD(s) * SBC.pin.thrust, 'phys', null); if (!c.dead) stun(c, pin, .4, null); }
       G.shake = Math.max(G.shake, .08); sfx('wgPinHit', 0);   // (the pin's own sounds only without the mix)
       sbcFx('sb_stormspear', t, c, C => {
-        const [ux, uz] = abDir(t, { x: P.x, y: P.z }), K = sbcK();
-        sfxAdd({ k: 'sbcspear', x: P.x, z: P.z, foe: c.dead ? null : c, dx: ux * .45, dz: uz * .45, seed: Math.floor(R(1e3)), life: pin + n * .45 + .5 });
+        sfxAdd({ k: 'sbcspear', x: P.x, z: P.z, foe: c.dead ? null : c, dx: ux * .23, dz: uz * .23, owner: t, count: n, seed: Math.floor(R(1e3)), life: .65 + (n - 1) * .45 });
         v2Hit(C, P.x, P.z, .2, .9, { sp: 'rock', n: 6, sp2: 'spark', n2: 6, shake: .06 });
         v2Spikes(C, P.x, P.z, .35, 7, 1, { ring: 1, h: .25 });
-        if (G.bolts.length < 60) G.bolts.push({ pts: [[t.x, towerTop(t) + .3, t.y], [P.x, .4, P.z]], life: .1, max: .1, w: .5, col: SB_COL.bolt });
-        void K;
       });
     } });
     for (let k = 0; k < n; k++) G.delayed.push({ t: .7 + k * .45, fn: () => {
       if (!abLive(t)) return; const s = t.st || st, on = !c.dead && c;
       if (on) { P.x = c.x; P.z = c.y; }
-      sbcFx('sb_stormspear', t, on || null, C => { v2Bolt(C, P.x + R(-.3, .3), 4.6, P.z + R(-.3, .2), P.x, 1.05, P.z, { w: .085, life: .3, jag: .14, n: 14, br: 2 }); sfxAdd({ k: 'vflash', x: P.x, z: P.z, h: 1, s: .7, life: .14, col: sbcK().bolt, a: .7 * sfxZk() }); v2Spray(C, 'spark', P.x, P.z, .9, 6, { sp: 1.2 }); });
+      sbcFx('sb_stormspear', t, on || null, C => {
+        const K = sbcK(), last = k === n - 1, x = P.x - ux * .23, z = P.z - uz * .23;
+        v2Bolt(C, x + R(-.3, .3) + (k % 2 ? .46 : -.46), 4.6, z + R(-.3, .2), x, 1.05, z,
+          { w: last ? .072 : .047, life: last ? .28 : .19, jag: .16, n: 15, br: last ? 3 : 1, cH: K.spirit, cC: K.iceH, end: 0 });
+        sfxAdd({ k: 'vflash', x, z, h: 1, s: last ? .52 : .32, life: .13, col: K.bolt, a: .58 * sfxZk() });
+        v2Spray(C, 'spark', x, z, .9, 6, { sp: last ? 1.65 : 1 });
+      });
       if (!sbcOn() && G.bolts.length < 60) G.bolts.push({ pts: [[P.x, 4.4, P.z], [P.x + R(-.1, .1), 2.2, P.z], [P.x, 1, P.z]], life: .26, max: .26, w: 2, col: [.75, .88, 1.4] });
       flashLight(P.x, P.z, 1.4, [.7, .85, 1.7], 2.6, .16);
       if (on) sbZap(t, s, c, abD(s) * SBC.pin.sky, true);
@@ -34875,7 +34980,9 @@ sbcSet('sb_stormspear', { name: 'Stormpin', short: 'Pin', glyph: 'boltup', hue: 
     } });
   },
 });
-SBC_CAST.sb_stormspear = C => { const t = C.t; v2Wind(C, { wu: .3, n: 8, hk: 1.05 }); v2Bolt(C, t.x + .2, 4.4, t.y, t.x + .08, towerTop(t) + .55, t.y, { w: .06, life: .26, jag: .12, n: 12, br: 1 }); };
+SBC_CAST.sb_stormspear = C => {
+  v2Wind(C, { wu: .29, n: 5, r: .38, L: -1, hk: 1.05 });
+};
 
 /* =====================================================================================================
    WINDRUNNERS: the wind's own archers. Fantasy: the sky carries their arrows; the wind is theirs to aim.
@@ -81632,9 +81739,30 @@ const sbClaws = (C, x, z, h, ux, uz, s) => { const px = -uz, pz = ux; for (let k
 SFX_V2_DEF.push(() => {
   const sky = (C, x, z, h, o) => v2Bolt(C, x + R(-.9, .9), 5, z + R(-.5, .2), x, h, z, Object.assign({ w: .06, life: .28, br: 2, jag: .2, n: 14 }, o));
   const arcs = (C, w) => v2NewBolts(C, (a, b) => { v2Bolt(C, a[0], a[1], a[2], b[0], b[1], b[2], { w: w || .04, life: .24, br: 1, jag: .2 }); v2Hit(C, b[0], b[2], b[1], C.S * .45, { star: 0, sp: 'spark', n: 3, light: 0, ring: 0 }); });
-  // Pounce: the spirit wolf rakes the foe: three claw-arcs of spirit-light, wisps torn off, a ring
-  SFX_V2.sb_pounce = vHit({ wind: { wu: .06, L: -1 }, s: 1, hit: { sp: 'wisp', n: 6, sp2: 'feather', n2: 2, shake: .05 },
-    fx: (C, x, z, h, ux, uz) => sbClaws(C, x, z, h, ux, uz, C.S) });
+  // Pounce: three staggered, tapered claw marks cut down past the muzzle on the actual bite.
+  SFX_V2.sb_pounce = vHit({ wind: { wu: .08, L: -1, r: .31 }, s: .64, hit: { sp: 'wisp', n: 5, star: 0, ring: 0, shake: .05 },
+    fx: (C, x, z, h, ux, uz) => sfxAdd({ k: 'wolfRake', x, z, h, ux, uz, s: Math.min(C.S, 1.24), life: .34 }) });
+  SFX_DRAW.wolfRake = q => {
+    const K = sbcK(), lite = vfxLite(), n = lite ? 5 : 10;
+    // Separate the three tips in the camera plane, including a lunge straight towards the camera.
+    const R = RD.right, V = RD.view, sign = R[0] * q.ux + R[2] * q.uz >= 0 ? 1 : -1;
+    for (let j = -1; j <= 1; j++) {
+      const age = (q.age - .027 * (j + 1)) / .28;
+      if (age <= 0 || age >= 1) continue;
+      const head = Math.min(1, age * 3.1), tail = Math.max(0, (age - .39) / .61);
+      for (let pass = lite ? 1 : 0; pass < 2; pass++) {
+        vfxRb.begin(VXO, pass ? VT.SOLID : VT.GLOWS, pass ? 0 : 1, 0);
+        for (let i = 0; i <= n; i++) {
+          const u = tail + (head - tail) * i / n, w = Math.sin(Math.PI * i / n);
+          const x = sign * q.s * (-.47 + .67 * u + .09 * Math.sin(Math.PI * u) + j * .106);
+          const y = q.s * (.31 - .66 * u + j * .10);
+          vfxRb.pt(q.x + R[0] * x + V[1] * y, q.h + V[5] * y, q.z + R[2] * x + V[9] * y,
+            w * (pass ? .033 : .095) * q.s * vfxPx(), pass ? K.ice : K.bolt, (pass ? .96 : .33) * (1 - age * age), u);
+        }
+        vfxRb.end();
+      }
+    }
+  };
   // Pack Howl: the howl rolls out in rings of spirit-light to its reach, a ring of wind turning there while the pack hunts
   SFX_V2.sb_packhowl = vArea({ self: 1, wind: { wu: .1 }, r: C => (C.ab && C.ab.r) || 1.8,
     area: { sp: 'wisp', n: 8, rim: 'feather', rn: 6, hold: .6 },
@@ -141260,12 +141388,32 @@ const WG2 = (() => {
 
   /* the foe Scent of Rain's wolf will take first (its zone's rule: the soaked first, then the furthest along): he turns to it */
   function scentPrey(t) {
-    try {
-      if (typeof abFoes !== 'function' || typeof sbcWolfR !== 'function') return null;
-      const st = t.st || (typeof effStats === 'function' ? effStats(t) : null); if (!st) return null;
-      const L = abFoes(t, st, sbcWolfR(t, st), c => (typeof abWalker !== 'function' || abWalker(c)) && !c.phased && !c.ent).sort((a, b) => a.remain - b.remain);
-      return L.find(c => c.sbWetT > G.time) || L[0] || null;
-    } catch (e) { return null; }
+    // Rendering must not touch the shared AB_CAP that abFoes builds for the spell picker.
+    if (!t.st || typeof sbcWolfR !== 'function' || !G.creeps) return null;
+    const r = sbcWolfR(t, t.st);
+    let wet, dry;
+    for (const c of G.creeps) {
+      if (c.dead || c.phased || c.ent || !abWalker(c) || Math.hypot(c.x - t.x, c.y - t.y) > r || !canTarget(t, t.st, c)) continue;
+      if (c.sbWetT > G.time) { if (!wet || c.remain < wet.remain) wet = c; }
+      else if (!dry || c.remain < dry.remain) dry = c;
+    }
+    return wet || dry;
+  }
+  // Keep his shoulders on the cast mark through contact, even if his next basic target is behind him.
+  function facing(t, P, yaw) {
+    const spell = P.c === 'pounce' || P.c === 'storm' || P.c === 'howl';
+    if (spell && t._wgAimMv !== P.mv) {
+      t._wgAimMv = P.mv;
+      const w = t.sbWolf;
+      t._wgPrey = P.c === 'howl' ? t.ab.cast && scentPrey(t) : w && w.big && Math.abs(w.at - t.ab.lastAt) < .15 && w.c;
+      t._wgAim = yaw;
+    }
+    const c = t._wgPrey;
+    if (spell && c && !c.dead && P.s <= .48) t._wgAim = Math.atan2(c.x - t.x, c.y - t.y);
+    const dt = t._wgT == null ? 1 : Math.max(0, G.time - t._wgT);
+    const target = spell && P.s < CL[P.c].len - .27 ? t._wgAim : yaw;
+    const old = t._wgYaw ?? yaw;
+    return t._wgYaw = spell || t._wgCasting ? old + Math.atan2(Math.sin(target - old), Math.cos(target - old)) * (1 - Math.exp(-dt * 24)) : yaw;
   }
   /* what he does now: { c: clip, s: seconds into it, rate (how fast the pose follows), mv (a new move is eased into) } */
   function ctl(t, live) {
@@ -141278,7 +141426,7 @@ const WG2 = (() => {
     // Scent of Rain's cast bar (forces_zz_casttimes.js): the clip's lead-in fills it, so its call lands on the release
     const CS = A && A.cast;
     if (CS && CS.id === 'sb_packhowl' && CL.howl && now >= CS.at && now <= CS.end + .05) {
-      if (t._wgScent !== CS.at) { t._wgScent = CS.at; const c = scentPrey(t); if (c) t.ang = Math.atan2(c.x - t.x, c.y - t.y); }
+      t._wgScent = CS.at;
       const k = Math.min(1, (now - CS.at) / Math.max(.05, CS.T || .5));
       return { c: 'howl', s: k * CAST0.howl, rate: 40, mv: 'scent' + CS.at };
     }
@@ -141286,7 +141434,7 @@ const WG2 = (() => {
     if (A && A.last && A.lastAt != null && now >= A.lastAt && MV[A.last]) {
       const m = MV[A.last], c0 = CL[m], bar = m === 'howl' && t._wgScent != null && A.lastAt - t._wgScent < 3;
       const u = now - A.lastAt + (m === 'howl' && !bar ? 0 : CAST0[m]);   // (Scent of Rain while spells are instant: from frame 0, its call on the hunt's start)
-      const mv = bar ? 'scent' + t._wgScent : 'ab' + A.lastAt;   // (one move from the cast bar on)
+      const mv = bar ? 'scent' + t._wgScent : m + A.lastAt;   // (one move from the cast bar on)
       if (c0 && u < c0.len) { t._wgAbEnd = A.lastAt + c0.len - (m === 'howl' && !bar ? 0 : CAST0[m]); return { c: m, s: u, rate: 40, mv }; }
     }
     const hh = t._wgHitAt != null ? now - t._wgHitAt : 9; if (hh >= 0 && hh < CL.hit.len) return { c: 'hit', s: hh, rate: 30, mv: 'hit' + t._wgHitAt };
@@ -141315,9 +141463,11 @@ const WG2 = (() => {
     M4.trs(_a, x, 0, z, yaw + wob, 0, 0, sx, sy, sz); if (bm) item(bm, _a, opts);
     const lift = bm ? BASE_H * K * sy : 0;
     const head = (typeof umHeadAt === 'function' ? umHeadAt(U) : 1.24) * (typeof UM_TIER !== 'undefined' ? UM_TIER[tr] : 1 + .056 * tr), s = Math.max(.2, head - lift) / HEADY;
-    M4.trs(_a, x, lift, z, yaw + wob, 0, 0, sx, sy, sz); M4.trs(_b, 0, 0, 0, 0, 0, 0, s, s, s); M4.mul(_c, _a, _b);
+    const P = ctl(t, live), face = live ? facing(t, P, yaw) : yaw;
+    if (live) t._wgCasting = P.c === 'pounce' || P.c === 'howl' || P.c === 'storm';
+    M4.trs(_a, x, lift, z, face + wob, 0, 0, sx, sy, sz); M4.trs(_b, 0, 0, 0, 0, 0, 0, s, s, s); M4.mul(_c, _a, _b);
     if (!PT || PT.q.length !== NB * 4) { PT = newPose(); OUT = new Float32Array(NB * 12); }
-    const P = ctl(t, live); sample(CL[P.c], P.s, PT);
+    sample(CL[P.c], P.s, PT);
     let pose = PT;
     if (live) {
       const now = G.time, dt = t._wgT == null ? 1 : Math.max(0, Math.min(.1, now - t._wgT)); t._wgT = now;
@@ -141331,24 +141481,31 @@ const WG2 = (() => {
     if (typeof FX_PM !== 'undefined') FX_PM.root = FX_PM.torso = _c;
     S.scale = s; S.lift = lift; S.headY = HEADY * s + lift;
     const w = (b, m) => { const q = at(OUT, b, m); return M4.xf(_c, q[0], q[1], q[2]); };
-    if (live) { t.tipW = w(XB, MK.tip); t.tipYaw = yaw; t.tipAt = G.time; t._wgDrawn = G.time; t._wgClip = P.c; t._wgClipS = P.s; t._wgBlade = w(XB, MK.blade); }
+    if (live) { t.tipW = w(XB, MK.tip); t.tipYaw = face; t.tipAt = G.time; t._wgDrawn = G.time; t._wgClip = P.c; t._wgClipS = P.s; t._wgBlade = w(XB, MK.blade); }
     return true;
   }
-  /* what the kit draws round him (forces_stormborn_e.js sbExtra: his wolf, the storm on the field), with two things of
-     his code-built body's left out: its regalia, and Storm Spear's bolt, which is drawn here onto the real spear's point */
+  // Skip the old regalia. The overhead current moves with the actual animated tip until the pin lands.
   let SKIP_REG = false;
   function extras(t, tier) {
-    const A = t.ab, now = typeof G !== 'undefined' && G ? G.time : null, yaw = t.ang == null ? 0 : t.ang;
-    const storm = !!(A && A.last === 'sb_stormspear' && A.lastAt != null && now != null && now >= A.lastAt && now - A.lastAt < .45 && t.tipW);
+    const now = typeof G !== 'undefined' && G ? G.time : null;
+    const live = now != null && t._wgDrawn === now && !(typeof inIcon !== 'undefined' && inIcon);
     const pm = typeof FX_PM !== 'undefined' ? FX_PM.main : null; if (typeof FX_PM !== 'undefined') FX_PM.main = null;
-    if (storm) A.last = null;
     SKIP_REG = true;
-    try { forceExtra(t, tier, t.x, t.y, yaw, UNIT_K(U)); } finally { SKIP_REG = false; if (storm) A.last = 'sb_stormspear'; if (typeof FX_PM !== 'undefined') FX_PM.main = pm; }
-    if (storm && typeof vfxBolt === 'function' && typeof VX !== 'undefined') {
-      const k = 1 - (now - A.lastAt) / .45, sd = Math.floor(now * 18), p = t.tipW;
-      vfxBolt(VX, p[0] + .3 * Math.sin(sd), p[1] + 2.8, p[2] + .3 * Math.cos(sd), p[0], p[1], p[2], .055, [1.5, 1.6, 1.9], [.55, .75, 1.4], .85 * k, sd, .14, 12, 2, 1);
-      vfxSprite(VX, p[0], p[1] - .05, p[2], .32 * k, .32 * k, 0, vfxC('#b8d4ff'), .55 * k, VT.GLOW, 1);
+    try { forceExtra(t, tier, t.x, t.y, live ? t._wgYaw : t.ang || 0, UNIT_K(U)); }
+    finally { SKIP_REG = false; if (typeof FX_PM !== 'undefined') FX_PM.main = pm; }
+    if (!live || t._wgClip !== 'storm' || t._wgClipS >= .43 || typeof vfxReady !== 'function' || !vfxReady()) return;
+    const p = t.tipW, u = t._wgClipS, K = sbcK(), lite = vfxLite();
+    const charge = Math.min(1, u / .17, (.43 - u) / .07), sd = Math.floor(now * 17);
+    if (u > .12 && u < .32) {
+      const k = Math.min(1, (u - .12) / .06, (.32 - u) / .06);
+      vfxBolt(VX, t.x - .36, 4.3, t.y + .23, p[0], p[1], p[2], .038, K.spirit, K.iceH, .82 * k, sd, .14, 12, lite ? 0 : 2, 1);
     }
+    if (!lite) for (let i = 0; i < 3; i++) {
+      const a = i * Math.PI * 2 / 3 + u * 14, r = .32 - .26 * charge;
+      vfxStreak(VX, p[0] + r * Math.cos(a), p[1], p[2] + r * Math.sin(a), -Math.sin(a), -.45, Math.cos(a), .16, .028, K.iceH, .8 * charge, VT.SPARK, 1);
+    }
+    vfxSprite(VX, p[0], p[1], p[2], .22, .22, 0, K.spirit, .72 * charge, VT.GLOW, 1);
+    vfxSprite(VX, p[0], p[1], p[2], .13, .13, u * 6, K.hot, .86 * charge, VT.STAR, 1);
   }
   /* the Model Lab's row: his code-built body or the new rig (and a hit, and the Wounded pose) */
   function labRow() {
@@ -141392,8 +141549,8 @@ const WG2 = (() => {
    ON by default in place of the code-built spirit wolf (forces_stormborn_e.js sbWolfMesh): every spirit wolf the
    Stormborn draw goes through sbDrawWolf (x, z, h, yaw, scale, glow): the Wolfguard's wolf at heel and its lunges and
    Pounce, Pack Howl's pack, the Drum's wolf, Huri Wolfsong's companion and spirit hunt. ?swolf=old draws the code-built one.
-   sbDrawWolf says only where a wolf is, how high and which way it faces, so this tells its wolves apart from frame to frame
-   by where they were (the nearest of last frame's), and plays from that:
+   The Wolfguard supplies an owner, slot and timed pose. Other callers supply only position and facing, so we match
+   those wolves to the nearest of last frame's and infer the gait:
      idle   stood still (breathing, looking round, its tail stirring)
      run    moving over the ground (its stride paced to its speed)
      leap   off the ground (a lunge's arc: rising, the jaws wide; at the height of it, the bite; falling, the landing)
@@ -141488,48 +141645,53 @@ const SW2 = (() => {
   let prev = [], cur = [], frameAt = null;
   const _a = new Float32Array(16), _b = new Float32Array(16), _c = new Float32Array(16);
   let PT = null;
-  function wolfState(x, z, h, now) {
+  function wolfState(x, z, h, now, cue) {
     // (a new frame when the game's clock moves OR the page draws again: keyed on the clock alone, every redraw while it
     // stood still (paused, held between waves) found last frame's wolves already taken and drew each with a fresh random
     // idle phase, so the wolf vibrated between poses: the owner's "wolfguard wolf is vibrating in place")
     const fk = now + ':' + (typeof lastFrame !== 'undefined' ? lastFrame : 0);
     if (fk !== frameAt) { if (cur.length) prev = cur; cur = []; frameAt = fk; }
-    for (const w of cur) if (Math.hypot(w.x - x, w.z - z) + Math.abs(w.h - h) < 1e-3) { w.dt = 0; return w; }   // (the same wolf drawn twice in one frame, a second pass: the same pose, not a fresh one)
+    const distance = w => cue ? (w.owner === cue.owner && w.side === cue.side ? 0 : Infinity)
+      : w.owner ? Infinity : Math.hypot(w.x - x, w.z - z) + Math.abs(w.h - h);
+    for (const w of cur) if (distance(w) < 1e-3) { w.dt = 0; return w; }
     let best = null, bd = .6;
-    for (const w of prev) { if (w.taken) continue; const d = Math.hypot(w.x - x, w.z - z) + Math.abs(w.h - h); if (d < bd) { bd = d; best = w; } }
+    for (const w of prev) { if (w.taken) continue; const d = distance(w); if (d < bd) { bd = d; best = w; } }
     let w;
     if (best) { best.taken = true; const el = now - best.at;
       w = { x, z, h, ph: best.ph, pose: best.pose, at: best.at, clip: best.clip, air: best.air, vh: el > 1e-4 ? h - best.h : best.vh, sp: best.sp };
       if (el > 1e-4) { const v = Math.hypot(x - best.x, z - best.z) / el; w.sp = best.sp != null ? best.sp + (v - best.sp) * .35 : v; }   // (no clock, no speed: a redraw while it stands still keeps the last)
     }
-    else w = { x, z, h, ph: Math.random() * 4, pose: null, at: now, clip: 'idle', air: 0, vh: 0, sp: 0 };
+    else w = { x, z, h, ph: cue ? 0 : Math.random() * 4, pose: null, at: now, clip: 'idle', air: 0, vh: 0, sp: 0 };
+    if (cue) { w.owner = cue.owner; w.side = cue.side; }
     w.dt = Math.max(0, Math.min(.1, now - w.at)); w.at = now; cur.push(w); return w;
   }
-  function draw(x, z, h, yaw, s, glow) {
+  function draw(x, z, h, yaw, s, glow, cue) {
     if (!ready()) return false;
     const now = typeof G !== 'undefined' && G && G.time != null && !(typeof inIcon !== 'undefined' && inIcon) ? G.time : null;
     if (!PT || PT.q.length !== NB * 4) PT = newPose();
     let clip = 'idle', sec = 0, w = null;
     if (now != null) {
-      w = wolfState(x, z, h, now);
-      if (h > .06) {   // (a lunge's arc: rising, sprung; the top, the bite; falling, the landing. Above the hunt's running bob (to .05) and the heel wolf's breath, which made it flicker into the leap)
+      w = wolfState(x, z, h, now, cue);
+      if (cue) { clip = cue.clip; w.ph = sec = cue.sec; }
+      else if (h > .06) {   // (a lunge's arc: rising, sprung; the top, the bite; falling, the landing. Above the hunt's running bob (to .05) and the heel wolf's breath, which made it flicker into the leap)
         w.air = Math.min(1, w.air + w.dt * 3); clip = 'leap';
         const hit = (CL.leap.hit || 9) / 30; w.ph = w.vh >= 0 ? Math.min(hit, Math.max(5 / 30, w.ph + w.dt)) : Math.max(hit, w.ph + w.dt); w.ph = Math.min(w.ph, CL.leap.len); sec = w.ph;
       } else if (w.sp > (w.clip === 'run' ? .22 : .45)) { clip = 'run'; w.ph += w.dt * Math.max(.6, Math.min(2.4, w.sp / (RUN_V * s * SIZE))); sec = w.ph; }   // (paced so the planted paws keep up with the ground)
       else if (w.clip === 'leap' && w.ph < CL.leap.len) { clip = 'leap'; w.ph = Math.max(w.ph, (CL.leap.hit || 9) / 30) + w.dt; sec = w.ph; }
       else { clip = 'idle'; w.ph += w.dt; sec = w.ph; }
-      if (clip !== w.clip && !(clip === 'leap' && w.clip === 'leap')) { if (clip === 'leap' && w.clip !== 'leap') w.ph = sec = 3 / 30; w.sw = now; }
+      if (!cue && clip !== w.clip && clip === 'leap') w.ph = sec = 3 / 30;
       w.clip = clip;
     }
     sample(CL[clip], sec, PT);
     let pose = PT;
     if (w) {
       if (!w.pose) { w.pose = newPose(); w.pose.q.set(PT.q); w.pose.t.set(PT.t); }
-      follow(w.pose, PT, 1 - Math.exp(-w.dt * (clip === 'leap' ? 30 : 12))); pose = w.pose;
+      // Let the authored bite close on the simulation hit, even at low frame rates.
+      follow(w.pose, PT, cue && cue.exact ? 1 : 1 - Math.exp(-w.dt * (cue ? 36 : clip === 'leap' ? 30 : 12))); pose = w.pose;
     }
     const OUT = new Float32Array(NB * 12); toBones(pose, OUT);
     const k = s * SIZE;
-    M4.trs(_a, x, clip === 'leap' ? Math.max(0, h - .02) : 0, z, yaw, 0, 0, k, k, k);   // (on the ground its paws stand on it: the callers' little bobs were the code-built wolf's gait)
+    M4.trs(_a, x, cue ? h : clip === 'leap' ? Math.max(0, h - .02) : 0, z, yaw, 0, 0, k, k, k);
     const it = item(MESH_, _a, { alpha: ALPHA, shadow: false, tint: [.92, 1, 1.18, .25] }); it.sec = [0, 0]; it.bones = OUT;
     QADD.bill(RD, x, h + .25 * s, z, .55 * s, .45 * s, [.6, .8, 1.2, .12 * (glow || 1)], 1, 0);
     S.n++;
@@ -141539,8 +141701,8 @@ const SW2 = (() => {
     try { load(typeof SW2_MDL !== 'undefined' ? SW2_MDL : null); } catch (e) { MESH_ = null; if (typeof console !== 'undefined') console.warn('No spirit wolf rig:', e.message); }
     if (MESH_ && typeof sbDrawWolf === 'function') {
       const _w0 = sbDrawWolf;
-      sbDrawWolf = function (x, z, h, yaw, s, glow) {
-        if (S.on && typeof NEWMODELS !== 'undefined' && NEWMODELS) { try { if (draw(x, z, h, yaw, s, glow)) return; } catch (e) { if (!S.err) { S.err = e.message; if (typeof console !== 'undefined') console.warn('sw2:', e); } } }
+      sbDrawWolf = function (x, z, h, yaw, s, glow, cue) {
+        if (S.on && typeof NEWMODELS !== 'undefined' && NEWMODELS) { try { if (draw(x, z, h, yaw, s, glow, cue)) return; } catch (e) { if (!S.err) { S.err = e.message; if (typeof console !== 'undefined') console.warn('sw2:', e); } } }
         return _w0.apply(this, arguments);
       };
     }
