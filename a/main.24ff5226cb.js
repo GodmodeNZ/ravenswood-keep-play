@@ -1,4 +1,4 @@
-const BUILD_TAG = '666a5794@2026-12-13';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'c44cd5e8+@2026-12-13';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -13603,7 +13603,7 @@ function ccCast(t, ab) {
   }
   t.ccQ = 0;
   t.ccLastQ = q; t.ccLastK = k; t.ccLastFull = full;
-  if (q >= CC_Q_MAX && typeof sfx === 'function') part({ k: 'ring', x: t.x, z: t.y, h: towerTop(t) + .2, life: .4, max: .4, size: .6, col: CC_COL.arcane });
+  if (q >= CC_Q_MAX && typeof sfx === 'function' && (!t.def || t.def.unit !== 'cc_spellblade')) part({ k: 'ring', x: t.x, z: t.y, h: towerTop(t) + .2, life: .4, max: .4, size: .6, col: CC_COL.arcane });
   return k;
 }
 
@@ -14167,6 +14167,7 @@ function ccWorld() {
   for (const p of G.ccP || []) ccDrawProj(p);
 }
 function ccDrawGlyph(z) {
+  if (z.noDecal) return;
   const a = clamp(z.t / .5, 0, 1) * clamp((G.time - z.born) / .3, 0, 1), s = z.s, col = c4(CC_COL[s] || '#ffffff'), r = z.r, rot = vt * .5 + z.x;
   const ca = (k, al) => [col[0] * k, col[1] * k, col[2] * k, al * a];
   if (s === 'chrono') {   // a clock face: the ring, twelve hours, two hands turning (slowly: time is slowed here)
@@ -14743,7 +14744,8 @@ function ccExtra(t, tier, x, z, yaw, K) {
   // the abilities' own light, while they act
   const age = id => ccAge(t, id);
   if (u === 'cc_spellblade') {
-    const b = t.ccBlink; if (b && now - b.at < .3) { const a = 1 - (now - b.at) / .3; M4.trs(_ccM, b.x0, 0, b.z0, yaw, 0, 0, K * sz); item(towerMesh(t.type, tier), _ccM, { alpha: .35 * a, tint: [.55, .2, 1.3, .5], shadow: false }); }   // the afterimage left behind (a saturated violet: the owner)
+    const sb2On = typeof SB2 !== 'undefined' && SB2 && SB2.S && SB2.S.on && SB2.mesh;
+    const b = t.ccBlink; if (!sb2On && b && now - b.at < .3) { const a = 1 - (now - b.at) / .3; M4.trs(_ccM, b.x0, 0, b.z0, yaw, 0, 0, K * sz); item(towerMesh(t.type, tier), _ccM, { alpha: .35 * a, tint: [.55, .2, 1.3, .5], shadow: false }); }   // legacy code-built afterimage (SB2 renders sculpted posed spectral trail)
     if (t.ccSpecT > now) for (let k = 0; k < 3; k++) { const a = vt * 3 + k / 3 * TAU; QADD.beam(RD, [x + Math.cos(a) * .32, .55 + .1 * Math.sin(vt * 4 + k), z + Math.sin(a) * .32], [x + Math.cos(a + .5) * .38, .75, z + Math.sin(a + .5) * .38], .04, [.75, .55, 1, .45]); }   // Spectral Edge: ghost blades circling
   } else if (u === 'cc_mageling') {
     if (!(typeof sfxBaOn === 'function' && sfxBaOn())) { const o = age('cc_grandorb'); if (o < .65) { const g2 = ccEase(ccIn(o, .05, .6)); QADD.bill(RD, x, top + .35 + .1 * g2, z, .25 + .55 * g2, .25 + .55 * g2, [.7, .45, 1, .8], 1, 0); QADD.bill(RD, x, top + .35 + .1 * g2, z, .1 + .25 * g2, .1 + .25 * g2, [1, .92, 1, 1], 1, 0); QADD.bill(RD, x, top + .35 + .1 * g2, z, .35 + .5 * g2, .35 + .5 * g2, [.8, .6, 1, .5], 3, .1, vt * 3); } }   // the orb gathering over the hat
@@ -48515,13 +48517,13 @@ const crfWarded = c => !!(c && (c.mw > 0 || c.shield > 0 || (c.def.rk && c.def.r
 /* ---- Rift Lunge ---- */
 function crfLunge(t, st, c, k, m, step) {
   const x0 = t.x, z0 = t.y;
-  ccBlinkTo(t, c, .3);
+  ccBlinkTo(t, c, .42);
   if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.active()) CONCLAVE_WGPU.onSpellbladeLunge(t, c);
   G.delayed.push({ t: .17, fn: () => {
     if (c.dead || !abLive(t)) return; const s = t.st || st, ab = ABIL.cc_blinkstrike;
     abRun(ab.id, () => ccAb(t, s, c, m, k, { type: 'phys' })); if (!c.dead) ccStaggerFoe(c, t);   /* (abRun: the talents' riders on Rift Lunge land with its cut, e.g. Weaver's Blade) */
     fxSpark(c.x, c.y, hitH(c), '#e8d8ff');
-    if (!step) ccGlyph({ s: 'arcane', sub: 'glyph', x: x0, z: z0, r: CRF.RIFT_R, t: CRF.RIFT_T, src: t, st: s, every: .3, dmg: (s.dmg || 0) * byT(ab.by.after, t) * .5, type: 'phys', tag: 'abil' });
+    if (!step) ccGlyph({ s: 'arcane', sub: 'glyph', noDecal: 1, x: x0, z: z0, r: CRF.RIFT_R, t: CRF.RIFT_T, src: t, st: s, every: .3, dmg: (s.dmg || 0) * byT(ab.by.after, t) * .5, type: 'phys', tag: 'abil' });
     if (!step && ccrCap(s, 'ccfStep')) {   /* Unbroken Step: on through the rift to the next walker, every lunge */
       const o = nearest(c.x, c.y, CRF.STEP_R, 1, c, q => !q.dead && !q.ent && abWalker(q) && canTarget(t, s, q))[0];
       if (o) { ccEv('tal:ccfStep'); G.delayed.push({ t: .2, fn: () => { if (!o.dead && abLive(t)) crfLunge(t, s, o, k, m * CRF.STEP_K * Math.min(2, ccrCap(s, 'ccfStep')) / 2, true); } }); }
@@ -48570,7 +48572,10 @@ function crfThrow(t, st, c, k, ab, twin) {
   const dx = c.x - t.x, dz = c.y - t.y, D = Math.hypot(dx, dz) || 1, ux = dx / D, uz = dz / D, len = D + CRF.THROW_LEN, m = byT(ab.by.mult, t), h = towerTop(t) * .7;
   const L = abLine(t, st, t.x, t.y, ux, uz, len, CRF.THROW_W);
   const sbWgpu = typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.active();
-  if (sbWgpu) CONCLAVE_WGPU.onThrownRiftblade(t, c, len);
+  const relDelay = twin ? 0 : .055, outT = Math.max(.18, len / 9), flightT = outT * 2 + .15;
+  if (!twin) t._sbThrowOut = G.time + relDelay;
+  t._sbThrowBack = Math.max(t._sbThrowBack || 0, G.time + relDelay + flightT);
+  if (sbWgpu) CONCLAVE_WGPU.onThrownRiftblade(t, c, len, relDelay);
   else rfx({ k: 'streak', x0: t.x, h0: h, z0: t.y, x1: t.x + ux * len, h1: .5, z1: t.y + uz * len, col: '#d8b8ff', w: .08, life: .45 });
   for (const o of L) { if (o.ent) continue; const d = Math.hypot(o.x - t.x, o.y - t.y);
     G.delayed.push({ t: d / 9, fn: () => { if (o.dead || !abLive(t)) return; const s = t.st || st; abRun(ab.id, () => { abAoe(() => ccAb(t, s, o, m, k, { type: 'phys' })); if (!o.dead) ccStaggerFoe(o, t); }); if (sbWgpu) CONCLAVE_WGPU.onArcaneImpact([o.x, hitH(o), o.y], .85, true); else ccGhostFx(t, o); } });
@@ -93523,6 +93528,18 @@ const CREEP_EXTRA = {};
 const LEAD_CH = {};
 function creepModel(type) {
   if (MESH['c_' + type]) return MESH['c_' + type];
+  if (typeof isGnollRigType === 'function' && isGnollRigType(type)) {
+    const ak = gnollAssetKey(type, null), st = GNOLL_STYLE[type] || GNOLL_STYLE.gnoll;
+    const gm = getGnollMesh(ak);
+    const mn = gm ? gm.min : [-.38, 0, -.24], mx = gm ? gm.max : [.38, 1.0, .24];
+    return MESH['c_' + type] = {
+      gnollRig: true, type, assetKey: ak,
+      bob: 0, fly: false, float: false, alpha: 1,
+      bounds: [[mn[0], Math.min(0, mn[1]), mn[2]], [mx[0], Math.max(1.0, mx[1]), mx[2]]],
+      castPose: st.castCol ? [1] : null, castCol: st.castCol, castTip: [0, .9, .2],
+      limbs: [], body: { min: mn, max: mx, pos: new Float32Array(0) },
+    };
+  }
   // until a creep has a body of its own, it borrows its cousin's (re-tinted through CREEPS[type].tint)
   if (!CREEP_EXTRA[type] && CREEPS[type] && CREEPS[type].fallback) return MESH['c_' + type] = creepModel(CREEPS[type].fallback);
   const g = new Geo(type.length * 97), limbs = [];
@@ -98034,6 +98051,8 @@ function scene3dApply() {
     if (LOOK_DEF.greatroot) { LOOK_DEF[id + '_paint'] = LOOK_DEF[id]; LOOK_DEF[id] = scene3dLook(C, !!D.lighting); }
     if (MAPS[id]) { const way = scene3dWay(C, D, THEMES[id].fitTop);
       Object.assign(MAPS[id], { entry: way, way, tun: [0, .5, way[way.length - 1][1] - 2.4], wayRush: [THEMES[id].fitTop, 2.5] }, C.map || {}); }   // (tun 0: the way is real ground, so no painted perspective on it; a foe has no bar over it, and leaves no prints, until it nears the field)
+    if (typeof THENV !== 'undefined' && THENV[id]) delete THENV[id];
+    if (typeof TH !== 'undefined' && TH && TH.id === id && typeof applyTheme === 'function') applyTheme(id);
   }
 }
 /* ================= WHICH MAPS HAVE A 3D SCENE: the one place to switch a map between painted and 3D =================
@@ -98074,7 +98093,7 @@ const SCENE3D_MAPS = {
      (region.js RG_FIRST_FIELD): its painted map (maps.js, snowpasspaint.js) is the fallback on phones and until this loads.
      The view is the painted one's (the Ember frame, top edge to foot). */
   snowpass: {
-    data: 'SNOWPASS3D', asset: 'snowpass3ddata', ember: true, preferPaint: true,   // (use the crisp 3072x1229 PBR painted Frostgap Pass on web/online by default; ?scene3d=1 opts into the baked 3D mesh)
+    data: 'SNOWPASS3D', asset: 'snowpass3ddata', ember: true,   // (made in Ember: full 3D Frostgap Pass with fresh Dec 9 PBR rock/snow + Ember lighting, moving cloud shadows & 3D fog)
     fwd: { shSoft: 1.6 },
     // (down the snow-filled cleft behind the dwarven gate, through its arch over the stone sill, and out onto the field)
     way: [[4.9, -12.7, .64], [4.9, -10, .5], [4.9, -8, .46], [4.9, -7, .35], [4.9, -6, .29], [4.9, -4.75, .27], [4.9, -4.45, .42], [4.9, -2.75, .44], [4.95, -2.4, 0], [5, -1, 0], [5, -.1, 0]],
@@ -101248,8 +101267,12 @@ function creepCastK(c) {
 }
 // the glow at the focus while the pose holds
 function drawCreepCast(c, s, model, k) {
-  const P = model.castTip, col = model.castCol; if (!P || !col) return;
-  const sc = cscale(c.type) * (c.elite ? ELITE_SC : 1) * (c.grow || 1), cy = Math.cos(s.yaw), sy = Math.sin(s.yaw), sz = (.5 + .4 * k) * k;
+  const col = model.castCol; if (!col) return;
+  const tip = s && s.tips && s.tips.cast;
+  const sz = (.5 + .4 * k) * k;
+  if (tip) { QADD.bill(RD, tip[0], tip[1], tip[2], sz, sz, [col[0], col[1], col[2], .9 * k], 1, 0); return; }
+  const P = model.castTip; if (!P) return;
+  const sc = cscale(c.type) * (c.elite ? ELITE_SC : 1) * (c.grow || 1), cy = Math.cos(s.yaw), sy = Math.sin(s.yaw);
   const x = c.x + c.ox + (P[0] * cy + P[2] * sy) * sc, z = c.y + c.oy + (-P[0] * sy + P[2] * cy) * sc, y = creepBaseY(c) + P[1] * sc;
   QADD.bill(RD, x, y, z, sz, sz, [col[0], col[1], col[2], .9 * k], 1, 0);
 }
@@ -132159,6 +132182,10 @@ function auCtl(t, live, M) {
   const now = G.time, A = UNIT_MDL[M.S.mdl].anim.clips;
   if (t._auCast && t._auCastAt != null) {
     const u = now - t._auCastAt;
+    if (t._auRunLoop && t._auCast === 'due' && A.due) {
+      const spd = t._auRunSpd || 1.55;
+      return { f: auClip(M, 'due', (Math.max(0, u) * 30 * spd) % A.due[1]), rate: AU.RATE.move };
+    }
     if (aukOn(M)) { const f = u >= 0 ? aukF(t._auCast, u) : null; if (f != null) return { f, k: 1, rate: AU.RATE.move }; }
     else if (u >= 0 && u < auLen(M, t._auCast)) return { f: auClip(M, t._auCast, u * 30), rate: AU.RATE.move };
   }
@@ -132197,12 +132224,19 @@ function auDraw(t, u, tr, K, B, x, z, ang, yaw, wob, sx, sy, sz, opts, L, full) 
   const icon = typeof inIcon !== 'undefined' && inIcon, live = typeof G !== 'undefined' && G && G.time != null && !icon;
   const base = L && L.base && L.base.count ? L.base : null;
   if (base) { M4.trs(_auA, t.x, 0, t.y, ang + wob, 0, 0, sx, sy, sz); item(base, _auA, opts); }
+  if (live && t._auPos) { x = t._auPos.x; z = t._auPos.z; if (t._auPos.ang != null) ang = t._auPos.ang; }
   const refH = Math.max(.3, full.max[1] - (base ? base.max[1] * .4 : 0)), s = refH / M.h * M.S.k * (1 + .025 * Math.max(0, tr - 2)), lift = base ? base.max[1] * (1 - M.S.sink) : 0;
   M4.trs(_auA, x, lift * sy, z, ang + wob, 0, 0, sx, sy, sz); M4.trs(_auB, 0, 0, 0, 0, 0, 0, s, s, s); M4.mul(_auC, _auA, _auB);
   const P = auCtl(t, live, M), o = auPose(M, t, P, live);
   const it = item(M.mesh, _auC, opts); it.sec = [0, 0]; it.bones = o.slice();
   FX_PM.root = FX_PM.torso = _auC;
-  if (live) { const mk = UNIT_MDL[M.S.mdl].marks, p = mk && mk.SwordTip ? umXf(o, mk.gunBone, mk.SwordTip) : [0, .8, .3]; t.tipW = M4.xf(_auC, p[0], p[1], p[2]); t.tipYaw = ang; t.tipAt = G.time; }
+  if (live) {
+    const mk = UNIT_MDL[M.S.mdl].marks, p = mk && mk.SwordTip ? umXf(o, mk.gunBone, mk.SwordTip) : [0, .8, .3];
+    t.tipW = M4.xf(_auC, p[0], p[1], p[2]); t.tipYaw = ang; t.tipAt = G.time;
+    const shB = M.R.bix.Shield != null ? M.R.bix.Shield : 27;
+    const sf = mk && mk.ShieldFace ? umXf(o, shB, mk.ShieldFace) : [.2, .75, .35];
+    t.shieldW = M4.xf(_auC, sf[0], sf[1], sf[2]);
+  }
   return true;
 }
 if (typeof umDraw === 'function') {
@@ -135240,7 +135274,7 @@ const SB2 = (() => {
   function load(data) {
     const R_ = MOBRIG.decode(data, 'sb2', ['body']), nb = R_.bones.length;
     if (nb > (typeof SKIN_MAX !== 'undefined' ? SKIN_MAX : 40)) throw new Error('sb2: too many bones');
-    const bi = {}; for (const nm of ['hips', 'head', 'sword', 'handL']) { if (R_.bix[nm] == null) throw new Error('sb2: no ' + nm); bi[nm] = R_.bix[nm]; }
+    const bi = {}; for (const nm of ['hips', 'head', 'sword', 'handL', 'handR']) { if (R_.bix[nm] == null) throw new Error('sb2: no ' + nm); bi[nm] = R_.bix[nm]; }
     const mk = data.marks; for (const nm of ['grip', 'tip', 'grd', 'palmL']) if (!mk || !mk[nm]) throw new Error('sb2: no mark ' + nm);
     const cl = {};
     for (const nm of NAMES) {
@@ -135281,7 +135315,8 @@ const SB2 = (() => {
     if (A && A.last && A.lastAt != null && now >= A.lastAt) {
       const u = now - A.lastAt, m = MV[A.last] || 'cast';
       const c0 = CL[m], s0 = START[m] || 0;
-      if (c0 && u < (c0.len - s0) / SPD[m]) return { c: m, s: s0 + u * SPD[m], rate: 40, mv: 'ab' + A.lastAt, cut: m !== 'cast' && u < .4 ? 1 : 0 };
+      const isCut = m === 'lunge' ? (u >= .09 && u <= .24) : (m !== 'cast' && u < .35);
+      if (c0 && u < (c0.len - s0) / SPD[m]) return { c: m, s: s0 + u * SPD[m], rate: 40, mv: 'ab' + A.lastAt, cut: isCut ? 1 : 0 };
     }
     // the strikes: how fast he really strikes (the time between his last two blows) quickens the cuts with him
     if (t.shots && t._sbShots !== t.shots) { if (t._sbAt != null && now - t._sbAt < 2) t._sbIv = now - t._sbAt; t._sbAt = now - (t.shotT || 0); t._sbShots = t.shots; }
@@ -135380,61 +135415,116 @@ const SB2 = (() => {
       follow(t._sbP, PT, k); pose = t._sbP;
     }
     toBones(pose, OUT);
+    // Thrown Riftblade: physically hide the sword from his hand from release (frame 6) until the blade returns!
+    const nowG = live ? G.time : 0;
+    const swordOut = !!(live && (t._sbThrowBack || 0) > nowG && nowG >= (t._sbThrowOut || 0));
+    if (swordOut && BI.sword != null) {
+      const o = BI.sword * 12;
+      for (let i = 0; i < 12; i++) OUT[o + i] = 0;
+    }
     const bonesCopy = OUT.slice();
-    // Rift Lunge spectral amethyst motion-blur: while moving off his podium, phase into a grounded translucent blur + 4 tight trailing ghost silhouettes!
-    let dashBlur = 0, dashBackX = 0, dashBackZ = 0;
-    if (live && t.chg) {
-      const u = (G.time - t.chg.at) / Math.max(.05, t.chg.T || .3);
-      if (u > 0 && u < .36) {
-        dashBlur = Math.sin((u / .36) * Math.PI);
-        dashBackX = t.x - x; dashBackZ = t.y - z;
-      } else if (u > .52 && u < 1) {
-        dashBlur = Math.sin(((u - .52) / .48) * Math.PI);
-        dashBackX = t.chg.x - x; dashBackZ = t.chg.z - z;
+    // Rift Lunge trailing spectral version of himself: 5 crisp posed spectral clones of his actual 3D body streaming
+    // strictly along his lunge path (never past his podium!), dissolving smoothly tail-to-head as he strikes and returns.
+    let lungePhase = 0;
+    if (live) {
+      const tr = t._sbTrail || (t._sbTrail = []);
+      if (t.chg) {
+        const dur = Math.max(.05, t.chg.T || .42);
+        const u = (nowG - t.chg.at) / dur;
+        if (u > 0 && u < 1) {
+          if (t._sbChgAt !== t.chg.at) { t._sbChgAt = t.chg.at; tr.length = 0; t._sbLungeEnd = null; }
+          const outPhase = u < .54;
+          lungePhase = u < .38 ? Math.sin((u / .38) * Math.PI) : (u > .54 ? Math.sin(((u - .54) / .46) * Math.PI) : .35);
+          // Record real posed bone frames along the outbound dash
+          if (u < .48 && (!tr.length || nowG - tr[tr.length - 1].at >= .015)) {
+            tr.push({ bones: bonesCopy, yaw: yaw + wob, at: nowG });
+            if (tr.length > 14) tr.shift();
+          }
+          if (outPhase) {
+            // Outbound lunge & strike hold: 5 staggered spectral copies strictly between his podium (t.x,t.y) and his lunging body (x,z)
+            const dx = t.x - x, dz = t.y - z, dLen = Math.hypot(dx, dz);
+            if (dLen > .12) {
+              // Tail dissolves progressively from back-to-front during the strike hold (u = 0.36..0.54)
+              const holdP = u > .36 ? (u - .36) / .20 : 0;
+              const nG = Math.min(5, Math.max(3, Math.round(dLen * 3.0)));
+              const gm = new Float32Array(16), ga = new Float32Array(16), gb = new Float32Array(16);
+              for (let k = 1; k <= nG; k++) {
+                const frac = (k / nG) * .92;
+                if (frac * dLen < .14) continue;
+                // Further-back clones (larger k/nG) fade out slightly sooner during the hold so the trail visibly catches up!
+                const tailFade = Math.max(0, 1 - holdP * (.45 + .85 * (k / nG)));
+                if (tailFade <= .05) continue;
+                const gx = x + dx * frac, gz = z + dz * frac;
+                const hi = tr.length ? Math.max(0, Math.min(tr.length - 1, Math.round((1 - k / nG) * (tr.length - 1)))) : -1;
+                const gBones = hi >= 0 ? tr[hi].bones : bonesCopy;
+                const gYaw = hi >= 0 ? tr[hi].yaw : (yaw + wob);
+                M4.trs(ga, gx, lift, gz, gYaw, 0, 0, sx, sy, sz);
+                M4.trs(gb, 0, 0, 0, 0, 0, 0, s, s, s);
+                M4.mul(gm, ga, gb);
+                const baseA = .64 - (k - 1) * (.50 / Math.max(1, nG - 1));
+                const git = item(MESH_, gm, {
+                  alpha: Math.max(.08, baseA * tailFade),
+                  tint: [.66, .32, 1.55, .28],
+                  shadow: false,
+                });
+                git.sec = [0, 0]; git.bones = gBones;
+              }
+            }
+          } else {
+            // Return glide: 3 crisp fading spectral copies trailing behind him from the target back toward his podium
+            const dx = t.chg.x - x, dz = t.chg.z - z, dLen = Math.hypot(dx, dz);
+            const retFade = Math.max(0, Math.min(1, (1 - u) / .38));
+            if (dLen > .12 && retFade > .05) {
+              const nG = 3;
+              const gm = new Float32Array(16), ga = new Float32Array(16), gb = new Float32Array(16);
+              for (let k = 1; k <= nG; k++) {
+                const frac = (k / nG) * .78;
+                if (frac * dLen < .14) continue;
+                const gx = x + dx * frac, gz = z + dz * frac;
+                M4.trs(ga, gx, lift, gz, yaw + wob, 0, 0, sx, sy, sz);
+                M4.trs(gb, 0, 0, 0, 0, 0, 0, s, s, s);
+                M4.mul(gm, ga, gb);
+                const baseA = (.40 - (k - 1) * .12) * retFade;
+                const git = item(MESH_, gm, {
+                  alpha: Math.max(.06, baseA),
+                  tint: [.66, .32, 1.55, .26],
+                  shadow: false,
+                });
+                git.sec = [0, 0]; git.bones = bonesCopy;
+              }
+            }
+          }
+        }
+      } else if (tr.length) {
+        tr.length = 0;
       }
     }
-    if (dashBlur > .06) {
-      const mOpts = Object.assign({}, opts || {}, {
-        alpha: Math.max(.36, 1 - .58 * dashBlur),
-        tint: [.80, .58, 1.38, .42 * dashBlur],
-        shadow: dashBlur < .25,
-      });
-      const it = item(MESH_, _c, mOpts); it.sec = [0, 0]; it.bones = bonesCopy;
-      const dLen = Math.hypot(dashBackX, dashBackZ);
-      if (dLen > .06) {
-        const gm = new Float32Array(16), ga = new Float32Array(16);
-        for (let k = 1; k <= 4; k++) {
-          const f = (k / 4) * .58;
-          M4.trs(ga, x + dashBackX * f, lift, z + dashBackZ * f, yaw + wob, 0, 0, sx, sy, sz);
-          M4.mul(gm, ga, _b);
-          const git = item(MESH_, gm, {
-            alpha: Math.max(.04, (.38 - k * .075) * dashBlur),
-            tint: [.68, .30, 1.38, .62],
-            shadow: false,
-          });
-          git.sec = [0, 0]; git.bones = bonesCopy;
-        }
-      }
+    if (lungePhase > .08) {
+      const it = item(MESH_, _c, Object.assign({}, opts || {}, {
+        tint: [.92, .84, 1.16, .10 * lungePhase],
+      }));
+      it.sec = [0, 0]; it.bones = bonesCopy;
     } else {
       const it = item(MESH_, _c, opts); it.sec = [0, 0]; it.bones = bonesCopy;
     }
     if (typeof FX_PM !== 'undefined') FX_PM.root = FX_PM.torso = _c;
     S.scale = s; S.lift = lift; S.headY = HEADY * s + lift;
     const w = m => { const q = at(OUT, BI.sword, m); return M4.xf(_c, q[0], q[1], q[2]); };
-    const g = w(MK.grd), p = w(MK.tip);
+    const g = swordOut ? null : w(MK.grd), p = swordOut ? null : w(MK.tip);
     const liveWgpu = live && typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled();
     if (live) {
-      t.tipW = p; t.tipYaw = yaw; t.tipAt = G.time; t._sbDrawn = G.time; t._sbClip = P.c;
-      t._sbMid = [(g[0] + p[0]) / 2, (g[1] + p[1]) / 2, (g[2] + p[2]) / 2];
       const hq = at(OUT, BI.handL, MK.palmL); t._sbPalmL = M4.xf(_c, hq[0], hq[1], hq[2]);
-      t._sbGrip = w(MK.grip); (t._sbMat || (t._sbMat = new Float32Array(16))).set(_c);
+      const rq = at(OUT, BI.handR, MK.grip); t._sbGrip = M4.xf(_c, rq[0], rq[1], rq[2]);
+      t.tipW = p || t._sbGrip; t.tipYaw = yaw; t.tipAt = G.time; t._sbDrawn = G.time; t._sbClip = P.c;
+      t._sbMid = g && p ? [(g[0] + p[0]) / 2, (g[1] + p[1]) / 2, (g[2] + p[2]) / 2] : t._sbGrip;
+      (t._sbMat || (t._sbMat = new Float32Array(16))).set(_c);
       if (liveWgpu) {
-        CONCLAVE_WGPU.registerSpellblade(t, { t, guardW: g, tipW: p, yaw, clip: P.c, cut: P.cut ? 1 : 0, scale: s, homeW: [t.x, 0, t.y], posW: [x, lift, z], chg: t.chg || null });
+        CONCLAVE_WGPU.registerSpellblade(t, { t, guardW: g, tipW: p, gripW: t._sbGrip, swordOut: swordOut ? 1 : 0, yaw, clip: P.c, cut: P.cut ? 1 : 0, scale: s, homeW: [t.x, 0, t.y], posW: [x, lift, z], chg: t.chg || null });
       }
     }
     const wgpuActive = liveWgpu && CONCLAVE_WGPU.active();
-    // the blade's soft purple halo along it (classic fallback when WebGPU 3D VFX is off; WebGPU renders volumetric crystal blade aura & swept crescents when active!)
-    if (live && !wgpuActive && typeof QADD !== 'undefined' && typeof RD !== 'undefined' && RD) {
+    // the blade's soft purple halo along it (classic fallback when WebGPU 3D VFX is off; suppressed when sword is thrown!)
+    if (live && !wgpuActive && !swordOut && g && p && typeof QADD !== 'undefined' && typeof RD !== 'undefined' && RD) {
       const now = G.time, kk = t._sbGl = (t._sbGl || 0) + ((P.cut ? 1 : 0) - (t._sbGl || 0)) * .25;
       const gp = S.gp ? 0 : .32,   // (the Amethyst Spellblade, 19 Nov 2026: its colour and light are in its own texture, so only a faint violet halo is left on the map, and none in the Gear sheet)
       _was = 1, a = (.8 + .12 * Math.sin(now * 2.3 + (t.anim || 0)) + .2 * kk) * gp,   // (gp: the Gear sheet, close up on black: the glow kept low so the crystal itself shows, not a white bar)
@@ -135458,7 +135548,7 @@ const SB2 = (() => {
 
       } catch (e) {}
     }
-    if (live && !wgpuActive) { try { arc(t, g, p, P, s); } catch (e) { S.err = S.err || ('arc: ' + e.message); } }
+    if (live && !wgpuActive && !swordOut && g && p) { try { arc(t, g, p, P, s); } catch (e) { S.err = S.err || ('arc: ' + e.message); } }
     return true;
   }
   // his size and crown by the shared rule (unitmodels_size.js: towerTop over his head; the slate fitted to a unit's base)
@@ -135518,6 +135608,27 @@ const SB2 = (() => {
   }
   if (MESH_ && typeof gpDraw === 'function') { const _gp = gpDraw; gpDraw = function () { S.gp = 1; try { return _gp.apply(this, arguments); } finally { S.gp = 0; } }; }
   if (MESH_ && typeof ccHand === 'function') { const _hand = ccHand; ccHand = function (t) { if (t && t.def && t.def.unit === U && mine(t) && t._sbMid) return t._sbMid.slice(); return _hand.apply(this, arguments); }; }
+  // Spellblade spell VFX: crisp in-air slashes, wisps & crystal shards with ZERO ground rune decals or shockwave rings!
+  const patchSbSfx = () => {
+    if (typeof SFX_V2 === 'undefined' || typeof vHit !== 'function' || typeof v2Spray !== 'function') return;
+    SFX_V2.cc_blinkstrike = vHit({ wind: 0, steps: 2, minorK: .7, s: .85, hit: 0,
+      fx: (C, x, z, h, ux, uz, k) => {
+        if (typeof v2Slash === 'function') v2Slash(C, x, z, h, ux, uz, (k ? .34 : .44) * C.S, { flip: k ? 1 : -1, col: vfxC('#8424ff'), hot: vfxC('#b878ff', 1.1) });
+        v2Spray(C, 'wisp', x, z, h, k ? 3 : 5, { ux, uz, sp: .95 });
+      } });
+    SFX_V2.cc_sigilcleave = vHit({ wind: 0, s: .88, hit: 0,
+      fx: (C, x, z, h, ux, uz) => {
+        if (typeof v2Slash === 'function') v2Slash(C, x, z, h, ux, uz, .68 * C.S, { flip: 1, col: vfxC('#8424ff'), hot: vfxC('#c288ff', 1.15) });
+        v2Spray(C, 'crys', x, z, h, 6, { ux, uz, sp: 1.15 });
+        v2Spray(C, 'wisp', x, z, h, 4, { ux, uz, sp: .9 });
+      } });
+    SFX_V2.cc_spectral = vHit({ wind: 0, s: .7, hit: 0,
+      fx: (C, x, z, h, ux, uz) => {
+        v2Spray(C, 'wisp', x, z, h, 4, { ux, uz, sp: .85 });
+      } });
+  };
+  patchSbSfx();
+  if (typeof SFX_V2_DEF !== 'undefined' && Array.isArray(SFX_V2_DEF)) SFX_V2_DEF.push(patchSbSfx);
   if (MESH_ && typeof window !== 'undefined' && typeof renderView === 'function') {
     let lab = false; try { lab = new URLSearchParams(location.search).get('lab') === '1'; } catch (e) {}
     if (lab) { const rv0 = renderView; renderView = function () { try { const L = window.MODELLAB; if (L && L.ready && document.getElementById('mlab') && (L.unit === U) !== !!document.getElementById('sb2Row')) labRow(); } catch (e) {} return rv0.apply(this, arguments); }; }
@@ -159155,9 +159266,9 @@ const SPELL_HELP = {
     cc_grandorb: { when: "Any foe within {reach+0.5} cells.", aim: "Itself while it gathers; then the orb is hurled at the thickest knot of foes in reach.", tips: ["Stand Magelings together: every Mageling within 2 cells feeds its missiles into the orb.", "Their strikes stop landing while the orb gathers: cast it as a crowd comes, not as one foe slips past.", "Cast it where the other Magelings' missiles fly, so the orb stores more."] },
 
     // Frostweavers (cc_rimeweaver)
-    cc_glacialglyph: { when: "Any foe within {reach} cells, air or ground.", aim: "The toughest foe in reach.", tips: ["A foe stunned in ice is where Frost Spear lands hardest: with Cold Eye or Frozen Lance it crits.", "Its slow holds a foe in the Pyroclasts' fire and the Golem Wardens' reach."] },
+    cc_glacialglyph: { when: "Any foe within {reach} cells, air or ground.", aim: "The toughest foe in reach.", tips: ["A foe stunned in ice is where Frost Orb lands hardest: with Cold Eye or Frozen Lance it crits.", "Its AoE chill holds packs in the Pyroclasts' fire and the Golem Wardens' reach."] },
     cc_rimelance: { when: "A foe within {reach} cells that is not already stunned in ice; a boss or elite first.", aim: "The toughest such foe: a boss or elite before the rest.", tips: ["Lock the boss, then let the whole Conclave crit it while it is stunned in ice.", "Bosses are held for less than half as long, so time it for their worst moment."] },
-    cc_hoarbloom: { when: "A foe within {reach} cells without a bloom, with other foes near it, or a boss or elite.", aim: "The toughest such foe.", tips: ["Bloom the toughest foe at the front of a crowd: when it falls, or the bloom runs out, the burst freezes the pack behind it.", "The burst stuns the pack round it in ice, ready for crits on the stunned."] },
+    cc_hoarbloom: { when: "Any foe within {reach} cells.", aim: "The toughest foe in reach; the piercing cryogenic beam hits and slows foes behind it too.", tips: ["Aim Shatterbloom down a crowded lane: the piercing Frost Beam continuously damages and slows every foe in line without shattering.", "Use Ice Coffin to lock a boss, then Frost Orb and Shatterbloom to control the pack behind it."] },
 
     // Chronomancers (cc_chronomancer)
     cc_dilation: { when: "Two or more foes, flyers too, within 1 cell of one foe in {reach} cells, or a boss or elite at the centre.", aim: "The densest spot: on the foe with the most others within 1 cell.", tips: ["Drop it on corners and switchbacks where foes slow down and bunch anyway.", "Lay it where the other schools already strike, so the slowed foes stay in their fire.", "Slowed foes stay longer in Pyre Sigil and under Grand Orrery's planets."] },
@@ -174210,6 +174321,7 @@ function lzhBattleGroups() {
   if (typeof G === 'undefined' || !G) return [];
   const f = G.force || (typeof FORCE_NOW !== 'undefined' && FORCE_NOW);
   if (f) gs.add('force:' + f);
+  if (typeof MAP_LITE === 'undefined' || !MAP_LITE) gs.add('map3d');
   for (const t of G.towers || []) { const u = t && t.def && (t.def.unit || t.def.id), uf = u && lzhForceOfUnit(u); if (uf) gs.add('force:' + uf); }
   try { if (typeof ffAt === 'function') for (const n of [G.wave, G.wave + 1]) { const F = ffAt(n); if (F && F.id) gs.add('foes:' + F.id); } } catch (e) {}
   for (const c of G.creeps || []) { const ff = c && c.def && c.def.ff; if (ff) gs.add('foes:' + ff); }

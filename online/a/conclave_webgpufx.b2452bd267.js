@@ -590,47 +590,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // =========================================================================
-  // B. CONCLAVE SPELLBLADE (up to 6 blades, 4 arcs, 4 rifts/trails, 4 thrown)
-  //    soot = fuel * 1.15 tags Spellblade Deep Royal Amethyst palette!
+  // B. CONCLAVE SPELLBLADE — blade glow is 100% analytical ray-traced on the exact
+  //    same-frame guard->tip segment (evalSpellbladeVFX), with ZERO lagging fluid smoke
+  //    cloud detaching off the sword during fast swings!
   // =========================================================================
-  let nB = min(6u, u32(cc.sbCounts.x));
-  for (var bi = 0u; bi < nB; bi = bi + 1u) {
-    let bInten = cc.sbGuard[bi].w * wGain;
-    let bCut = cc.sbTip[bi].w;
-    if (bInten > 0.01) {
-      let gP = cc.sbGuard[bi].xyz;
-      let tP = cc.sbTip[bi].xyz;
-      let bSeg = tP - gP;
-      let bLen2 = max(dot(bSeg, bSeg), 1e-8);
-      let bLen = sqrt(bLen2);
-      let bDir = bSeg / bLen;
-      let relB = pos - gP;
-      let uB = clamp(dot(relB, bSeg) / bLen2, 0.0, 1.0);
-      let nearB = gP + bSeg * uB;
-      let dB = length(pos - nearB);
-      let maxBR = mix(0.016, 0.025, bCut);
-      if (dB < maxBR) {
-        let qS = detailRotation(pos * 145.0) - bDir * (p.time * 13.0) + vec3<f32>(f32(bi) * 2.1, -p.time * 6.5, p.time * 5.0);
-        let sn1 = vnoise(qS);
-        let sn2 = vnoise(qS * 2.2 + vec3<f32>(2.7, -p.time * 16.0, -1.8));
-        let tipMask = smoothstep(0.04, 0.22, uB) * (1.0 - smoothstep(0.95, 1.02, uB));
-        let sheath = (1.0 - smoothstep(0.0020, maxBR * (0.68 + 0.45 * sn1), dB)) * tipMask * (0.24 + 0.78 * sn1 * sn2);
-        let emit = sheath * bInten * (0.46 + 0.34 * bCut);
-        if (emit > 0.01) {
-          let fVal = min(0.50, emit * 0.48);
-          fuel = max(fuel, fVal);
-          T = max(T, min(0.45, emit * (0.36 + 0.10 * bCut)));
-          palTag = mix(palTag, 1.0, clamp(emit * 2.5, 0.0, 1.0));
-          let outB = (pos - nearB) / max(dB, 1e-4);
-          let swirlB = cross(bDir, outB) * (0.38 + 0.52 * bCut);
-          let dragV = cc.sbVel[bi].xyz * (0.30 * bCut) + swirlB + vec3<f32>(0.0, 0.07 + 0.06 * sn2, 0.0);
-          v = mix(v, dragV, min(p.dt * 14.0, 0.70) * clamp(emit, 0.0, 1.0));
-        }
-      }
-    }
-  }
-
-  // B2. Sweeping blade cut amethyst fluid wakes (up to 4 simultaneous cutting Spellblades!)
   let nArc = min(4u, u32(cc.sbCounts.y));
   for (var ai = 0u; ai < nArc; ai = ai + 1u) {
     let nPts = min(8u, u32(cc.arcMeta[ai].x));
@@ -651,7 +614,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wakeR = 0.020 * (0.65 + 0.40 * alphaA);
             if (dA < wakeR) {
               let wn = vnoise(detailRotation(pos * 98.0) + vec3<f32>(f32(k + ai * 3u) * 2.3, -p.time * 12.0, p.time * 9.0));
-              let wisp = (1.0 - smoothstep(0.003, wakeR, dA)) * (0.24 + 0.80 * wn) * alphaA * cutW * 0.44;
+              let wisp = (1.0 - smoothstep(0.003, wakeR, dA)) * (0.24 + 0.80 * wn) * alphaA * cutW * 0.22;
               if (wisp > 0.01) {
                 let fVal = min(0.48, wisp * 0.46);
                 fuel = max(fuel, fVal);
@@ -2244,7 +2207,7 @@ fn evalSpellbladeVFX(ro: vec3<f32>, rd: vec3<f32>, enter: f32, maxT: f32) -> vec
   var acc = vec3<f32>(0.0);
   let tm = r.d.x;
 
-  // 1) Contained Royal-Amethyst Runeblade Glow (tight along live crystal blades — ZERO left-hand glow!)
+  // 1) Razor-Tight Royal-Amethyst Runeblade Glow (100% locked to exact guard->tip crystal blade, ZERO drift!)
   let nB = min(6u, u32(cc.sbCounts.x));
   for (var bi = 0u; bi < nB; bi = bi + 1u) {
     let bInten = cc.sbGuard[bi].w;
@@ -2254,14 +2217,14 @@ fn evalSpellbladeVFX(ro: vec3<f32>, rd: vec3<f32>, enter: f32, maxT: f32) -> vec
     let cutA = cc.sbTip[bi].w;
     let rs = raySegClosest(ro, rd, gP, tP, enter, maxT);
     let dB = rs.x; let uB = rs.y;
-    let tipTap = smoothstep(0.03, 0.14, uB) * (1.0 - smoothstep(0.96, 1.02, uB));
-    let haloR = mix(0.0135, 0.0185, cutA) * (0.80 + 0.24 * sin(uB * 3.14159));
-    if (dB < haloR * 2.2) {
-      let pulse = 0.88 + 0.14 * sin(uB * 11.0 - tm * 8.0 + f32(bi) * 1.7);
+    let tipTap = smoothstep(0.02, 0.12, uB) * (1.0 - smoothstep(0.95, 1.01, uB));
+    let haloR = mix(0.0085, 0.0135, cutA) * (0.85 + 0.18 * sin(uB * 3.14159));
+    if (dB < haloR * 2.1) {
+      let pulse = 0.90 + 0.12 * sin(uB * 12.0 - tm * 8.0 + f32(bi) * 1.7);
       let outerGlow = exp(-pow(dB / haloR, 2.0)) * tipTap * pulse;
-      let innerEdge = exp(-pow(dB / max(haloR * 0.28, 0.0020), 2.0)) * tipTap;
-      acc += (vec3<f32>(0.42, 0.11, 1.65) * outerGlow * (0.68 + 0.36 * cutA) +
-              vec3<f32>(0.84, 0.52, 2.05) * innerEdge * (0.56 + 0.48 * cutA)) * bInten;
+      let innerEdge = exp(-pow(dB / max(haloR * 0.30, 0.0016), 2.0)) * tipTap;
+      acc += (vec3<f32>(0.42, 0.10, 1.68) * outerGlow * (0.62 + 0.36 * cutA) +
+              vec3<f32>(0.88, 0.54, 2.10) * innerEdge * (0.58 + 0.46 * cutA)) * bInten;
     }
   }
 
@@ -2375,32 +2338,32 @@ fn evalSpellbladeVFX(ro: vec3<f32>, rd: vec3<f32>, enter: f32, maxT: f32) -> vec
       let lz = dot(q, bz) / thR;
       let ay = abs(ly);
       let az = abs(lz);
-      if (lx > -0.18 && lx < 1.12 && ay < 0.16 && az < 0.26) {
-        let uL = clamp((lx + 0.18) / 1.30, 0.0, 1.0);
-        let halfW = mix(0.18, 0.015, pow(uL, 1.45)) * smoothstep(0.0, 0.08, uL);
-        let halfT = mix(0.070, 0.014, uL);
+      if (lx > -0.22 && lx < 1.32 && ay < 0.14 && az < 0.22) {
+        let uL = clamp((lx + 0.22) / 1.54, 0.0, 1.0);
+        let halfW = mix(0.14, 0.012, pow(uL, 1.55)) * smoothstep(0.0, 0.06, uL);
+        let halfT = mix(0.055, 0.012, uL);
         let shape = az / max(halfW, 0.005) + ay / max(halfT, 0.005);
-        if (shape < 1.30) {
-          bladeBody = max(bladeBody, 1.0 - smoothstep(0.52, 1.28, shape));
-          bladeSpine = max(bladeSpine, (1.0 - smoothstep(0.04, 0.44, shape)) * (0.55 + 0.45 * uL));
+        if (shape < 1.25) {
+          bladeBody = max(bladeBody, 1.0 - smoothstep(0.48, 1.22, shape));
+          bladeSpine = max(bladeSpine, (1.0 - smoothstep(0.04, 0.42, shape)) * (0.60 + 0.40 * uL));
         }
       }
-      if (abs(lx + 0.20) < 0.10 && az < 0.44 && ay < 0.15) {
-        let gd = abs(lx + 0.20) / 0.10 + ay / 0.15;
-        let gw = 1.0 - smoothstep(0.28, 0.44, az);
-        bladeBody = max(bladeBody, (1.0 - smoothstep(0.52, 1.22, gd)) * gw * 0.95);
-        bladeSpine = max(bladeSpine, (1.0 - smoothstep(0.08, 0.50, gd)) * gw * 0.72);
+      if (abs(lx + 0.24) < 0.075 && az < 0.34 && ay < 0.12) {
+        let gd = abs(lx + 0.24) / 0.075 + ay / 0.12;
+        let gw = 1.0 - smoothstep(0.22, 0.34, az);
+        bladeBody = max(bladeBody, (1.0 - smoothstep(0.50, 1.18, gd)) * gw * 0.92);
+        bladeSpine = max(bladeSpine, (1.0 - smoothstep(0.08, 0.46, gd)) * gw * 0.68);
       }
-      if (lx > -0.66 && lx < -0.22 && az < 0.12 && ay < 0.12) {
-        let hd = length(vec2<f32>(az, ay)) / 0.085;
-        bladeBody = max(bladeBody, (1.0 - smoothstep(0.42, 1.18, hd)) * 0.78);
+      if (lx > -0.64 && lx < -0.26 && az < 0.09 && ay < 0.09) {
+        let hd = length(vec2<f32>(az, ay)) / 0.065;
+        bladeBody = max(bladeBody, (1.0 - smoothstep(0.42, 1.15, hd)) * 0.72);
       }
       let rPl = length(vec2<f32>(lx, lz));
-      if (ay < 0.15 && rPl > 0.52 && rPl < 1.24) {
+      if (ay < 0.13 && rPl > 0.62 && rPl < 1.34) {
         let aLoc = atan2(lz, lx);
         let trailA = fract((-aLoc) / 6.2831853);
-        let arcFade = pow(max(0.0, 1.0 - trailA), 1.9) * smoothstep(0.0, 0.08, trailA);
-        let bandR = exp(-pow((rPl - 0.96) / 0.12, 2.0)) * exp(-pow(ay / 0.075, 2.0));
+        let arcFade = pow(max(0.0, 1.0 - trailA), 2.1) * smoothstep(0.0, 0.08, trailA);
+        let bandR = exp(-pow((rPl - 1.12) / 0.11, 2.0)) * exp(-pow(ay / 0.065, 2.0));
         spinRing = max(spinRing, bandR * arcFade);
       }
     }
@@ -2926,7 +2889,20 @@ function setPerfTier(tier, rebuild = true) {
 }
 
 function domainSize() { const [X, Y, Z] = sim ? sim.dims : gridDims, c = 1 / X; return [X * c, Y * c, Z * c]; }
-function worldToSim(w) { return [(w[0] - wOrigin[0]) / wScale, (w[1] - wOrigin[1]) / wScale, (w[2] - wOrigin[2]) / wScale]; }
+function bendWorld(w) {
+  const b = typeof RD !== 'undefined' && RD && RD.bend;
+  if (!b || b[2] < 0.5) return w;
+  const d = b[0] - w[2];
+  if (d <= 0) return w;
+  const R = b[1], phi = Math.min(d / R, 1.2), extra = d - phi * R, rr = R + w[1];
+  let py = rr * Math.cos(phi) - R, pz = b[0] - rr * Math.sin(phi);
+  if (extra > 0) { py -= extra * Math.sin(phi); pz -= extra * Math.cos(phi); }
+  return [w[0], py, pz];
+}
+function worldToSim(w) {
+  const bw = bendWorld(w);
+  return [(bw[0] - wOrigin[0]) / wScale, (bw[1] - wOrigin[1]) / wScale, (bw[2] - wOrigin[2]) / wScale];
+}
 function setCenter(cx, cz, scale) {
   if (scale != null) wScale = scale;
   const d = domainSize();
@@ -3863,20 +3839,19 @@ function onWardSplitter(t, c) {
   activeRifts.push({ posW, axisW: [a1[0] / l1, a1[1] / l1, a1[2] / l1], lenW: 0.46, isDash: false, age: 0, dur: 0.58 });
   activeRifts.push({ posW, axisW: [a2[0] / l2, a2[1] / l2, a2[2] / l2], lenW: 0.42, isDash: false, age: -0.06, dur: 0.54 });
   while (activeRifts.length > 4) activeRifts.shift();
-  activeSlams.push({ posW: [c.x, Math.max(0.32, h * 0.75), c.y], power: 1.05, style: 1.0, age: 0, dur: 0.42, maxR: 0.78 });
-  if (activeSlams.length > 4) activeSlams.shift();
   onArcaneImpact(posW, 1.10, 1);
 }
 
-function onThrownRiftblade(t, c, len) {
+function onThrownRiftblade(t, c, len, delay) {
   if (!userEnabled || failed || !t || !c) return;
   const dx = c.x - t.x, dz = c.y - t.y, D = Math.hypot(dx, dz) || 1;
   const ux = dx / D, uz = dz / D;
-  const startW = t.tipW ? [t.tipW[0], Math.max(0.48, t.tipW[1]), t.tipW[2]] : [t.x, 0.75, t.y];
-  const endW = [t.x + ux * len, 0.52, t.y + uz * len];
+  const srcP = t._sbGrip || t.tipW;
+  const startW = srcP ? [srcP[0], Math.max(0.50, srcP[1]), srcP[2]] : [t.x, 0.72, t.y];
+  const endW = [t.x + ux * len, 0.56, t.y + uz * len];
   const outT = Math.max(0.18, len / 9);
   const pauseT = 0.15;
-  activeThrown.push({ t, startW, endW, dirW: [ux, 0, uz], outT, pauseT, backT: outT, age: 0, spinA: 0 });
+  activeThrown.push({ t, startW, endW, dirW: [ux, 0, uz], outT, pauseT, backT: outT, age: -(delay || 0), launched: false, spinA: 0 });
   if (activeThrown.length > 4) activeThrown.shift();
 }
 
@@ -4089,14 +4064,20 @@ function buildAutoState(dtM) {
     }
   }
 
-  // Advance Thrown Riftblades
+  // Advance Thrown Riftblades (delayed to exact frame-6 release so it launches smoothly right as his held sword leaves his hand!)
   const thrown = [];
   for (let i = activeThrown.length - 1; i >= 0; i--) {
     const th = activeThrown[i];
     th.age += dtM;
+    if (th.age < 0) continue;
+    if (!th.launched) {
+      th.launched = true;
+      const gp = th.t && !th.t.wrecked && (th.t._sbGrip || th.t.tipW);
+      if (gp) th.startW = [gp[0], Math.max(0.50, gp[1]), gp[2]];
+    }
     const total = th.outT + th.pauseT + th.backT;
     if (th.age >= total) { activeThrown.splice(i, 1); continue; }
-    th.spinA += dtM * 26.0;
+    th.spinA += dtM * 24.0;
     let posW, dirW = th.dirW, isReturn = 0;
     if (th.age < th.outT) {
       const u = th.age / th.outT;
@@ -4106,12 +4087,13 @@ function buildAutoState(dtM) {
     } else {
       isReturn = 1;
       const u = (th.age - th.outT - th.pauseT) / th.backT;
-      const retW = th.t && !th.t.wrecked ? [th.t.x, 0.72, th.t.y] : th.startW;
+      const gp = th.t && !th.t.wrecked && th.t._sbGrip;
+      const retW = gp ? [gp[0], Math.max(0.50, gp[1]), gp[2]] : (th.t && !th.t.wrecked ? [th.t.x, 0.72, th.t.y] : th.startW);
       posW = [th.endW[0] + (retW[0] - th.endW[0]) * u, th.endW[1] + (retW[1] - th.endW[1]) * u, th.endW[2] + (retW[2] - th.endW[2]) * u];
       dirW = [-th.dirW[0], 0, -th.dirW[2]];
     }
-    const fade = Math.min(1, th.age / 0.05) * Math.min(1, (total - th.age) / 0.06);
-    thrown.push({ posW, dirW, rW: 0.42, spinA: th.spinA, inten: 1.05 * fade, isReturn });
+    const fade = Math.min(1, th.age / 0.04) * Math.min(1, (total - th.age) / 0.05);
+    thrown.push({ posW, dirW, rW: 0.44, spinA: th.spinA, inten: 1.08 * fade, isReturn });
   }
 
   // Gather Pyroclast live right-hand Fireball charge, flying Fireballs, Skipping Flame, Furnace Breath, Molten Comets, burning foes
@@ -4405,7 +4387,12 @@ function buildAutoState(dtM) {
   }
 
   for (const b of blades) {
-    if (!b.guardW || !b.tipW) continue;
+    if (b.swordOut || !b.guardW || !b.tipW) {
+      const h0 = sbArcHist.get(b.t);
+      if (h0) h0.length = 0;
+      sbPrevTip.delete(b.t);
+      continue;
+    }
     const prevT = sbPrevTip.get(b.t) || b.tipW;
     const invDt = 1 / Math.max(dtM, 1e-4);
     const vx = (b.tipW[0] - prevT[0]) * invDt, vy = (b.tipW[1] - prevT[1]) * invDt, vz = (b.tipW[2] - prevT[2]) * invDt;
@@ -4417,43 +4404,26 @@ function buildAutoState(dtM) {
     sbBlades.push({
       guardW: b.guardW, tipW: b.tipW,
       velW: [vx * cap, vy * cap, vz * cap],
-      inten: 0.78 + 0.24 * cutAct, cutAct,
+      inten: 0.72 + 0.28 * cutAct, cutAct,
     });
 
     let hist = sbArcHist.get(b.t);
     if (!hist) { hist = []; sbArcHist.set(b.t, hist); }
     const last = hist[0];
     const dist = last ? Math.hypot(b.tipW[0] - last.tipW[0], b.tipW[1] - last.tipW[1], b.tipW[2] - last.tipW[2]) : 0;
-    if (dist > 1.8 || (last && nowG - last.at > 0.14)) hist.length = 0;
-    const isCutClip = /^(cut|lunge|split)/.test(b.clip || '');
-    const cutW = isCutClip ? Math.max(cutAct * 0.82, Math.min(1.0, (spd / Math.max(0.5, b.scale || 1) - 0.7) / 2.0)) : 0;
+    if (dist > 1.8 || (last && nowG - last.at > 0.10)) hist.length = 0;
+    // Swept crescent ribbons ONLY during real active cuts (never during slow windup/recovery!)
+    const cutW = cutAct > 0.5 ? Math.max(0.75, Math.min(1.0, (spd / Math.max(0.5, b.scale || 1) - 0.5) / 1.8)) : 0;
     if (!last || nowG - last.at > 0.008 || dist > 0.025) {
       hist.unshift({ guardW: b.guardW.slice(), tipW: b.tipW.slice(), cutW, at: nowG });
       if (hist.length > 8) hist.pop();
     }
-    while (hist.length && nowG - hist[hist.length - 1].at > 0.24) hist.pop();
+    while (hist.length && nowG - hist[hist.length - 1].at > 0.16) hist.pop();
     if (sbArcs.length < 4 && hist.length >= 2 && hist.some(q => q.cutW > 0.06)) {
       sbArcs.push(hist.map(q => ({
         guardW: q.guardW, tipW: q.tipW, cutW: q.cutW,
-        alpha: Math.max(0, 1 - (nowG - q.at) / 0.24),
+        alpha: Math.max(0, 1 - (nowG - q.at) / 0.16),
       })));
-    }
-
-    // Live Rift Lunge silky trailing amethyst wake strictly BEHIND him (from empty podium -> current body, ZERO front rift!)
-    if (b.chg && rifts.length < 4) {
-      const u = (nowG - b.chg.at) / Math.max(0.05, b.chg.T || 0.30);
-      if (u > 0.02 && u < 0.96) {
-        const dx = b.posW[0] - b.homeW[0], dz = b.posW[2] - b.homeW[2];
-        const distL = Math.hypot(dx, dz);
-        if (distL > 0.14) {
-          const midW = [(b.homeW[0] + b.posW[0]) * 0.5, 0.56, (b.homeW[2] + b.posW[2]) * 0.5];
-          const axW = [dx / distL, 0.0, dz / distL];
-          const env = u < 0.36 ? Math.sin((u / 0.36) * Math.PI) : (u < 0.54 ? 0.52 * (1 - (u - 0.36) / 0.18) : 0.72 * Math.sin(((u - 0.54) / 0.42) * Math.PI));
-          if (env > 0.04) {
-            rifts.push({ posW: midW, axisW: axW, lenW: distL * 0.50, signedOpen: -env * 0.92 });
-          }
-        }
-      }
     }
   }
 
@@ -4663,7 +4633,8 @@ function tick(dtReal, invVP, vp, glCanvas, st, forceOneStep) {
     }
   }
   if (!stepped) uploadScene(st);
-  const temporal = histFrames > 0 ? S.temporal : 0; histFrames++;
+  const hasSbLive = (st.sbBlades && st.sbBlades.length > 0) || (st.thrown && st.thrown.length > 0);
+  const temporal = (histFrames > 0 && !hasSbLive) ? S.temporal : 0; histFrames++;
   rData.set(invVP, 0); rData.set(vp, 16);
   rData.set([wOrigin[0], wOrigin[1], wOrigin[2], wScale, X*cell, Y*cell, Z*cell, cell, rt.w, rt.h, 1/rt.w, 1/rt.h,
     S.exposure, S.smokeDensity, stepCells, S.hazeStrength, S.albedo, S.lightVolGain, 0.1, S.bloom,
