@@ -1,4 +1,4 @@
-const BUILD_TAG = 'd3cd17f9+@2026-12-13';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'ce8f8123+@2026-12-14';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -4024,6 +4024,7 @@ function hurt(c, amt, type, src, dot, kb, elem) {
   if (c.curseDoom && c.curseT > 0 && c.hp > 0 && c.hp < c.maxHp * (c.def.boss ? .0125 : .03) * c.curseDoom) { src = c.drainSrc || src; credit(src, c.hp, true, 0); dmHit(c, src, c.hp, type); if (c.def.boss || c.def.lead) bossDmgNote(c, src, c.hp, true); c.hp = 0; fxCurse(c.x, c.y, hitH(c)); }
   if (!dot) {   // the hit lands: a flinch away from the blow (harder for a big hit), and a small shove that way
     c.hit = .14;
+    if (typeof BRIAR_BLOOM !== 'undefined') BRIAR_BLOOM.impact(c, src);
     const hk = clamp(amt / Math.max(1, c.maxHp) * 5, .35, 1.4) * (c.def.boss ? .4 : c.def.lead ? .6 : 1);
     if (src && src.x != null) { const dx = c.x - src.x, dz = c.y - src.y, L = Math.hypot(dx, dz) || 1; c.hdx = dx / L; c.hdz = dz / L; }
     c.hitK = Math.max(c.hitK > 0 && c.hit > .07 ? c.hitK : 0, hk);
@@ -4210,7 +4211,7 @@ function kill(c, src, elem) {
   vetKill(c, src);   // veterancy: the kill and the assists (xp.js)
   if (G.sel && G.sel.ref === c) G.sel = null;
   c.dieFx = dieFxOf(c, src, elem);
-  fxDeath(c);
+  fxDeath(c, src);
   addText(c.x, c.y, hitH(c) + .5, '+' + c.bounty, streakN() ? '#ffe27a' : '#ffd76a');
   sfx('die', { t: c.def.voice || c.type, x: c.x, big: !!(c.def.lead || c.def.boss), rag: typeof VLIVE !== 'undefined' && VLIVE, fall: !!(c.efall && c.efall.over) });   // (fall: knocked over a map's lip: a longer tail as it drops, audio.js)   // rag: its ragdoll's landing plays the body fall
   if (c.def.boss && !c.splitCopy && typeof hitWeight === 'function') hitWeight('boss', c.x, c.y);   // a boss's death: the frame held 3 frames, the camera nudged (hitweight.js)
@@ -4897,7 +4898,7 @@ function fire(t, st, tg, echo) {
   specAfterFire(t, st, tg, echo);
   if (crit && st.pw && st.pw.refire) refire(t, st, tg);   // Lens of the Archmage
   if (crit) tg.critT = G.time + .9;
-  if (crit && t.def.proj !== 'beam') { fxMark(tg, 'crit'); if (st.pw && st.pw.lucky && G.state === 'play') { G.gold += 1; G.stats.gold += 1; luckyFx(t, tg); } }
+  if (crit && t.def.proj !== 'beam') { fxMark(tg, 'crit', null, t); if (st.pw && st.pw.lucky && G.state === 'play') { G.gold += 1; G.stats.gold += 1; luckyFx(t, tg); } }
   const p = st.pw;
   if (!echo) t.refN = 0;
   if (grudge) {   // Grudgestone: the grudge breaks loose (the view draws it heating up on the foe over the two hits before)
@@ -5486,13 +5487,15 @@ function fxRing(x, z, r, col) { if (typeof sfxCasterRing === 'function' && sfxCa
 /* what happens to a creep is shown as light, not words: a flash on the body, a ring at its feet and a spray in the
    effect's colour, with a shape of its own for each kind (steam for Melt, sparks for Superconduct, a gold target
    ring for Exposed, a grey glance off something immune ...) */
-function fxMark(c, kind, col) {
+function fxMark(c, kind, col, src) {
   const h = hitH(c), x = c.x, z = c.y;
   const flare = (sz, cl, life = .3) => part({ k: 'flare', x, z, h, life, max: life, size: sz, col: cl });
   const ring = (r, cl, life = .45, hh = .05) => part({ k: 'ring', x, z, h: hh, life, max: life, size: r, col: cl });
   switch (kind) {
     case 'immune': fxSpark(x, z, h, '#d8e2ee', 5); flare(.45, '#c8d4e2', .18); break;                 // a grey glance
-    case 'crit': flare(.9, '#ffe08a', .2); fxSpark(x, z, h, '#ffd76a', 7); break;
+    case 'crit':
+      if (typeof BRIAR_BLOOM === 'undefined' || !BRIAR_BLOOM.critical(c, src)) flare(.9, '#ffe08a', .2);
+      fxSpark(x, z, h, '#ffd76a', 7); break;
     case 'exec': flare(1.1, '#d6a8ff', .35); ring(.55, '#b07aff'); fxCurse(x, z, h); break;
     case 'panic': ring(.4, '#fff3c0', .5); break;
     case 'para': ring(.45, '#a8ff5a', .5); fxSpark(x, z, h, '#b8ff7a', 6); break;
@@ -5571,7 +5574,7 @@ function dieFxOf(c, src, elem) {
   if (elem === 'earth' || (src && src.type === 'cannon')) return 'blast';
   return 'cut';
 }
-function fxDeath(c) {
+function fxDeath(c, src) {
   const h = hitH(c), fx = c.def.fx, how = c.dieFx || 'cut', lots = G.parts.length < 300, ok = Math.min(2, c.overK || 0);
   const col = { gnoll: '#8b5e34', wolf: '#7d7f86', beetle: '#3c6f6b', bat: '#4a3654', spider: '#2a2222', wraith: '#bfe9f5', troll: '#55804a', ogre: '#c08a63', colossus: '#8a877e', overlord: '#6a3a8a', broodmother: '#3a2a2a', bonedrake: '#d8d0bc',
     icewolf: '#cfeeff', magma: '#ff7a2a', stormbat: '#9cc4ff', ghoul: '#7a9a5a', golem: '#8a877e' }[c.type] || '#888888';
@@ -5586,8 +5589,10 @@ function fxDeath(c) {
   if (c.def.boss) fxExplode(c.x, c.y, 1.4, 2);   // (no coin spray or coin sound on a kill: the gold number says it)
   // the kill pops: a bright flash and a ring at its feet; a big overkill bursts it apart, and elites and leaders hit harder
   const rr = (c.def.r || .35) * cscaleOf(c);
-  part({ k: 'flare', x: c.x, z: c.y, h, life: .2, max: .2, size: rr * 3.4, col: '#fff2d8' });
-  part({ k: 'ring', x: c.x, z: c.y, h: .05, life: .4, max: .4, size: rr * 2.8, col: '#efe4cc' });
+  if (typeof BRIAR_BLOOM === 'undefined' || !BRIAR_BLOOM.finale(c, src)) {
+    part({ k: 'flare', x: c.x, z: c.y, h, life: .2, max: .2, size: rr * 3.4, col: '#fff2d8' });
+    part({ k: 'ring', x: c.x, z: c.y, h: .05, life: .4, max: .4, size: rr * 2.8, col: '#efe4cc' });
+  }
   if ((c.overK || 0) > .5 && !c.def.boss) { const hx = c.hdx || 0, hz = c.hdz || 0; for (let k = 0; k < 8; k++) { const s2 = R(1.5, 3); part({ k: 'chunk', x: c.x, z: c.y, h, vx: hx * s2 + R(-1, 1), vz: hz * s2 + R(-1, 1), vh: R(1.5, 3.5), g: 9, life: R(.5, .9), max: .9, size: R(.05, .09), col, vr: R(-12, 12) }); } }
   if (c.type !== 'wraith' && !c.leaked && !c.eaten) dieBurst(c, how, h, rr, ok, lots);
   if (c.elite) G.hitStop = Math.max(G.hitStop || 0, .05);
@@ -8300,6 +8305,8 @@ function rootStrike(t, st, tg, pow) {   // the Rootweaver: vines out of the grou
     inSplash(tg.x, tg.y, 1.2, true, o => { if (!hit.includes(o) && canTarget(t, st, o)) hit.push(o); });
     fxRing(tg.x, tg.y, 1.2, '#9be06a'); fxDust(tg.x, tg.y, 6);
   }
+  // The hit list is final here, including redirects, lethal blows and strikes without Deep Roots.
+  if (typeof BRIAR_BLOOM !== 'undefined' && BRIAR_BLOOM.on) BRIAR_BLOOM.strike(t, hit);
   for (const c of hit) {
     const amt = st.dmg * pow; hurt(c, amt, 'magic', t, false, null, null); onHit(c, st, t, amt); if (c.dead) continue;
     if (rootOn) rootFoe(c, st.root, t);
@@ -8312,7 +8319,11 @@ function rootStrike(t, st, tg, pow) {   // the Rootweaver: vines out of the grou
       } });
       if (C.rootspread) G.delayed.push({ t: .5, fn: () => {   // Spreading Roots: the hold creeps outward
         if (c.dead || !(c.rootT > G.time) || G.state !== 'play') return;
-        for (const o of nearest(c.x, c.y, 1, 4, c, o => !o.fly && !(o.rootT > G.time) && canTarget(t, st, o))) { rootFoe(o, st.root * .25 * Math.min(2, C.rootspread), t); G.bolts.push({ pts: [[c.x, .08, c.y], [(c.x + o.x) / 2, .14, (c.y + o.y) / 2], [o.x, .08, o.y]], life: .25, max: .25, col: [.45, 1, .35] }); }
+        for (const o of nearest(c.x, c.y, 1, 4, c, o => !o.fly && !(o.rootT > G.time) && canTarget(t, st, o))) {
+          rootFoe(o, st.root * .25 * Math.min(2, C.rootspread), t);
+          if (typeof brBloomOn === 'function' && brBloomOn()) BRIAR_BLOOM.spread(c, o, t);
+          else G.bolts.push({ pts: [[c.x, .08, c.y], [(c.x + o.x) / 2, .14, (c.y + o.y) / 2], [o.x, .08, o.y]], life: .25, max: .25, col: [.45, 1, .35] });
+        }
       } });
     }
     for (let k = 0; k < 6; k++) part({ k: 'chunk', x: c.x + R(-.2, .2), z: c.y + R(-.2, .2), h: .05, vh: R(.8, 1.6), vx: R(-.4, .4), vz: R(-.4, .4), g: 7, life: .4, max: .4, size: R(.03, .06), col: k % 2 ? '#4a7a2a' : '#5a4430' });
@@ -8329,9 +8340,14 @@ function rootBurst(c) {
     G.rbN = 0; if (G.state !== 'play') return;
     // (.8s: its Strangling Bloom rider folded in, plain-text pass)
     inSplash(x, z, 1.2, true, o => { hurt(o, s.dmg * 1.5 * Math.min(2, (s.caps && s.caps.rootburst) || 2), 'magic', t, false, null, null); if (!o.dead) rootFoe(o, .8, t); });
-    fxRing(x, z, 1.2, '#9be06a'); fxDust(x, z, 6);
-    for (let k = 0; k < 10; k++) part({ k: 'chunk', x, z, h: .05, vh: R(1, 2), vx: R(-1.4, 1.4), vz: R(-1.4, 1.4), g: 7, life: .45, max: .45, size: R(.03, .06), col: k % 2 ? '#4a7a2a' : '#5a4430' });
+    if (typeof brBloomOn === 'function' && brBloomOn()) { BRIAR_BLOOM.rootburst(x, z); return; }
+    fxRootBurstSoil(x, z);
   } });
+}
+// Like other fx* helpers, this fallback uses the visual random stream in Tower Wars.
+function fxRootBurstSoil(x, z) {
+  fxRing(x, z, 1.2, '#9be06a'); fxDust(x, z, 6);
+  for (let k = 0; k < 10; k++) part({ k: 'chunk', x, z, h: .05, vh: R(1, 2), vx: R(-1.4, 1.4), vz: R(-1.4, 1.4), g: 7, life: .45, max: .45, size: R(.03, .06), col: k % 2 ? '#4a7a2a' : '#5a4430' });
 }
 // the single-target melee units' holds, both roots (the Grove's own hold; since 11 Nov 2026 only the Thornguard's is laid: the Stag Lancers hold nothing, forces_zzzzzzzzzzzzzzzzzzzz_holds.js): the Thornguard's Pin, the Stag Lancers' pinning
 // charge. A foe they root is a rooted foe for Growth (gwRootFed) and for every "vs rooted" talent and spell.
@@ -19504,7 +19520,10 @@ function soBurst(c, src, o) {
   const amt = D * m;
   soEv('burst'); soEv('verdict'); if (!u) soEv('verdict:hero');
   if (amt > 0) { const pv = SO_VKILL; SO_VKILL = c; c.soVK = 1; try { hurt(c, amt, 'magic', by, false, null, null); } finally { SO_VKILL = pv; } if (!c.dead) c.soVK = 0; }
-  if (!o.quiet) soVerdictFx(x, z, h, n, by);
+  if (!o.quiet) {
+    if (o.justicar) { if (n >= 4) G.shake = Math.max(G.shake, .07); sfx('ward', 0); }
+    else soVerdictFx(x, z, h, n, by);
+  }
   soAfterVerdict(c, by, n, x, z, st);
   return n;
 }
@@ -19725,6 +19744,8 @@ function soCharge(t, st, tg, pow, o) {
   const C = st.caps, dx = tg.x - t.x, dz = tg.y - t.y, L = Math.hypot(dx, dz) || 1, ux = dx / L, uz = dz / L, reach = Math.max(0, L - .45);
   if (typeof rideRun === 'function') pow *= rideRun(t, L);   // a running start: a long charge lands harder
   t.chg = { x: t.x + ux * reach, z: t.y + uz * reach, at: G.time, T: o.T || .75 };
+  const ford = t.def.unit === 'ch_aurelian' && typeof AU_FORD !== 'undefined' && AU_FORD.strike(t, tg);
+  const rider = t.def.unit === 'ch_morrow' && typeof MR_FX !== 'undefined' && MR_FX.start(t, 'charge', tg);
   if (C.so_trample) G.delayed.push({ t: .13, fn: () => {   // Trampling Hooves
     if (G.state !== 'play') return; const a = st.dmg * pow * .2 * C.so_trample;
     for (const q of G.creeps.slice()) {
@@ -19748,7 +19769,9 @@ function soCharge(t, st, tg, pow, o) {
       if (st.pw && st.pw.so_grailcup && t.soGcLast !== tg) soEv('item:so_grailcup');
       t.soGcLast = tg;
       if (st.pw && st.pw.so_grail && !tg.dead) soJudge(tg, 2, t);   // the True Grail: its charges lay 2 Judgement (and a burst it sets off keeps 2: soBurst)
-      if (wk > 0) G.delayed.push({ t: .2, fn: () => { if (G.state !== 'play' || tg.dead || !soAlive(t)) return; soStrike(t, t.st || st, tg, amt * wk, 'phys'); fxSpark(tg.x, tg.y, hitH(tg) * .7, '#f8f0d0', 6); fxDust(tg.x, tg.y, 3); soEv('wheel'); } });
+      if (rider) MR_FX.strike(rider, tg, wk > 0 && !tg.dead, false);
+      if (ford) AU_FORD.contact(ford, tg, wk > 0 && !tg.dead);
+      if (wk > 0) G.delayed.push({ t: .2, fn: () => { if (G.state !== 'play' || tg.dead || !soAlive(t)) return; soStrike(t, t.st || st, tg, amt * wk, 'phys'); if (ford) AU_FORD.contact(ford, tg, false, true); if (rider) MR_FX.strike(rider, tg, false, true); fxSpark(tg.x, tg.y, hitH(tg) * .7, '#f8f0d0', 6); fxDust(tg.x, tg.y, 3); soEv('wheel'); } });
       if (!tg.dead && o.stun) stun(tg, o.stun, .4, null);
       if (!tg.dead && down) stun(tg, down, false, null);
       // Unhorse: the walkers beside it go down too
@@ -20708,7 +20731,14 @@ function soDrawMarks() {
     const r = c.def.r * cscale(c.type), by = creepBaseY(c), hh = by + creepH(c) + .16, cx = c.x + (c.kbx || 0), cz = c.y + (c.kbz || 0);
     if (n) {
       const f = n / Math.max(1, soJMax()), fresh = c.soJAt != null ? Math.max(0, 1 - (now - c.soJAt) / .3) : 0;
-      QADD.ground(cx, cz, .045, r * 1.55 + .05, r * 1.55 + .05, [1, .82, .35, .35 + .45 * f + .3 * fresh], 3, .09, 0);
+      // Aurelian's tapered marks have open sides. Keep all stack pips and the
+      // simple ring when the effects atlas or batch isn't available.
+      const lion = c.soJBy && c.soJBy.def && c.soJBy.def.unit === 'ch_aurelian';
+      const judge = c.soJBy && c.soJBy.def && c.soJBy.def.unit === 'ch_morrow';
+      const rad = r * (lion || judge ? 1.28 : 1.55) + .05;
+      const writ = judge && typeof MR_FX !== 'undefined' && MR_FX.active(c.soJBy) && MR_FX.mark(cx, cz, rad, f, fresh, c.chVerdictT > now);
+      if (!writ && !(lion && typeof AU_FX !== 'undefined' && AU_FX.judgement(cx, cz, rad, f, fresh)))
+        QADD.ground(cx, cz, .045, rad, rad, [1, .82, .35, (.35 + .45 * f + .3 * fresh) * (lion ? .68 : 1)], 3, lion ? .036 : .09, 0);
       for (let k = 0; k < n; k++) { const a = vt * 1.6 + k / n * TAU + c.anim, rr = .12 + r * .4; QADD.bill(RD, cx + Math.cos(a) * rr, hh + .03 * Math.sin(vt * 4 + k), cz + Math.sin(a) * rr * .7, .075 + .03 * fresh, .075 + .03 * fresh, [1, .88, .5, .95], 1, 0); }
       if (n >= soJMax()) QADD.bill(RD, cx, hh, cz, .3, .3, [1, .85, .45, .3 + .15 * Math.sin(vt * 6)], 1, 0);
     }
@@ -21581,14 +21611,16 @@ Object.assign(FORCE_GLYPH, { oathsworn: 'shield', silverbolt: 'crosshair', light
 let SO_SWEEP_FROM = null;
 function soLionCharge(p, R, hp, h) {
   const t = typeof CHAMP_CASTER !== 'undefined' ? CHAMP_CASTER : null;
-  const fx = t ? t.x : p.x, fz = t ? t.y : p.y + R * 1.4; SO_SWEEP_FROM = { x: fx, z: fz };
+  const fx = t ? t.x : p.x, fz = t ? t.y : p.y + R * 1.4;
+  const ford = t && typeof AU_FORD !== 'undefined' && AU_FORD.sweep(t, p, R);
+  SO_SWEEP_FROM = { x: fx, z: fz, ford };
   const D = Math.max(.6, Math.hypot(p.x - fx, p.y - fz)), ang = Math.atan2(p.y - fz, p.x - fx), half = Math.min(1.2, Math.atan2(R, D) * 1.15), N = 7;
   for (let k = 0; k < N; k++) {   // (the plain look under the VFX: the arc drawn in light, segment by segment as the blade crosses)
     const a0 = ang - half + 2 * half * k / N, a1 = ang - half + 2 * half * (k + 1) / N;
-    G.delayed.push({ t: k * .04, fn: () => rfx({ k: 'streak', x0: fx + Math.cos(a0) * D, h0: .35, z0: fz + Math.sin(a0) * D, x1: fx + Math.cos(a1) * D, h1: .35, z1: fz + Math.sin(a1) * D, col: '#ffe8a8', w: .1, trav: .06, life: .45 }) });
+    G.delayed.push({ t: k * .04, fn: () => !ford && rfx({ k: 'streak', x0: fx + Math.cos(a0) * D, h0: .35, z0: fz + Math.sin(a0) * D, x1: fx + Math.cos(a1) * D, h1: .35, z1: fz + Math.sin(a1) * D, col: '#ffe8a8', w: .1, trav: .06, life: .45 }) });
   }
   sfx('so_lioncharge');
-  if (typeof QG_MARK === 'function') QG_MARK(p.x, p.y, R, .3, h.hue);
+  if (!ford && typeof QG_MARK === 'function') QG_MARK(p.x, p.y, R, .3, h.hue);
   G.delayed.push({ t: .25, fn: () => {
     if (G.state !== 'play') return;
     inSplash(p.x, p.y, R, true, c => {
@@ -21597,7 +21629,9 @@ function soLionCharge(p, R, hp, h) {
       soJudge(c, 3, HERO_SRC); const x0 = c.x, z0 = c.y; shove(c, .5); dragFx(c, x0, z0, '#f0c060');
     });
     for (let k = 0; k < 8; k++) fxDust(p.x + (Math.random() * 2 - 1) * R * .7, p.y + (Math.random() * 2 - 1) * R * .7, 2);
-    fxRing(p.x, p.y, R, h.hue); G.shake = Math.max(G.shake, .2);
+    if (ford) AU_FORD.dawnHit(p, R);
+    else fxRing(p.x, p.y, R, h.hue);
+    G.shake = Math.max(G.shake, .2);
     const all = sagaHas('fin'), L = G.towers.filter(t => soUnit(t) && !t.def.wall && !t.wrecked && (all || Math.hypot(t.x - p.x, t.y - p.y) <= R + 1.3));
     for (const t of L) soRadiate(t, 6, SO.RAD_K);
     onBanner('Dawnsweep!', `${L.length} unit${L.length === 1 ? '' : 's'} of the Order shine${L.length === 1 ? 's' : ''}, quickened by light`);
@@ -21621,11 +21655,13 @@ function soDawnbreak(p, R, hp, k, foesOnly) {
   if (k >= 1 && sagaHas('fin')) G.delayed.push({ t: 2, fn: () => { if (G.state === 'play') soDawnbreak(p, R * .85, hp, .5, foesOnly); } });   // Second Sunrise
 }
 function soSentence(hp) {
+  const t = typeof CHAMP_CASTER !== 'undefined' && CHAMP_CASTER;
+  const writ = t && typeof MR_FX !== 'undefined' && MR_FX.start(t, 'sentence', t);
   let n = 0;
   for (const c of G.creeps.slice()) {
     const j = soJ(c); if (!j || c.phased) continue;
     c.soSentenced = j; n++;
-    soFill(c, HERO_SRC, { D: hp * .04 * (c.def.boss ? .4 : 1) / SO.B_K });   // (filled, so it bursts: 4% a stack, 20% at 5)
+    soFill(c, HERO_SRC, { justicar: writ && MR_FX.name(writ, c), D: hp * .04 * (c.def.boss ? .4 : 1) / SO.B_K });   // (filled, so it bursts: 4% a stack, 20% at 5)
     if (!c.dead) c.soSentenced = 0;
   }
   if (n) onBanner('Sentence!', `${n} Judged foe${n === 1 ? '' : 's'} burst${n === 1 ? 's' : ''} with light`); else onToast('No Judged foe on the field to sentence.');
@@ -31065,7 +31101,13 @@ champAdd('so_judge', { force: 'silver', he: 'he', glyph: 'scales',
   extra(t, tier, x, z, yaw, K) {
     soExtra(t, chSoT(tier), x, z, yaw, K);
     if (inIcon) return;
-    for (const c of G.creeps) if (c.chVerdictT > G.time && c.chVerdictBy === t.id && !c.dead) QG.ground(c.x, c.y, .045, .6, .6, [.9, .92, 1, .7], 4, .05);   // the name in the ledger
+    for (const c of G.creeps) if (c.chVerdictT > G.time && c.chVerdictBy === t.id && !c.dead) {
+      if (typeof MR_FX !== 'undefined' && MR_FX.active(t)) {
+        if (c.soJBy === t && soJ(c)) continue;   // soDrawMarks draws the combined ledger mark
+        if (MR_FX.mark(c.x, c.y, .6, 0, 0, true)) continue;
+      }
+      QG.ground(c.x, c.y, .045, .6, .6, [.9, .92, 1, .7], 4, .05);
+    }
   },
 });
 
@@ -39141,7 +39183,8 @@ socDef('ch_fordstandard', { name: 'Bulwark Slam', short: 'Slam', glyph: 'shield'
   pick(t, st, ab, man) { const b = abBestCone(t, st, abReach(t, st, ab), SOC_ROAR); if (!b) return null; const L = abCone(t, st, b.ux, b.uz, abReach(t, st, ab), SOC_ROAR); return b.n >= (man ? 1 : 2) || L.some(abBig) ? { x: t.x + b.ux, y: t.y + b.uz, ux: b.ux, uz: b.uz } : null; },
   cast(t, st, p, ab) {
     let ux = p && p.ux, uz = p && p.uz; if (ux == null) { const b = abBestCone(t, st, abReach(t, st, ab), SOC_ROAR); if (!b) return false; ux = b.ux; uz = b.uz; }
-    socFx('ch_fordstandard', t, null, C => {   // (the shockwave leaves his shield's rim at the road, low, and races out over the cone)
+    const slam = typeof AU_FORD !== 'undefined' && AU_FORD.slam(t, ux, uz, abReach(t, st, ab));
+    if (!slam || !slam.fx) socFx('ch_fordstandard', t, null, C => {   // (the shockwave leaves his shield's rim at the road, low, and races out over the cone)
       const r = abReach(t, st, ab), sx = t.x + ux * .35, sz = t.y + uz * .35;
       v2Wedge(C, sx, sz, ux, uz, r, Math.acos(SOC_ROAR), { col: socC(C, SOC.gold), al: .45, sweep: .2, life: .5, delay: .18 });
       for (let k = 0; k < 3; k++) sfxAdd({ k: 'socroar', delay: .2 + k * .09, x: sx, z: sz, ang: Math.atan2(uz, ux), half: Math.acos(SOC_ROAR), r, life: .4, col: socC(C, SOC.light, 1.2) });
@@ -39151,6 +39194,7 @@ socDef('ch_fordstandard', { name: 'Bulwark Slam', short: 'Slam', glyph: 'shield'
     G.delayed.push({ t: .18, fn: () => { if (G.state === 'play') sfx('so_bash', 0); } });   // (a heavy shield struck into the road: no roar)
     G.delayed.push({ t: .2, fn: () => {
       if (G.state !== 'play') return; const kb = socBy(ab, 'kb', t);
+      if (slam) AU_FORD.breakGround(slam);
       abAoe(() => { for (const c of abCone(t, st, ux, uz, abReach(t, st, ab), SOC_ROAR)) {
         if (!socFoe(c)) continue; abHit(t, st, c, .9, 'magic'); if (c.dead) continue; soJudge(c, socBy(ab, 'j', t), t);
         if (c.fly && !(c.lowT > G.time)) c.lowT = G.time + 1.5 * (c.def.boss ? .4 : 1); else { const x0 = c.x, z0 = c.y; shove(c, kb); if (typeof dragFx === 'function') dragFx(c, x0, z0, '#f0c060'); }
@@ -39191,16 +39235,23 @@ socDef('ch_lionsdue', { name: 'The Crossing', short: 'Crossing', glyph: 'target'
     const ride = k => {
       if (G.state !== 'play' || !G.towers.includes(t)) return; const s = t.st || st;
       if (k > 0) tg = nearest(lx, lz, 2, 8, null, q => socFoe(q) && abWalker(q) && !struck.has(q) && canTarget(t, s, q)).reduce((b, q) => !b || soJ(q) > soJ(b) || (soJ(q) === soJ(b) && abByTough(q, b) < 0) ? q : b, null);
-      if (!tg || tg.dead) return; const o = tg; struck.add(o);
+      if (!tg || tg.dead) {
+        if (typeof AU_FORD !== 'undefined') AU_FORD.home(t);
+        return;
+      }
+      const o = tg; struck.add(o);
       const [ux, uz] = abDir(t, o), L = Math.max(0, abDist(t, o) - .4); t.ang = Math.atan2(o.x - t.x, o.y - t.y); t.chg = { x: t.x + ux * L, z: t.y + uz * L, at: G.time, T: P * .95 };
       const fx0 = lx, fz0 = lz; lx = o.x; lz = o.y;
+      const stride = typeof AU_FORD !== 'undefined' && AU_FORD.stride(t, o, k, k === n + R0.more - 1);
       G.delayed.push({ t: .18, fn: () => {
         if (o.dead || G.state !== 'play') return; const s2 = t.st || st;
         abHit(t, s2, o, socBy(ab, 'mult', t), 'phys', [ux * .2, uz * .2]);
         if (!o.dead) soJudge(o, socBy(ab, 'j', t), t);
-        if (o.dead) { more(); return; }
+        if (o.dead) more();
+        if (stride) AU_FORD.contact(stride, o, k < n + R0.more - 1);
+        if (o.dead) return;
         G.shake = Math.max(G.shake, .06); abSfx('thrust', 1);
-        socFx('ch_lionsdue', t, o, C => {
+        if (!stride || !stride.fx) socFx('ch_lionsdue', t, o, C => {
           v2Beam(C, fx0, .45, fz0, o.x, .45, o.y, { L: VT.SHAFT, w: .08, life: .45, grow: .08, col: socC(C, '#f0c060'), ccol: socC(C, SOC.white, 1.6), tube: 0 });
           v2Slash(C, o.x, o.y, hitH(o), ux, uz, .7 * C.S, { flip: k % 2 ? 1 : -1 });
           v2Hit(C, o.x, o.y, hitH(o), .75 * C.S, { sp: 'gold', n: 7, sp2: 'dust', n2: 4, ux, uz, light: k === n - 1 ? 1 : 0 });
@@ -39316,19 +39367,21 @@ socDef('ch_summons', { name: 'Debt Collection', short: 'Debt', glyph: 'chains', 
   pick: socDebtPick,
   cast(t, st, c, ab) {
     const r = socBy(ab, 'r', t), dz = socBy(ab, 'daze', t); let total = 0;
+    const debt = typeof MR_FX !== 'undefined' && MR_FX.start(t, 'summons', c);
     abSfx('call', 0);
     for (const o of G.creeps) {
       if (o === c || !socFoe(o) || Math.hypot(o.x - c.x, o.y - c.y) > r) continue; const n = soJ(o); if (!n) continue;
       total += n; o.soJ = 0; o.soJT = 0; if (dz > 0) stun(o, dz, .4, null);
-      socFx('ch_summons', t, o, C => { for (let k = 0; k < Math.min(n, 4); k++) socPip(C, o.x, hitH(o) + .2, o.y, c.x, hitH(c) + .2, c.y, { delay: k * .05, life: .35, arc: .45, hex: SOC.gold }); });
+      if (!debt || !MR_FX.name(debt, o, n)) socFx('ch_summons', t, o, C => { for (let k = 0; k < Math.min(n, 4); k++) socPip(C, o.x, hitH(o) + .2, o.y, c.x, hitH(c) + .2, c.y, { delay: k * .05, life: .35, arc: .45, hex: SOC.gold }); });
     }
-    socFx('ch_summons', t, c, C => { const m = sfxMuzzle(t) || [t.x, towerTop(t), t.y]; v2Beam(C, m[0], m[1], m[2], c.x, hitH(c), c.y, { foe: c, L: VT.CHAIN, w: .05, life: .6, col: socC(C, '#c8d0e8'), ccol: socC(C, SOC.white, 1.5), sag: .12, tube: 0 }); });
+    if (!debt || !debt.fx) socFx('ch_summons', t, c, C => { const m = sfxMuzzle(t) || [t.x, towerTop(t), t.y]; v2Beam(C, m[0], m[1], m[2], c.x, hitH(c), c.y, { foe: c, L: VT.CHAIN, w: .05, life: .6, col: socC(C, '#c8d0e8'), ccol: socC(C, SOC.white, 1.5), sag: .12, tube: 0 }); });
     G.delayed.push({ t: .38, fn: () => {
       if (c.dead || G.state !== 'play') return; const s = t.st || st;
+      if (debt) MR_FX.collect(debt, c);
       abHit(t, s, c, socBy(ab, 'mult', t), 'magic'); if (c.dead) return;
       const took = total ? soJudge(c, total, t) : 0, over = total - took;
       if (over > 0) abHit(t, s, c, .3 * over, 'magic');
-      socFx('ch_summons', t, c, C => v2Hit(C, c.x, c.y, hitH(c), (.5 + .06 * Math.min(8, total)) * C.S, { sp: 'gold', n: 5 + Math.min(8, total), light: over > 0 ? 1 : 0 }));
+      if (!debt || !debt.fx) socFx('ch_summons', t, c, C => v2Hit(C, c.x, c.y, hitH(c), (.5 + .06 * Math.min(8, total)) * C.S, { sp: 'gold', n: 5 + Math.min(8, total), light: over > 0 ? 1 : 0 }));
     } });
   },
   anim: chAnim('draw', { T: .95, tip: ['main', [-.13, -.03, .45]], col: [.85, .9, 1.2], on: [.2, .7] }) });
@@ -39344,21 +39397,17 @@ socDef('ch_verdict', { name: 'The Gavel', short: 'Gavel', glyph: 'skull', hue: '
   cast(t, st, c, ab) {
     c.chVerdictT = G.time + socBy(ab, 'dur', t); c.chVerdictBy = t.id; soJudge(c, 2, t);
     if (!G.socLedger) G.socLedger = []; G.socLedger.push(c);
-    soStreak(t.x, towerTop(t) + .2, t.y, c, '#e8ecf4', .05, .4); abSfx('call', 1);
-    socFx('ch_verdict', t, c, C => v2Hit(C, c.x, c.y, hitH(c), .5 * C.S, { sp: 'gold', n: 5, star: 0, light: 0 }));
+    const seal = typeof MR_FX !== 'undefined' && MR_FX.start(t, 'gavel', c);
+    if (!seal || !seal.fx) soStreak(t.x, towerTop(t) + .2, t.y, c, '#e8ecf4', .05, .4);
+    abSfx('call', 1);
+    if (!seal || !seal.fx) socFx('ch_verdict', t, c, C => v2Hit(C, c.x, c.y, hitH(c), .5 * C.S, { sp: 'gold', n: 5, star: 0, light: 0 }));
   },
   anim: chAnim('slam', { T: 1.1, tip: ['off', [-.02, -.12, .12]], col: [.9, .92, 1.1], on: [.4, .9] }) });
 function socGavelFx(t, c, x, z, big) {
-  socFx('ch_verdict', t, c, C => { sfxAdd({ k: 'socgavel', x, z, h: hitH(c || { def: { r: .3 }, y: z, x }) + .1, life: .55, col: socC(C, '#e8ecf4'), hot: socC(C, SOC.white, 1.6), S: (big ? 1.2 : .9) * C.S }); G.delayed.push({ t: .28, fn: () => { if (!sfxLive()) return; const pn = SFX_NOW; SFX_NOW = 'ch_verdict'; try { v2Hit(C, x, z, .4, (big ? 1 : .7) * C.S, { sp: 'gold', n: 8, sp2: 'spark', n2: 5, shake: big ? .08 : 0 }); } finally { SFX_NOW = pn; } } }); });
+  if (typeof MR_FX !== 'undefined' && MR_FX.finish(t, c, x, z, big)) return;
+  socFx('ch_verdict', t, c, C => v2Hit(C, x, z, .4, (big ? 1 : .7) * C.S,
+    { sp: 'gold', n: 8, sp2: 'spark', n2: 5, shake: big ? .08 : 0 }));
 }
-// the gavel: a great hammer of grey light swung down on the foe from over it
-SOC_DRAW.socgavel = (q, u) => {
-  const sw = Math.min(1, u / .5), ang = (1 - sw * sw) * 1.3, e = Math.min(1, u * 8) * Math.min(1, (1 - u) / .25), S = q.S;
-  const hx = q.x, hy = q.h + .2, hz = q.z, L = .9 * S, tx = hx - Math.sin(ang) * L * .3, ty = hy + Math.cos(ang) * L * .2 + .5 * S, tz = hz - Math.cos(ang) * L * .7;
-  vfxRb.begin(VX, VT.GLOWS, 1, 0); vfxRb.pt(tx, ty + .35 * S, tz - .3 * S, .05 * S, q.col, .6 * e, 0); vfxRb.pt(tx, ty, tz, .05 * S, q.col, .6 * e, 1); vfxRb.end();
-  vfxSprite(VX, tx, ty, tz, .32 * S, .17 * S, -ang * .6, q.col, .75 * e, VT.GLOW, 1);
-  vfxSprite(VXO, tx, ty, tz, .2 * S, .1 * S, -ang * .6, q.hot, .9 * e, VT.SOLID, 1);
-};
 function socLedgerTick() {
   const L = G.socLedger; if (!L || !L.length) return;
   for (const c of L) {
@@ -39368,7 +39417,7 @@ function socLedgerTick() {
     const t = G.towers.find(o => o.id === c.chVerdictBy && !o.wrecked); if (!t) continue;
     const gv = socBy(ABIL.ch_verdict, 'gavel', t), wide = t.st && t.st.caps && t.st.caps.so_wide_reck ? nearest(c.x, c.y, 1.2, 6, c, q => socFoe(q) && soJ(q) > 0) : [];
     // (an old Wide Reckoning: the Judged round it gain 2 Judgement too)
-    socAs('ch_verdict', () => { soFill(c, t, { k: gv }); for (const o of wide) if (!o.dead) { soStreak(c.x, hitH(c), c.y, o, '#e8ecf4', .04, .3); soJudge(o, 2, t); fxRing(o.x, o.y, .4, SO.COL.gold); } });
+    socAs('ch_verdict', () => { soFill(c, t, { k: gv, justicar: typeof MR_FX !== 'undefined' && MR_FX.active(t) }); for (const o of wide) if (!o.dead) { soStreak(c.x, hitH(c), c.y, o, '#e8ecf4', .04, .3); soJudge(o, 2, t); fxRing(o.x, o.y, .4, SO.COL.gold); } });
     if (wide.length) soEv('cap:so_wide_reck');
     abSfx('bellow', 1); socGavelFx(t, c, c.x, c.y, true);
   }
@@ -41641,8 +41690,12 @@ if (typeof fsetAdd === 'function') {
   globalThis.feGvBriarErupt = function (t, x, z) {
     if (!abLive(t)) return; const S = typeof FSET_BY !== 'undefined' && FSET_BY.fe_gv_briar, L = nearest(x, z, 1.05, 10, null, fsWalker);
     for (const o of L) { fsStrike(t, o, 1.5); if (!o.dead) rootFoe(o, 2, t); }
-    if (typeof gvRootFx === 'function') gvRootFx({ x, y: z }, 10); else abRootFx(x, z, 10);
-    fxRing(x, z, 1, '#6a9a3a'); sfx('burrow', 1); if (S) fsGlint(t, S);
+    if (typeof brBloomOn === 'function' && brBloomOn()) BRIAR_BLOOM.regalia(t, x, z);
+    else {
+      if (typeof gvRootFx === 'function') gvRootFx({ x, y: z }, 10); else abRootFx(x, z, 10);
+      fxRing(x, z, 1, '#6a9a3a');
+    }
+    sfx('burrow', 1); if (S) fsGlint(t, S);
   };
   fsetAdd({ id: 'fe_gv_briar', epic: 1, spells: ['constrict', 'briarfield', 'thicket'], force: 'grove', unit: 'frost', name: 'Regalia of the Deep Root',
     pieces: [['fe_gv_rootstaff', 'Rootdeep Staff', 3, 'uproot', '#5a7a3a', 'sp mana'], ['fe_gv_mossmantle', 'Mantle of Hanging Moss', 3, 'spores', '#6a8a5a', 'sp regen']],
@@ -54365,7 +54418,7 @@ if (typeof hurt === 'function') {
       if (c.missAt === G.time && c.missBy === src) c.critT = was;   // (it missed after all: Hit Chance)
       else {
         if (G.stats) G.stats.spellCrits = (G.stats.spellCrits || 0) + 1;
-        if (typeof fxMark === 'function' && (c.critFxT || 0) <= G.time) { c.critFxT = G.time + .3; fxMark(c, 'crit'); }
+        if (typeof fxMark === 'function' && (c.critFxT || 0) <= G.time) { c.critFxT = G.time + .3; fxMark(c, 'crit', null, src); }
       }
       return r;
     }
@@ -63253,17 +63306,28 @@ if (typeof castAbility === 'function' && !castAbility._fthorn) {
 const SVJ_PLAIN = {
   ch_sentence: { k: 2.4, say: k => `Every foe within his reach takes ${k} damage.`,
     pick: (t, st, ab) => (abFoes(t, st, abReach(t, st, ab)).length ? t : null),
-    cast: (t, st, tg, ab, k) => { for (const c of abFoes(t, st, abReach(t, st, ab))) ftiHit(c, (st.dmg || 0) * k, t); fxRing(t.x, t.y, abReach(t, st, ab), '#e8ecf4'); } },
+    cast: (t, st, tg, ab, k) => {
+      const q = typeof MR_FX !== 'undefined' && MR_FX.start(t, 'sentence', t);
+      for (const c of abFoes(t, st, abReach(t, st, ab))) { if (q) MR_FX.name(q, c); ftiHit(c, (st.dmg || 0) * k, t); }
+      if (!q || !q.fx) fxRing(t.x, t.y, abReach(t, st, ab), '#e8ecf4');
+    } },
   ch_lionsdue: { k: 2.6, say: k => `He strides to the 3 toughest foes in reach in turn: ${k} damage each.`,
     pick: (t, st, ab) => abToughest(abFoes(t, st, abReach(t, st, ab))),
     cast: (t, st, tg, ab, k) => { const L = abFoes(t, st, abReach(t, st, ab)).sort((a, b) => b.hp - a.hp).slice(0, 3); let px = t.x, pz = t.y;
-      L.forEach((c, i) => G.delayed.push({ t: .42 * i, fn: () => { if (c.dead) return; rfx({ k: 'streak', x0: px, h0: .6, z0: pz, c, col: '#ffd77a', w: .06, life: .3 }); px = c.x; pz = c.y; ftiHit(c, (st.dmg || 0) * k, t); } })); } },
+      L.forEach((c, i) => G.delayed.push({ t: .42 * i, fn: () => {
+        if (c.dead) return;
+        const shown = typeof AU_FORD !== 'undefined' && AU_FORD.cross(t, L, i);
+        if (!shown) rfx({ k: 'streak', x0: px, h0: .6, z0: pz, c, col: '#ffd77a', w: .06, life: .3 });
+        px = c.x; pz = c.y; ftiHit(c, (st.dmg || 0) * k, t);
+      } })); } },
   ch_summons: { k: 1.7, say: k => `Hits the toughest foe in reach for ${k} damage and stuns it 0.5s (bosses less).`,
     pick: (t, st, ab) => abToughest(abFoes(t, st, abReach(t, st, ab))),
-    cast: (t, st, tg, ab, k) => { if (!tg || tg.dead) return false; ftiHit(tg, (st.dmg || 0) * k, t); if (!tg.dead) stun(tg, .5, false, null); } },
+    cast: (t, st, tg, ab, k) => { if (!tg || tg.dead) return false; if (typeof MR_FX !== 'undefined') MR_FX.start(t, 'summons', tg, true); ftiHit(tg, (st.dmg || 0) * k, t); if (!tg.dead) stun(tg, .5, false, null); } },
   ch_verdict: { say: () => 'Marks the toughest foe in reach for 10s: it takes 25% more from the Order.',
     pick: (t, st, ab) => abToughest(abFoes(t, st, abReach(t, st, ab))),
-    cast: (t, st, tg) => { if (!tg || tg.dead) return false; tg.svjMarkT = G.time + 10; soStreak(t.x, towerTop(t) + .2, t.y, tg, '#e8ecf4', .05, .4); } },
+    cast: (t, st, tg) => { if (!tg || tg.dead) return false; tg.svjMarkT = G.time + 10;
+      const q = typeof MR_FX !== 'undefined' && MR_FX.start(t, 'gavel', tg);
+      if (!q || !q.fx) soStreak(t.x, towerTop(t) + .2, t.y, tg, '#e8ecf4', .05, .4); } },
   so_witness: { k: 1, say: k => `Marks a foe for 6s, then strikes it for ${k} damage, 20% more for each unit that hit it meanwhile (up to 6).`,
     pick: (t, st, ab) => abToughest(abFoes(t, st, abReach(t, st, ab))),
     cast: (t, st, tg, ab, k) => { if (!tg || tg.dead) return false; tg.svjWit = new Set(); tg.svjWitT = G.time + 6;
@@ -79708,6 +79772,9 @@ function spellFxHero(h, p, R, pre) {
   SFX_NOW = null;
   if (!sfxLive() || !h || !h.spell) return;
   const k = 'hero:' + h.spell.id, rec = SFX_R[k] || (h.force === 'wardbound' ? (SFX_R[k] = [SFX_WB_HERO[h.id] || 'ward', 'none', 'none', 'nova', 4, {}]) : null); if (!rec) return;
+  // The champion has a lance and hoof strike. The commander keeps the area effect.
+  if (k === 'hero:so_sentence' && typeof MR_FX !== 'undefined' && MR_FX.signed()) return;
+  if (k === 'hero:so_lioncharge' && typeof SO_SWEEP_FROM !== 'undefined' && SO_SWEEP_FROM && SO_SWEEP_FROM.ford) return;
   const C = sfxCtx(k, rec, null, p ? { x: p.x, y: p.y } : null, R || h.spell.r);
   C.heroH = h; C.acc = sfxHue(h.hue || C.P.b, C.T.hue);
   SFX_NOW = k;
@@ -81449,9 +81516,9 @@ SFX_V2_DEF.push(() => {
 
       sfxAdd({ k: 'vstar', x, z, h: 1, s: Math.min(1, r * .45) * C.T.glow, life: .3, col: vfxC('#e8c860', .9), rot: 0 });
     } });
-  // Sentence: on every Judged foe at once, a shaft of judgement and the scales' sigil over it, then the blow
+  // Sentence without a mounted caster
   SFX_V2['hero:so_sentence'] = vHit({ wind: 0, all: 1, s: .9, hit: { sp: 'gold', n: 5, light: 0 },
-    fx: (C, x, z, h, ux, uz, k, foe) => { v2Shaft(C, x, z, { foe, w: .18, life: .55, h: 3.8 }); v2Mark(C, foe, { L: VT.GLYPH, s: .3, spin: 2, ring: 0, life: .8 }); } });
+    fx: (C, x, z, h, ux, uz, k, foe) => { v2Shaft(C, x, z, { foe, w: .18, life: .55, h: 3.8 }); } });
 });
 /* ---- the Conclave: arcane runes in each school's colours: violet arcana, frost crystals, fire tongues, starlight, clockwork
    time, cracked stone ---- */
@@ -82239,9 +82306,9 @@ SFX_V2_DEF.push(() => {
   // Summons: chains of light lash the foe, a shaft of judgement falls on it, a ring of light closing in
   SFX_V2.ch_summons = vHit({ wind: { wu: .12 }, s: 1, hit: { sp: 'gold', n: 8 },
     fx: (C, x, z, h, ux, uz, k, foe) => { const t = C.t; if (t) v2Beam(C, t.x, towerTop(t) * .8, t.y, x, h, z, { foe, L: VT.CHAIN, add: 1, ccol: v3S(C).hot, w: .1, life: .9, grow: .12, sag: .4, us: 0 }); v2Shaft(C, x, z, { foe, w: .18, life: .45 }); sfxAdd({ k: 'vring', delay: .1, x, z, r0: .7, r1: .2, life: .35, col: v3S(C).hot, rot: R(TAU) }); } });
-  // The Gavel (once Final Verdict): the scales' sigil burns on the ground under the condemned for as long as the sentence stands
+  // The Gavel fallback. The ledger state is already visible at the target's feet.
   SFX_V2.ch_verdict = vHit({ wind: { wu: .12 }, s: .7, hit: { sp: 'gold', n: 5, star: 0 },
-    fx: (C, x, z, h, ux, uz, k, foe) => { const t = C.t; if (t) v2Beam(C, t.x, towerTop(t) * .8, t.y, x, h, z, { foe, w: .06, life: .35 }); v2Mark(C, foe, { L: VT.GLYPH, s: .3, spin: .6, ring: .55, life: 10 }); } });
+    fx: (C, x, z, h, ux, uz, k, foe) => { const t = C.t; if (t) v2Beam(C, t.x, towerTop(t) * .8, t.y, x, h, z, { foe, w: .06, life: .35 }); } });
   // ---- Tarka (Stormborn) ----
   // The Calm Eye: a ring of wind walls the Champion's reach, arcs of air wheeling round it while the eye holds
   SFX_V2.ch_eyestorm = vArea({ self: 1, wind: { wu: .12 }, r: C => v2Range(C),
@@ -91608,7 +91675,8 @@ function createRenderer(canvas, opt = {}) {
       gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, lm ? lm.tex : blank); gl.uniform1i(u.uLM, 2); gl.uniform1f(u.uLMOn, lm ? 1 : 0);
       if (lm) { gl.uniform4fv(u.uLMR, lm.rect); gl.uniform1f(u.uLMK, lm.k * (this.lmGain == null ? 1 : this.lmGain)); }
       if (u.uGPT) { const gp = this.gpaint; gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, gp ? gp.tex : blank); gl.uniform1i(u.uGPT, 5); gl.uniform1f(u.uGPOn, gp ? 1 : 0); if (gp) { gl.uniform4f(u.uGP, gp.rect[0], gp.rect[1], 1 / gp.rect[2], 1 / gp.rect[3]); gl.uniform1f(u.uGPGain, gp.gain || 1); } if (u.uGPE) gl.uniform1f(u.uGPE, gp && gp.edge || 1); if (u.uGPS) gl.uniform2f(u.uGPS, gp && gp.shade ? 1 : 0, gp && gp.shade ? gp.shade : 1); }
-      if (u.uWM) { const w = this.gwater, on = !!(w && w.tex && this.gpaint && !(typeof GFX !== 'undefined' && GFX === 'low')), k = on ? w.k || WATER_K1 : WATER_K1;   // (a painted map's moving water: off on Graphics Low)
+      // Only the painted ground has this sampler. On sculpted water uWM is a float.
+      if (u.uWM && u.uGPT) { const w = this.gwater, on = !!(w && w.tex && this.gpaint && !(typeof GFX !== 'undefined' && GFX === 'low')), k = on ? w.k || WATER_K1 : WATER_K1;   // (a painted map's moving water: off on Graphics Low)
         gl.activeTexture(gl.TEXTURE13); gl.bindTexture(gl.TEXTURE_2D, on ? w.tex : blank); gl.uniform1i(u.uWM, 13); gl.uniform4f(u.uWK, on ? (w.bank ? 3 : w.falls ? 2 : 1) : 0, k[0], k[1], k[2]); if (u.uWR) gl.uniform4fv(u.uWR, on && w.bank && this.wrings ? this.wrings : WATER_R0); }
       if (u.uPatchT) { const g = this.gpatch, on = !!(g && g.ok && g.tex && g.mask && this.gpaint && !(typeof GFX !== 'undefined' && GFX === 'low'));   // (the moving patch: only once it has a frame; off on Graphics Low)
         gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, on ? g.tex : blank); gl.uniform1i(u.uPatchT, 15); gl.activeTexture(gl.TEXTURE16); gl.bindTexture(gl.TEXTURE_2D, on ? g.mask : blank); gl.uniform1i(u.uPatchM, 16);
@@ -91692,6 +91760,7 @@ function createRenderer(canvas, opt = {}) {
         this.drawTrees(true);
         // (anything else that casts a shadow: the Map Editor's terrain, mapeditor.js; unset in play)
         if (this.extraShadow) this.extraShadow();
+        if (this.spellSolids) this.stats.shadowDraws += this.spellSolids.draw(this, true);
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.outFB || null);
       }
       if (TM) TM.begin('scene');
@@ -91729,6 +91798,11 @@ function createRenderer(canvas, opt = {}) {
         }
         if (anyTex) this.drawSculpted(list, 2);
         this.stats.draws += drawSkinned(list, false, it => it.alpha == null || it.alpha >= 1);
+      }
+      // Opaque spell geometry shares the scene depth, before ground marks, translucent effects and the depth copy.
+      if (this.spellSolids) {
+        const solids = this.spellSolids; this.spellSolids = null;
+        this.stats.draws += solids.draw(this, false);
       }
       if (passes.ground) this.quads(passes.ground, 'alpha', true);
       if (list.some(it => it.alpha != null && it.alpha < 1)) {
@@ -92593,10 +92667,10 @@ const VT = { GLOW: 0, SMOKE: 1, WISP: 2, STAR: 3, LEAF: 4, THORN: 5, CHIP: 6, RI
   // and ground discs (RUNE, SUN, GLYPH, CLOCK, COG, WRING, CRACK, SLASH, FLAME, PUFF), painted cards in their own colours
   // (CRYS, SHARD, ROCK, FEATHER: drawn with a near-white tint, like the leaves)
   BOLT: 30, RUNE: 31, SUN: 32, SHAFT: 33, FLAME: 34, CRYS: 35, SHARD: 36, PUFF: 37, SLASH: 38, GLYPH: 39, CLOCK: 40, FEATHER: 41,
-  COG: 42, CRACK: 43, FAN: 44, WRING: 45, CHAIN: 46, ROCK: 47 };
+  COG: 42, CRACK: 43, FAN: 44, WRING: 45, CHAIN: 46, ROCK: 47, FORD: 131, CORONA: 132, FORD_SOIL: 133, FORD_DUST: 134, FORD_MARK: 135 };
 VT.LEAVES = [VT.LEAF, VT.LEAF1, VT.LEAF2, VT.LEAF3]; VT.LEAVESB = [VT.LEAFB, VT.LEAFB1, VT.LEAFB2, VT.LEAFB3];
 const VX = new VB(36000), VXO = new VB(6000);
-const VT_SIZE = 128, VT_LAYERS = 131;   // (48 painted at load; 48..130 the noises and flipbooks, painted after: vfxPaintMore)
+const VT_SIZE = 128, VT_LAYERS = 136;   // 0..47 and 131..135 painted at load, 48..130 in vfxPaintMore
 const _vc = new Map();
 function vfxC(hex, k = 1) { const key = hex + k; let c = _vc.get(key); if (!c) { const n = parseInt(hex.slice(1, 7), 16); c = [(n >> 16) / 255 * k, (n >> 8 & 255) / 255 * k, (n & 255) / 255 * k]; _vc.set(key, c); } return c; }
 
@@ -92862,6 +92936,7 @@ function vfxPaint() {
     for (let k = 0; k < 16; k++) { const t = .15 + k / 16 * .8, x = 10 + 108 * t, y = 112 - 100 * t; g.beginPath(); g.moveTo(x, y); g.lineTo(x - 10 + t * 4, y - 14 + t * 8); g.moveTo(x, y); g.lineTo(x + 12 - t * 4, y + 6 - t * 2); g.stroke(); }
     g.strokeStyle = '#ffffff'; g.lineWidth = 2.2; g.beginPath(); g.moveTo(6, 116); g.quadraticCurveTo(60, 70, 118, 12); g.stroke();
   });
+  if (typeof auPaintFord === 'function') auPaintFord(shape, pix);
   return out;
 }
 // the toolkit for this frame: the atlas made once, the batches handed to the renderer, the glow set by the Graphics setting
@@ -98093,7 +98168,7 @@ const SCENE3D_MAPS = {
      (region.js RG_FIRST_FIELD): its painted map (maps.js, snowpasspaint.js) is the fallback on phones and until this loads.
      The view is the painted one's (the Ember frame, top edge to foot). */
   snowpass: {
-    data: 'SNOWPASS3D', asset: 'snowpass3ddata', ember: true,   // (made in Ember: full 3D Frostgap Pass with fresh Dec 9 PBR rock/snow + Ember lighting, moving cloud shadows & 3D fog)
+    data: 'SNOWPASS3D', asset: 'snowpass3ddata', ember: true, preferPaint: true,   // (made in Ember: full 3D Frostgap Pass with fresh Dec 9 PBR rock/snow + Ember lighting, moving cloud shadows & 3D fog)
     fwd: { shSoft: 1.6 },
     // (down the snow-filled cleft behind the dwarven gate, through its arch over the stone sill, and out onto the field)
     way: [[4.9, -12.7, .64], [4.9, -10, .5], [4.9, -8, .46], [4.9, -7, .35], [4.9, -6, .29], [4.9, -4.75, .27], [4.9, -4.45, .42], [4.9, -2.75, .44], [4.95, -2.4, 0], [5, -1, 0], [5, -.1, 0]],
@@ -109478,7 +109553,8 @@ function tintFor(c) {
   if (c.poison.length) { t[0] *= .85; t[1] *= 1.18; t[2] *= .8; }
   if (c.curseT > 0) { t[0] *= .78; t[1] *= .62; t[2] *= 1.05; }
   if (c.gvcWithT > G.time) { const k = .3 + .7 * (c.gvcWithK || 0); t[0] *= 1 - .5 * k; t[1] *= 1 - .3 * k; t[2] *= 1 - .4 * k; t[3] = Math.max(t[3], .06 * k); }   // withered (a Briarwarden's Wither): its colour drained toward a dark grey-olive as it ages (a tint multiplies: red loses most)
-  if (c.hit > 0 && !(c.stunT > 0 && c.frostT > 0)) { const h = clamp(c.hit / .14, 0, 1); t[0] *= 1 + .55 * h; t[1] *= 1 + .55 * h; t[2] *= 1 + .55 * h; t[3] = Math.max(t[3], .22 * h); }   // struck: a white flash
+  const briarHit = c.hit > 0 && typeof BRIAR_BLOOM !== 'undefined' && BRIAR_BLOOM.tint(c, t);
+  if (c.hit > 0 && !briarHit && !(c.stunT > 0 && c.frostT > 0)) { const h = clamp(c.hit / .14, 0, 1); t[0] *= 1 + .55 * h; t[1] *= 1 + .55 * h; t[2] *= 1 + .55 * h; t[3] = Math.max(t[3], .22 * h); }   // struck: a white flash
   if (c.healT > 0) { const h = c.healT / .7; t[0] *= 1 - .15 * h; t[1] *= 1 + .5 * h; t[2] *= 1 - .1 * h; t[3] = Math.max(t[3], .18 * h); }
   if (c.def.enrage) { const e = (1 - c.hp / c.maxHp) * c.def.enrage; t[0] *= 1 + .45 * e; t[1] *= 1 - .25 * e; t[2] *= 1 - .3 * e; t[3] = Math.max(t[3], .14 * e); }
   if (c.rageT > 0) { const p = .5 + .5 * Math.sin(vt * 10 + c.anim); t[0] *= 1.3 + .1 * p; t[1] *= .8; t[2] *= .75; t[3] = Math.max(t[3], .1 + .06 * p); }
@@ -109492,7 +109568,8 @@ function tintFor(c) {
   if (c.charge > 0) { const p = .5 + .5 * Math.sin(vt * 9 + c.anim); t[0] *= .9; t[1] *= 1.05; t[2] *= 1.25; t[3] = Math.max(t[3], .1 + .03 * c.charge * (.6 + .4 * p)); }
   if (c.blockT > 0) t[3] = Math.max(t[3], c.blockT * 1.2);
   if (c.elite) { const p = .5 + .5 * Math.sin(vt * 4 + c.anim); t[0] *= 1.12; t[1] *= 1.03; t[2] *= .86; t[3] = Math.max(t[3], .04 + .04 * p); }
-  if (c.hit > 0) t[3] = Math.max(t[3], Math.min(.8, c.hit * 6));   // a bright flash as the blow lands
+  if (c.hit > 0 && !briarHit)
+    t[3] = Math.max(t[3], Math.min(.8, c.hit * 6));   // a bright flash as the blow lands
   return t;
 }
 
@@ -109980,7 +110057,8 @@ function drawCreeps(dt) {
     if (c.atk && c.atk.kind === 'blast') { const by = creepBaseY(c) + creepH(c) * pop + .14, f = .5 + .5 * Math.sin(vt * 18 + c.anim); QA.bill(RD, c.x + c.ox, by, c.y + c.oy, .2, .2, [.12, .1, .1, 1], 5, 0); QADD.bill(RD, c.x + c.ox + .07, by + .13, c.y + c.oy, .16 + .1 * f, .16 + .1 * f, [1, .7, .25, .95], 1, 0); QADD.bill(RD, c.x + c.ox, by, c.y + c.oy, .45, .45, [1, .4, .1, .18 + .12 * f], 1, 0); }
     QG.ground(c.x + c.ox, c.y + c.oy, .025, r * (c.fly ? .7 : 1.05), r * (c.fly ? .55 : .85), [0, 0, 0, c.fly ? .25 : .32], 2, 0);
     if (c.frostT > 0) drawFrostOn(c, r);
-    else if (c.slowT > 0) QG.ground(c.x, c.y, .03, r * 1.2, r * 1.2, [.85, .8, .6, .5], 3, .12);
+    else if (c.slowT > 0 && !(typeof BRIAR_BLOOM !== 'undefined' && BRIAR_BLOOM.slow(c, r)))
+      QG.ground(c.x, c.y, .03, r * 1.2, r * 1.2, [.85, .8, .6, .5], 3, .12);
     drawSnagged(c, r, dt);
     if (c.def.fx) drawElemAura(c, r);
     if (VLIVE && (c.spdM || 1) > 1.01 && !c.fly && Math.random() < dt * 9) part({ k: 'smoke', x: c.x + R_(-.1, .1), z: c.y - .15, h: .05, vh: R_(.1, .3), drag: 2, life: .35, max: .35, size: R_(.08, .13), col: '#c9b48a' });
@@ -127326,8 +127404,9 @@ if (typeof castAbility === 'function') {
     const C = ab && WIZ_CLIPS[ab.id] && WIZ_CLIPS[ab.id].wk ? WIZ_CLIPS[ab.id] : null, mine = C && wizOn(t);
     const bar = typeof CAST_REL !== 'undefined' && !!CAST_REL, d = mine && !bar ? C.wT : 0;   // (d: his light leaves him d seconds after the spell fires)
     if (mine) t._wizD = d;
-    // (an instant Thicket: its rings and thrown soil at the spot wait for his bolt)
-    const f0 = typeof fxRing === 'function' ? fxRing : null, r0 = typeof abRootFx === 'function' ? abRootFx : null, wait = mine && d > 0 && ab.id === 'thicket';
+    // The old Thicket deferred rings and clods until the bolt arrived.
+    // The living field times its own impact. Let brHush suppress the old calls.
+    const f0 = typeof fxRing === 'function' ? fxRing : null, r0 = typeof abRootFx === 'function' ? abRootFx : null, wait = mine && d > 0 && ab.id === 'thicket' && !(typeof brBloomOn === 'function' && brBloomOn());
     if (wait) { const L = d + .14; fxRing = function () { const a = arguments; G.delayed.push({ t: L, fn: () => f0.apply(null, a) }); }; abRootFx = function () { const a = arguments; G.delayed.push({ t: L, fn: () => r0.apply(null, a) }); }; }
     let r;
     try { r = _wizCast.apply(this, arguments); } finally { if (wait) { fxRing = f0; abRootFx = r0; } }
@@ -127390,6 +127469,7 @@ if (typeof umDraw === 'function') {
     if (P.glow > .05 && !icon && typeof QADD !== 'undefined') QADD.bill(RD, ow[0], ow[1], ow[2], .12 * s, .12 * s, [.45, 1, .8, .32 * P.glow], 1, 0);   // the crystal flares as he casts (soft: his spells' gather adds its own light)
     if (live) {
       t.tipW = ow; t.tipYaw = ang; t.tipAt = G.time;
+      if (typeof BRIAR_BLOOM !== 'undefined' && BRIAR_BLOOM.on) BRIAR_BLOOM.caster(t, RD);
       t._wizSeen = G.time; t._wizOrb = ow; const pc = R.palmC || R.palm; t._wizPalm = M4.xf(_wizC, pc[0], pc[1], pc[2]);   // (his spells' light: wizOn, wizFxCast)
     }
     return true;
@@ -127424,7 +127504,7 @@ if (typeof SFX_DRAW !== 'undefined') {
     if (!q.done && !q.inst && (!t.ab || !t.ab.cast || t.ab.cast.at !== q.at)) { q.done = 1; q.life = Math.min(q.life, q.age + .12); }   // (cast, interrupted or fizzled: let go)
     const p = Math.min(1, q.age / q.wu), fo = q.done ? Math.max(0, (q.life - q.age) / .12) : 1, e = p * p * fo, px = vfxPx();
     const pinch = p > .8 ? 1 - .35 * Math.sin((p - .8) / .2 * Math.PI) : 1, lite = vfxLite();
-    const ends = q.palm ? [wizOrb(t), wizPalm(t)] : [wizOrb(t)];
+    const ends = q.handOnly ? [wizPalm(t)] : q.palm ? [wizOrb(t), wizPalm(t)] : [wizOrb(t)];
     vfxFlat(VX, t.x, t.y, .04, .45 * (.6 + .4 * p), .45 * (.6 + .4 * p), q.age * .6, K.glow, .16 * Math.min(1, p * 2) * fo, VT.GLOW, 1);   // (a faint light pooling at his feet)
     for (let j = 0; j < ends.length; j++) {
       const c = ends[j], n = (j ? 5 : 9) >> (lite ? 1 : 0), R0 = j ? .26 : .42;
@@ -127476,6 +127556,18 @@ if (typeof SFX_DRAW !== 'undefined') {
     const f0 = Math.max(0, 1 - q.age / .14); if (f0 > 0) { vfxSprite(VX, o[0], o[1], o[2], .26 * f0, .26 * f0, 0, K.glow, .6 * f0, VT.GLOW, 1); vfxSprite(VX, o[0], o[1], o[2], .14 * f0, .14 * f0, q.seed, K.core, .9 * f0, VT.STAR, 1); }
   };
 }
+// The bolt lands in a later simulation tick. Keep its quality-dependent
+// spray on Tower Wars' visual random stream, including the GPU sparks.
+function fxBriarLanding(C, K, x, z) {
+  sfxAdd({ k: 'vflash', x, z, h: .15, s: .3 * C.S, life: .1, col: K.sap, a: .55 * sfxZk() });
+  sfxAdd({ k: 'vburst', x, z, h: .12, s: .3 * C.S, life: .32, col: K.glow, hot: K.core, a: .55 * sfxZk(), rot: R(TAU) });
+  sfxAdd({ k: 'vglow', x, z, r: .65 * C.S, life: .5, col: K.glow, a: .28 * sfxZk() });
+  v2Spray(C, 'leaf', x, z, .2, 5, { sp: 1 });
+  v2Spray(C, 'dust', x, z, .05, 3, { r: .25 });
+  if (!vfxLite() && typeof vfxFid === 'function' && vfxFid().gpu && typeof vfxBurst === 'function')
+    vfxBurst({ x, y: .15, z, shape: 'sphere', r: .05, sp: [1, 2.4], life: [.2, .35], size: [.018, .03],
+      c0: K.core, c1: K.glow, drag: 2, grav: 3, layer: VT.SPARK, stretch: .04, add: 1 }, 8);
+}
 // the moment a spell fires (castAbility, below): his own light for it
 function wizFxCast(t, ab, tg, d) {
   if (!wizFxOk() || !wizK()) return;
@@ -127484,23 +127576,17 @@ function wizFxCast(t, ab, tg, d) {
   try {
     const o = wizOrb(t), K = wizK();
     if (id === 'thicket') {
-      const c = Array.isArray(tg) ? tg[0] : tg, x = c && c.x != null ? c.x : t.x, z = c && c.y != null ? c.y : t.y, big = false;
-      const T = big ? .22 : .16, foe = c && c.def && c.remain !== undefined ? c : null;
+      const c = Array.isArray(tg) ? tg[0] : tg, x = c && c.x != null ? c.x : t.x, z = c && c.y != null ? c.y : t.y;
+      const T = .16;
       if (d > .02) sfxAdd({ k: 'wizgather', t, inst: 1, wu: d, palm: false, seed: R(TAU), life: d + .1 });
-      sfxAdd({ k: 'wizbolt', t, delay: d, p0: null, p1: [x, big ? -.05 : .12, z], arc: big ? .55 : .35, T, hang: .14, w: big ? .06 : .055, seed: R(TAU), life: T + .14 });
-      v2At(C, d + T, () => {   // the landing: a burst of light and leaves where the roots will rise
-        sfxAdd({ k: 'vflash', x, z, h: .15, s: (big ? .32 : .3) * C.S, life: .1, col: K.sap, a: .55 * sfxZk() });   // (short and small: the owner's rule)
-        sfxAdd({ k: 'vburst', x, z, h: .12, s: (big ? .32 : .3) * C.S, life: .32, col: K.glow, hot: K.core, a: .55 * sfxZk(), rot: R(TAU) });
-        sfxAdd({ k: 'vglow', x, z, r: (big ? .6 : .65) * C.S, life: .5, col: K.glow, a: .28 * sfxZk() });
-        v2Spray(C, 'leaf', x, z, .2, big ? 4 : 5, { sp: 1 }); v2Spray(C, 'dust', x, z, .05, 3, { r: .25 });
-        if (!vfxLite() && typeof vfxFid === 'function' && vfxFid().gpu && typeof vfxBurst === 'function') vfxBurst({ x, y: .15, z, shape: 'sphere', r: .05, sp: [1, 2.4], life: [.2, .35], size: [.018, .03], c0: K.core, c1: K.glow, drag: 2, grav: 3, layer: VT.SPARK, stretch: .04, add: 1 }, 8);
-        if (foe && big) sfxAdd({ k: 'vstar', x, z, h: .3, s: .4, life: .14, col: K.core, rot: R(TAU) });
-      });
+      sfxAdd({ k: 'wizbolt', t, delay: d, p0: null, p1: [x, .12, z], arc: .35, T, hang: .14, w: .055, seed: R(TAU), life: T + .14 });
+      v2At(C, d + T, () => fxBriarLanding(C, K, x, z));
     } else if (id === 'briarfield') {   // Wither: the gather; the stream of decay leaves the crystal as he levels the staff
       if (d > .02) sfxAdd({ k: 'wizgather', t, inst: 1, wu: d, palm: false, seed: R(TAU), life: d + .1 });
-    } else if (id === 'constrict') {   // Mothcloud: the gather; the moths pour from the crystal as he thrusts the staff over
-      if (d > .02) sfxAdd({ k: 'wizgather', t, inst: 1, wu: d, palm: false, seed: R(TAU), life: d + .1 });
-      v2At(C, d, () => { const o2 = wizOrb(t); sfxAdd({ k: 'vglow', x: o2[0], z: o2[2], r: .3, life: .5, col: GVC_K.moth, a: .3 * sfxZk() }); });
+    } else if (id === 'constrict') {
+      const handOnly = typeof brBloomOn === 'function' && brBloomOn();
+      if (d > .02) sfxAdd({ k: 'wizgather', t, inst: 1, wu: d, handOnly, seed: R(TAU), life: d + .1 });
+      v2At(C, d, () => { const o2 = handOnly ? wizPalm(t) : wizOrb(t); sfxAdd({ k: 'vglow', x: o2[0], z: o2[2], r: .3, life: .5, col: GVC_K.moth, a: .3 * sfxZk() }); });
     }
   } catch (e) { console.warn('tree wizard fx', id, e && e.message); } finally { SFX_NOW = prev; }
 }
@@ -132246,6 +132332,1143 @@ if (typeof umDraw === 'function') {
     return _auUm.apply(this, arguments);
   };
 }
+
+/* Aurelian, the Lion of the Ford. Live choreography for the original 28-bone mesh.
+   Each move starts on the simulation's cast or stride, never on the first render frame.
+   Positions below move the skin only. The post, targeting, damage and clock belong to Silver. */
+const AU_FORD = (() => {
+  const { mul, mv, ry, rx, add, sub, sc, dot, nrm, frame } = UMX;
+  const rad = Math.PI / 180, front = [0, 0, 1];
+  const rz = a => UMX.rot(0, 0, 1, a), turn = (y, p = 0, r = 0) => mul(ry(y * rad), mul(rx(p * rad), rz(r * rad)));
+  const sat = n => Math.max(0, Math.min(1, n));
+  const angle = (a, b, k) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
+  // The original mesh has open hands in its rest pose. Keep the two finger
+  // segments curled around the grip as in the baked guard, even in recovery.
+  const gripR = [turn(0, -6, 86), turn(0, -11, 192)];
+  const gripL = [turn(0, -7, -86), turn(0, -12, -192)];
+  const state = new WeakMap();
+  const ready = t => t && t.def && t.def.unit === AU_UNIT && NEWMODELS && UM_KSET.set !== 'kimodo' && !t._auPos;
+  function current(t) {
+    const q = state.get(t);
+    if (!q) return null;
+    const w = t.ab && t.ab.windLast;
+    if (t.wrecked || q.at > G.time || G.time - q.at > q.life || (w && w.at >= q.at && w.id === q.id && t.ab.lastAt !== q.at)) {
+      state.delete(t); return null;
+    }
+    return q;
+  }
+  // The new leg inherits the last leg's precise position and facing, even when no frame
+  // was rendered between the two. Each landing sits just short of the target.
+  function position(t, q, s) {
+    let x = q.x, z = q.z, yaw = q.yaw;
+    const moving = q.kind === 'stride' || q.kind === 'strike';
+    const hit = q.kind === 'strike' ? .26 : .18;
+    const u = umSm(0, moving ? hit : .16, s), bank = 4 * u * (1 - u) * q.bank;
+    x += (q.ex - x) * u + q.uz * bank;
+    z += (q.ez - z) * u - q.ux * bank;
+    yaw = angle(yaw, q.face, umSm(0, moving ? .18 : .144, s));
+    const f = umSm(q.recall, q.life, s), drift = Math.min(.27, Math.hypot(x - t.x, z - t.y) * .17) * 4 * f * (1 - f);
+    return { x: x + (t.x - x) * f - q.uz * drift, z: z + (t.y - z) * f + q.ux * drift,
+      yaw: angle(yaw, t.ang || 0, umSm(.1, .98, f)), out: moving ? u * (1 - f) : 0, f };
+  }
+  function start(t, kind, x, z, id, k = 0, last = false) {
+    if (!ready(t)) return null;
+    const prev = current(t), from = prev ? position(t, prev, G.time - prev.at) : { x: t.x, z: t.y, yaw: t.tipYaw ?? t.ang ?? 0 };
+    const stride = kind === 'stride', strike = kind === 'strike', moving = stride || strike;
+    const dx = x - from.x, dz = z - from.z, d = Math.hypot(dx, dz);
+    const face = d > .001 ? Math.atan2(dx, dz) : t.ang || 0, ux = Math.sin(face), uz = Math.cos(face);
+    // The edge reaches well past the wrist. Leave room for the target to
+    // continue walking through the anticipation and the second cut.
+    const dist = moving ? d - Math.min(d * .9, stride ? 1.18 : 1.37) : 0;
+    const recall = stride ? (last ? .312 : .47) : strike ? .395 : .41;
+    const q = { at: G.time, kind, id, k, last, x: from.x, z: from.z, yaw: from.yaw, ux, uz, face,
+      ex: moving ? from.x + ux * dist : t.x, ez: moving ? from.z + uz * dist : t.y, bank: Math.min(.21, dist * .14) * (k % 2 ? -1 : 1),
+      recall, life: stride ? recall + .484 : strike ? .898 : kind === 'slam' ? .993 : .925,
+      fx: typeof AU_FX !== 'undefined' && AU_FX.on(), prior: t._auO && t._auO.slice(),
+      plants: t._auFeet && G.time - t._auFeet.at < .11 ? t._auFeet.marks : null };
+    state.set(t, q);
+    if (q.fx) AU_FX.move(t, q);
+    return q;
+  }
+  function sweep(t, p, r) {
+    const q = start(t, 'sweep', p.x, p.y, 'ch_lioncharge');
+    if (!q) return false;
+    q.cx = p.x; q.cz = p.y; q.r = r;
+    return q.fx;
+  }
+  function slam(t, ux, uz, r) {
+    const q = start(t, 'slam', t.x + ux, t.y + uz, 'ch_fordstandard');
+    if (q) { q.r = r; q.cx = t.x; q.cz = t.y; }
+    return q;
+  }
+  function contact(q, target, again, second) {
+    if (q.kind === 'stride') {
+      q.last = !again;
+      q.recall = again ? .47 : .312;
+      q.life = q.recall + .484;
+    } else if (!second && again) { q.twice = true; q.recall = .548; }
+    if (q.fx) AU_FX.impact(q, target, second);
+  }
+  // Before Judgement is learned the game locks three targets at cast time and
+  // the first hit is immediate. Lead each subsequent hit using only the draw
+  // clock. Never enqueue extra game callbacks or change the order of the hits.
+  function cross(t, list, i) {
+    const foe = list[i];
+    let q = current(t);
+    if (!q || q.list !== list || q.k !== i)
+      q = start(t, 'stride', foe.x, foe.y, 'ch_lionsdue', i, i === list.length - 1);
+    if (!q) return false;
+    q.list = list;
+    const next = list[i + 1];
+    if (next && !next.dead) q.next = { foe: next, at: G.time + .24 };
+    contact(q, foe, !!q.next);
+    return q.fx;
+  }
+  function advance(t) {
+    const q = current(t);
+    if (!q || !q.next || G.time < q.next.at) return q;
+    const { foe, at } = q.next;
+    q.next = null;
+    if (foe.dead) { home(t); return q; }
+    const n = start(t, 'stride', foe.x, foe.y, 'ch_lionsdue', q.k + 1, q.k + 2 === q.list.length);
+    if (n) { n.at = at; n.list = q.list; }
+    return n;
+  }
+  function home(t) {
+    const q = current(t);
+    if (q && q.kind === 'stride' && G.time - q.at < q.recall) {
+      q.returning = true; q.recall = G.time - q.at; q.life = q.recall + .484;
+    }
+  }
+
+  // Pose channels in model space. Hips lead the chest. The right elbow, then the edge,
+  // follow. Shield bearing is independent, so the guard opens before the edge passes.
+  // height, advance, shift, hip/chest yaw, lean, bank, elbow lift/out, edge yaw/up/roll,
+  // left elbow lift, shield yaw/tilt, extension.
+  const guard = [.56, .034, 0, -9, -16, 9, 0, 31, 18, -5, 57, 64, 28, 17, 6, 0];
+  const load = [.495, -.019, .053, -24, -40, 15, 7, 68, 43, -64, 61, 48, 49, 15, 16, .033];
+  const high = [.532, .017, .025, -12, -36, 9, 9, 105, 44, -77, 70, 24, 44, 25, 14, .071];
+  const cleave = [.474, .094, .022, 28, 40, 23, -10, 86, 7, 13, -12, 22, 12, 85, 6, .14];
+  const low = [.465, .11, .046, 36, 60, 24, -14, 62, -22, 78, -26, 7, -4, 111, 11, .14];
+  const carry = [.518, .079, .027, 22, 38, 17, -7, 57, -21, 76, 1, -9, 12, 91, 15, .11];
+  const riposte = [.489, .087, -.01, 2, 13, 17, 3, 92, 11, 19, 10, -12, 23, 69, 13, .12];
+  const open = [.523, .046, -.043, -19, -33, 13, 8, 63, 49, -51, 44, 33, 50, 24, 16, .08];
+  // Each swing has a continuous run into and out of the contact. The pelvis
+  // reverses before the leading shoulder, then the wrist rolls over last.
+  const sweepKeys = [
+    [0, guard], [.081, [.522, -.004, -.027, -20, -39, 14, 6, 58, 42, -66, 51, 54, 51, 17, 16, .022]],
+    [.122, [.52, .011, -.043, -14, -46, 14, 9, 76, 59, -99, 34, 42, 45, 28, 17, .056]],
+    [.183, [.532, .054, -.032, 9, -7, 14, 3, 95, 50, -70, 15, 37, 29, 57, 11, .113]],
+    [.25, [.489, .094, .018, 32, 43, 21, -8, 93, 6, 13, -9, 14, 2, 99, 7, .14]],
+    [.334, low], [.412, [.476, .092, .043, 39, 64, 23, -12, 51, -29, 108, -18, -6, -10, 119, 8, .14]],
+    [.557, carry], [.755, [.545, .044, -.003, -4, 1, 12, 1, 44, 15, 19, 36, 48, 34, 37, 13, .024]], [.925, guard]
+  ];
+  const brace = [.222, .146, .058, -24, -34, 42, -54, -8, 58, -88, 42, 56, 19, 16, 32, .125];
+  const slamKeys = [
+    [0, guard],
+    [.066, [.565, .006, -.027, 5, 12, -5, 8, 20, 34, -42, 65, 56, 91, 21, -17, .043]],
+    [.096, [.552, .024, -.018, -3, 9, -2, 6, 14, 44, -63, 64, 48, 111, 10, -11, .081]],
+    [.14, [.426, .087, .028, -20, -19, 21, -22, 3, 57, -81, 55, 52, 85, 10, 17, .126]],
+    [.2, brace], [.242, [.214, .154, .064, -26, -39, 37, -53, -16, 46, -99, 24, 45, 20, 15, 32, .125]],
+    [.327, [.267, .148, .06, -25, -37, 39, -46, -8, 41, -95, 18, 49, 17, 10, 34, .125]],
+    [.456, [.371, .105, .05, -23, -35, 35, -30, 0, 35, -73, 26, 56, 33, 9, 32, .125]],
+    [.65, [.505, .069, .01, -13, -18, 16, -4, 16, 24, -38, 35, 62, 57, 17, 14, .09]],
+    [.836, [.566, .031, -.008, -7, -10, 7, 1, 36, 16, -1, 51, 61, 32, 21, 6, .016]], [.993, guard]
+  ];
+  const drawBack = [.52, .067, -.005, 11, 4, 16, 5, 106, 31, -36, 36, 25, 32, 51, 15, .125];
+  const single = [[0, load], [.084, high], [.181, drawBack], [.26, cleave], [.335, low]];
+  const normalKeys = single.concat([[.465, carry], [.686, [.526, .041, .012, 4, 9, 16, -3, 39, 8, 34, 23, 40, 32, 56, 14, .048]], [.898, guard]]);
+  const doubleKeys = single.concat([[.382, [.477, .099, .036, 26, 48, 18, -8, 68, -14, 75, -14, -4, 9, 91, 13, .136]],
+    [.46, riposte], [.58, open], [.721, [.533, .045, .021, -11, -21, 14, 6, 39, 33, -36, 30, 53, 36, 19, 13, .04]], [.898, guard]]);
+  const downKeys = [[0, load], [.061, [.532, .017, .025, -12, -36, 9, 9, 95, 44, -63, 66, 24, 44, 25, 14, .071]], [.111, drawBack], [.18, cleave], [.26, low], [.42, carry]];
+  const firstStep = [[0, guard], [.066, [.53, .025, -.03, -13, -32, 9, 8, 75, 37, -42, 60, 39, 42, 24, 15, .076]],
+    [.108, drawBack], [.18, cleave], [.26, low], [.42, carry]];
+  const upKeys = [[0, carry], [.058, [.485, .095, .032, 26, 47, 22, -6, 51, -24, 92, -29, -6, 4, 93, 14, .123]],
+    [.18, riposte], [.278, open], [.42, load]];
+  // Drop tangents at a change of direction. On a continuous arc use the harmonic mean
+  // of the adjoining slopes to preserve speed through the contact without overshoot.
+  function channels(keys, s) {
+    let i = 0;
+    while (i < keys.length - 2 && keys[i + 1][0] < s) i++;
+    const [a, A] = keys[i], [b, B] = keys[i + 1], l = b - a, u = sat((s - a) / l);
+    const v = 1 - u, p = keys[i - 1], n = keys[i + 2];
+    const tangent = (x, y) => x * y > 0 ? 2 * x * y / (x + y) : 0;
+    return A.map((x, j) => {
+      const y = B[j], m = (y - x) / l;
+      const m0 = p ? tangent((x - p[1][j]) / (a - p[0]), m) : 0;
+      const m1 = n ? tangent(m, (n[1][j] - y) / (n[0] - b)) : 0;
+      return x + (y - x) * u * u * (1 + 2 * v) + l * u * v * (v * m0 - u * m1);
+    });
+  }
+  // Drive the chain from the pelvis. Each channel follows its keyed target
+  // with a damped oscillator. Pre-solve at a fixed rate so skipping a frame,
+  // previewing at half speed and drawing the same tick twice give the same pose.
+  // The lead in ticks compensates the spring's travel time. A little is left
+  // in the wrist and shield, so they keep moving as the chest brakes.
+  const trajectories = new WeakMap(), hz = 240;
+  function response(keys, time) {
+    let frames = trajectories.get(keys);
+    if (!frames) {
+      const slam = keys === slamKeys, short = keys === firstStep || keys === downKeys || keys === upKeys;
+      const n = Math.ceil((keys[keys.length - 1][0] + .15) * hz);
+      const raw = Array.from({ length: n + 20 }, (_, i) => channels(keys, i / hz));
+      const v = guard.map(() => 0), pose = keys[0][1].slice();
+      // Angular frequency, damping ratio and target lead. The pelvis opens
+      // first. The far shoulder and elbow sweep past before the hand unrolls.
+      const hinge = [47, .81, 8], core = [53, .86, 8], drive = [54, .83, 11];
+      const wind = [48, .83, 10], throwArm = [49, .83, 9];
+      const edge = short ? [41, .84, 9] : [44, .79, 8];
+      const roll = [39, .76, 7], block = slam ? [56, .88, 8] : [47, .81, 7];
+      const motion = [core, hinge, hinge, slam ? core : drive, slam ? core : wind, core, core,
+        throwArm, throwArm, edge, edge, roll, block, block, block, hinge];
+      frames = [];
+      for (let i = 0; i <= n; i++) {
+        frames.push(pose.slice());
+        for (let j = 0; j < motion.length; j++) {
+          const [w, z, lead] = motion[j], force = w * w * (raw[i + lead][j] - pose[j]);
+          v[j] += (force - 2 * w * z * v[j]) / hz;
+          pose[j] += v[j] / hz;
+        }
+      }
+      trajectories.set(keys, frames);
+    }
+    const i = Math.min(frames.length - 1, Math.max(0, time * hz)), k = Math.floor(i);
+    const now = frames[k], next = frames[Math.min(frames.length - 1, k + 1)];
+    return now.map((v, j) => v + (next[j] - v) * (i - k));
+  }
+  const pulse = (t, a, b, c, d) => umSm(a, b, t) * (1 - umSm(c, d, t));
+  function sample(q, s, now, wind) {
+    if (!q) {
+      const breath = Math.sin(now * 2.66), w = sat(wind || 0);
+      const p = guard.map((x, i) => x + (load[i] - x) * w);
+      p[0] += .007 * breath; p[2] += .021 * Math.sin(now * 1.3) * (1 - w);
+      p[5] -= 1.8 * breath; p[10] += 3.5 * Math.sin(now * 2.66 - .66); p[12] += 2 * breath;
+      return p;
+    }
+    const stride = q.kind === 'stride', slam = q.kind === 'slam';
+    const keys = stride ? (!q.k ? firstStep : q.k % 2 ? upKeys : downKeys) : q.kind === 'sweep' ? sweepKeys :
+      slam ? slamKeys : q.twice ? doubleKeys : normalKeys;
+    const p = response(keys, s);
+    const end = stride ? umSm(q.recall, q.life, s) : umSm(q.life - .115, q.life, s);
+    for (let j = 0; j < p.length; j++) p[j] += (guard[j] - p[j]) * end;
+    // The carried arm trails the line of the chest, then unwinds past it.
+    const past = response(keys, s - .027), next = response(keys, s + .021);
+    p[16] = slam ? pulse(s, .012, .197, .345, .745) : 0;
+    p[17] = (next[9] - past[9]) * (1 - end);
+    p[18] = (next[10] - past[10]) * (1 - end);
+    return p;
+  }
+
+  // A support foot stays on a world-space mark even as the model translates,
+  // banks and turns. Steps run from one mark to the next, with a toe pivot on
+  // push-off and a heel pivot when the boot accepts weight.
+  const stridePoint = (x, z, yaw, scale, side, forward, turn) => ({
+    x: x + scale * (side * Math.cos(yaw) + forward * Math.sin(yaw)),
+    z: z + scale * (forward * Math.cos(yaw) - side * Math.sin(yaw)),
+    yaw: yaw + turn * rad
+  });
+  const restFoot = (x, z, yaw, scale, side) => stridePoint(x, z, yaw, scale,
+    side * .133, side > 0 ? .115 : -.082, side > 0 ? 7 : -22);
+  function across(a, b, k) {
+    return { x: a.x + (b.x - a.x) * k, z: a.z + (b.z - a.z) * k, yaw: angle(a.yaw, b.yaw, k) };
+  }
+  function step(a, b, s, start, end, height, back = false) {
+    const span = end - start, u = sat((s - start) / span), mid = Math.sin(Math.PI * u);
+    const foot = across(a, b, umSm(0, 1, u));
+    foot.lift = height * mid * mid;
+    const peel = pulse(s, start - .19 * span, start + .18 * span, start + .21 * span, end - .34 * span);
+    const land = pulse(s, end - .48 * span, end - .074 * span, end, end + .19 * span);
+    foot.pitch = back ? 17 * land - 9 * peel : 26 * peel - 12 * land;
+    return foot;
+  }
+  function footwork(t, q, s, p, scale) {
+    const walk = q.kind === 'stride', attack = q.kind === 'strike', slam = q.kind === 'slam';
+    const lead = attack || (walk && q.k % 2 === 0) ? -1 : 1;
+    const span = walk ? .18 : .26, u = s / span, v = (s - q.recall) / (q.life - q.recall);
+    const range = Math.hypot(q.ex - q.x, q.ez - q.z) / scale;
+    const returning = Math.hypot(q.ex - t.x, q.ez - t.y) / scale;
+    const load = pulse(u, 0, .173, .245, .53), plant = pulse(u, .43, 1.03, 1.33, 2.23);
+    const reverse = q.twice ? pulse(s, .361, .51, .535, .68) : 0;
+    const moving = walk || attack, turn = Math.abs(angle(q.yaw, q.face, 1) - q.yaw);
+    const push = sat(.22 + range * 1.32), leap = Math.sin(Math.PI * sat((u - .184) / .645));
+    const settle = pulse(u, .78, 1.097, 1.12, 1.62);
+    if (moving) {
+      // Compression -> upward impulse -> catch. The front knee takes
+      // the landing before the rear boot comes forward to balance him.
+      const retreat = pulse(v, -.161, .02, .047, .36), catchStep = pulse(v, .559, .802, .837, 1);
+      const drive = Math.sin(Math.PI * sat(v)) ** 2;
+      const rebound = returning > .675 ? Math.sin(2 * Math.PI * sat(v)) ** 2 : drive;
+      const first = walk && !q.k ? 1 : 0;
+      const weight = (1 - umSm(.02, .33, v));
+      p[0] += (-.025 * load + .015 * leap * leap - .035 * settle - .018 * pulse(u, .36, .588, .683, .855)) * push * weight;
+      p[0] += (-.033 * retreat + .022 * rebound - .047 * catchStep) * sat(returning * 2);
+      p[2] += lead * (-.048 * load + .104 * plant - .035 * retreat - .062 * catchStep) - lead * .086 * reverse;
+      p[1] += .037 * plant * weight - .02 * load - .023 * drive;
+      p[6] += lead * (5 * load - 6 * plant + 3 * catchStep) + 4 * reverse;
+      p[5] += first * 5 * load + 4 * settle - 5 * drive;
+      p[3] += lead * (6 * plant - 5 * load) * weight;
+    } else if (!slam) {
+      const rock = pulse(s, 0, .084, .12, .21), brace = pulse(s, .114, .257, .401, .661);
+      const rise = pulse(s, .448, .621, .68, .857);
+      p[2] += -.064 * rock + .061 * brace - .047 * rise;
+      p[0] += -.027 * rock - .019 * brace + .012 * rise;
+      p[1] += -.026 * rock + .055 * brace;
+      p[3] += 9 * brace - 7 * rock;
+      p[6] += 4 * rock - 5 * brace;
+    } else {
+      const press = pulse(s, 0, .064, .077, .161), recover = pulse(s, .32, .489, .548, .758);
+      p[2] += .064 * press - .064 * recover;
+      p[1] += -.017 * press + .025 * recover;
+      p[6] -= 5 * press;
+    }
+    const feet = [];
+    for (const side of [-1, 1]) {
+      const front = side === lead;
+      const home = restFoot(t.x, t.y, t.ang || 0, scale, side);
+      const a = (q.plants && q.plants[feet.length]) || restFoot(q.x, q.z, q.yaw, scale, side);
+      let f;
+      if (moving) {
+        const b = stridePoint(q.ex, q.ez, q.face, scale, side * (front ? .14 : .153),
+          front ? .174 + .018 * push : -.085, front ? side * 8 : side * 26);
+        const quick = sat((range - .62) * 2 + Math.max(0, turn - .57) * .45);
+        const leave = front ? .037 : .708 - .478 * quick, land = front ? .682 + .204 * quick : 1.315;
+        if (v < 0) {
+          f = step(a, b, u, leave, land, (front ? .086 : .099) * (.58 + .42 * push));
+          if (!front) f.pitch += 18 * pulse(u, .373, .634, .669, .943);
+        } else if (returning > .675) {
+          // A long return needs two contacts. Plant under the curved path
+          // halfway back, pass that leg and settle into the original stance.
+          const m = position(t, q, q.recall + .468 * (q.life - q.recall));
+          const post = stridePoint(m.x, m.z, m.yaw, scale, side * .122, .003, side * 8);
+          f = !front ? step(b, home, v, .338, .831, .114, true) : v < .51 ?
+            step(b, post, v, .017, .362, .097, true) : step(post, home, v, .596, .964, .084, true);
+        } else {
+          f = side < 0 ? step(b, home, v, .021, .554, .083, true) :
+            step(b, home, v, .564, .949, .062, true);
+        }
+        if (v >= 0) f.pitch *= umSm(0, .074, v) * (1 - umSm(.937, 1, v));
+      } else if (slam) {
+        const b = stridePoint(t.x, t.y, q.face, scale, side * .158, front ? -.143 : .244, front ? 12 : -9);
+        f = s < .36 ? step(a, b, s, front ? .122 : .004, front ? .223 : .124, front ? .051 : .074, front) :
+          step(b, home, s, front ? .418 : .613, front ? .684 : .908, front ? .089 : .073, !front);
+        if (front) f.pitch += 31 * pulse(s, .185, .251, .324, .502);
+      } else {
+        const b = stridePoint(t.x, t.y, q.face, scale, side * .146, front ? .29 : -.082, front ? 15 : -6);
+        f = s < .412 ? step(a, b, s, front ? .064 : .237, front ? .223 : .371, front ? .078 : .018) :
+          step(b, home, s, front ? .59 : .428, front ? .845 : .58, front ? .069 : .017, true);
+        if (!front) f.pitch = .38 * f.pitch + 25 * pulse(s, .128, .25, .359, .517);
+      }
+      feet.push(f);
+    }
+    return feet;
+  }
+  // Resolve an ankle from a sole contact. A rising heel rolls about the
+  // toe joint instead of dragging the boot forwards through the floor.
+  function ankle(B, index, toe, foot, body) {
+    const yaw = foot.yaw - body.yaw, dx = (foot.x - body.x) / body.scale, dz = (foot.z - body.z) / body.scale;
+    const c = Math.cos(body.yaw), s = Math.sin(body.yaw);
+    const neutral = [c * dx - s * dz, B[index].h[1] + (foot.lift || 0), s * dx + c * dz];
+    const pitch = (foot.pitch || 0) * rad, level = ry(yaw), boot = mul(level, rx(pitch));
+    const fulcrum = pitch > 0 ? sub(B[toe].h, B[index].h) : [0, -.064, -.036];
+    return { target: add(neutral, sub(mv(level, fulcrum), mv(boot, fulcrum))), boot,
+      pad: pitch > 0 ? mul(level, rx(pitch * sat((foot.lift || 0) * 10))) : boot, yaw };
+  }
+  function balance(R, p, feet, body) {
+    const b = R.bix, B = R.B;
+    const stance = [ankle(B, b.RightFoot, b.RightToeBase, feet[0], body),
+      ankle(B, b.LeftFoot, b.LeftToeBase, feet[1], body)];
+    // The pelvis lowers to keep the loaded leg within reach. Reserve a
+    // bend in the knee, easing into the limit before full extension.
+    const hip = turn(p[3], p[5] * .2, p[6] * .25);
+    let ceiling = 1;
+    for (let k = 0; k < 2; k++) {
+      const i = k ? b.LeftUpLeg : b.RightUpLeg, j = k ? b.LeftLeg : b.RightLeg, f = k ? b.LeftFoot : b.RightFoot;
+      const l = Math.hypot(...sub(B[j].h, B[i].h)) + Math.hypot(...sub(B[f].h, B[j].h)) - .006;
+      const [x, y, z] = sub(stance[k].target, mv(hip, sub(B[i].h, B[0].h)));
+      const r2 = (x - p[2]) ** 2 + (z - p[1]) ** 2;
+      const reach = y + Math.sqrt(Math.max(0, l * l - r2));
+      const free = umSm(.024, .089, feet[k].lift || 0);
+      ceiling = Math.min(ceiling, Math.max(.418, reach) + .029 * free);
+    }
+    const mix = sat(.5 + (p[0] - ceiling) / .115);
+    p[0] += (ceiling - p[0]) * mix - .0575 * mix * (1 - mix);
+    return stance;
+  }
+  function gait(R, t, q, s, p, body) {
+    const feet = q ? footwork(t, q, s, p, body.scale) :
+      [-1, 1].map(sign => restFoot(body.x, body.z, body.yaw, body.scale, sign));
+    return { feet, stance: balance(R, p, feet, body) };
+  }
+
+  // World-space rotations, local bone offsets. Planted ankles use two-link IK. The hands,
+  // fingers and metal have fixed attachment transforms, including during the follow-through.
+  function solve(R, p, stance, out) {
+    const { B, bix: b } = R, rot = [], pos = [];
+    const child = i => add(pos[B[i].p], mv(rot[B[i].p], sub(B[i].h, B[B[i].p].h)));
+    function put(i, m) { rot[i] = m; if (i) pos[i] = child(i); }
+    const [height, z, x, hips, chest, pitch, roll, lift, spread, az, el, twist, left, face, tilt, extension] = p;
+    pos[0] = [x, height, z]; put(0, turn(hips, pitch * .2, roll * .25));
+    for (const [i, f] of [[b.Spine, .28], [b.Spine1, .65], [b.Spine2, 1]])
+      put(i, turn(hips + (chest - hips) * f, pitch * (.2 + f * .8), roll * (.25 + f * .75)));
+    put(b.Neck, turn(chest * .53, pitch * .6, roll * .6));
+    put(b.Head, turn(chest * .15, pitch * .34 + 4, roll * .24));
+    const torso = rot[b.Spine2], yawRate = p[17] || 0, fallRate = p[18] || 0;
+    const fast = sat(Math.hypot(yawRate, fallRate) / 53), kneel = p[16] || 0;
+    const reach = fast * (1 - kneel), high = umSm(19, 68, el);
+    const loaded = high * umSm(28, 74, -az);
+    put(b.RightShoulder, mul(torso, turn(7 + lift * .08 + 9 * reach + 34 * extension, -3 * reach, -lift * .12 - 7 * loaded)));
+    put(b.LeftShoulder, mul(torso, turn(-left * .15, 0, left * .12)));
+    // The elbow comes through first. During extension the forearm turns in
+    // the plane of the cut. Flexion and pronation unwind independently of
+    // the hand, which always owns the attachment and both finger segments.
+    const bend = lift - 23 * loaded - 14 * high - 5 * fast;
+    const swing = spread + 8 * loaded + 21 * reach;
+    const upper = mv(turn(chest * .49 + .064 * yawRate, -bend, -swing), [0, -1, 0]);
+    const hand = turn(az, -el, twist);
+    const wristYaw = 12 + 14 * high + 20 * reach + 9 * loaded;
+    const lead = turn(az + .092 * yawRate, -el - .13 * fallRate, twist * .79 - high * 16 - 4 * fast);
+    const fore = mul(lead, ry(wristYaw * rad));
+    const foreAxis = nrm(mv(fore, sub(B[b.RightHand].h, B[b.RightForeArm].h)));
+    const elbow = nrm(add(upper, [-.11 * high, -.37 * high - .17 * (1 - reach), -.43 * loaded]));
+    const normal = UMX.cross(elbow, foreAxis);
+    const palm = mv(fore, [0, 1, 0]);
+    const axis = nrm(add(sc(normal, .28), palm));
+    const humerus = sub(B[b.RightForeArm].h, B[b.RightArm].h);
+    // Distribute the change in roll up the sleeve. A shortest-arc turn
+    // avoids an unstable elbow plane near a straight arm.
+    const base = UMX.arc(humerus, elbow), sleeve = mv(base, [0, 1, 0]);
+    const twistArm = Math.atan2(dot(elbow, UMX.cross(sleeve, axis)), dot(sleeve, axis));
+    put(b.RightArm, mul(UMX.rot(...elbow, .46 * Math.sin(twistArm)), base));
+    put(b.RightForeArm, fore);
+    put(b.RightHand, hand); put(b.RightFingers1, mul(hand, gripR[0])); put(b.RightFingers2, mul(hand, gripR[1])); put(b.Sword, hand);
+    const counter = (1 - kneel) * umSm(23, 85, face);
+    const blockAim = mv(turn(chest * .46, -left - 13 * (1 - kneel), 13 + 15 * counter), [0, -1, 0]);
+    put(b.LeftArm, UMX.arc(sub(B[b.LeftForeArm].h, B[b.LeftArm].h), blockAim));
+    const cant = (1 - kneel) * (26 + counter * 19 - .18 * left);
+    const shield = mul(turn(face, tilt, -cant), turn(90, 0, 90));
+    put(b.LeftForeArm, shield); put(b.LeftHand, shield); put(b.LeftFingers1, mul(shield, gripL[0])); put(b.LeftFingers2, mul(shield, gripL[1])); put(b.Shield, shield);
+    for (const sign of [-1, 1]) {
+      const prefix = sign < 0 ? 'Right' : 'Left', i = b[prefix + 'UpLeg'], j = b[prefix + 'Leg'], foot = b[prefix + 'Foot'];
+      const thigh = sub(B[j].h, B[i].h), shin = sub(B[foot].h, B[j].h);
+      const l = Math.hypot(...thigh), r = Math.hypot(...shin), start = child(i);
+      const plant = stance[sign > 0 ? 1 : 0], target = plant.target;
+      const delta = sub(target, start), h = Math.min(l + r - .0001, Math.hypot(...delta)), dir = nrm(delta);
+      const knee = [sign * .34 + hips * .004 + .39 * Math.sin(plant.yaw), 0, 1], pole = nrm(sub(knee, sc(dir, dot(knee, dir))));
+      const a = (h * h + l * l - r * r) / (2 * h), bend = add(sc(dir, a), sc(pole, Math.sqrt(Math.max(0, l * l - a * a))));
+      // Use the plane normal as the secondary axis. At a deep kneel the
+      // thigh can point exactly along the knee pole, making a forward axis flip.
+      const normal = UMX.cross(dir, pole);
+      put(i, frame(thigh, UMX.cross(thigh, front), bend, normal));
+      put(j, frame(shin, UMX.cross(shin, front), sub(sc(dir, h), bend), normal));
+      put(foot, plant.boot); put(b[prefix + 'ToeBase'], plant.pad);
+    }
+    for (let i = 0; i < B.length; i++) {
+      const m = rot[i], d = sub(pos[i], mv(m, B[i].h)), k = i * 12;
+      for (let j = 0; j < 3; j++) {
+        const h = k + 4 * j;
+        out[h] = m[3 * j]; out[h + 1] = m[3 * j + 1]; out[h + 2] = m[3 * j + 2]; out[h + 3] = d[j];
+      }
+    }
+    return out;
+  }
+  // Retain the idle, preview turntable, optional Kimodo set and model lab controls.
+  const baked = auPose, draw = auDraw;
+  auPose = function (M, t, P, live) {
+    if (!live || !ready(t)) return baked(M, t, P, live);
+    const q = current(t), now = G.time, s = q ? now - q.at : 0, R = M.R;
+    const dt = t._auT == null || now < t._auT ? 1 : now - t._auT;
+    t._auT = now;
+    const old = t._auO;
+    if (!old || old.length !== R.out.length) t._auO = new Float32Array(R.out.length);
+    const battle = q || (G.phase === 'wave' && t.tg && !t.tg.dead) || t.windup;
+    if (!battle) {
+      const c = UNIT_MDL[M.S.mdl].anim.clips.idle;
+      umMixFrame(R, c[0] + ((now + (t.anim || 0) * 3) * 30) % (c[1] - 1), R.out);
+    } else {
+      const p = sample(q, s, now + (t.anim || 0) * 3, t.windup);
+      // auDraw has built the exact model matrix before it requests a pose.
+      const body = { x: _auC[12], z: _auC[14], yaw: Math.atan2(_auC[8], _auC[10]),
+        scale: Math.max(.001, Math.hypot(_auC[8], _auC[10])) };
+      const support = gait(R, t, q, s, p, body);
+      t._auFeet = { at: now, marks: support.feet };
+      solve(R, p, support.stance, R.out);
+    }
+    const lead = q && q.kind === 'stride' ? .043 : .065;
+    if (q && q.prior && s < lead) umBlendPose(R, q.prior, R.out, umSm(0, lead, s), R.out);
+    if (!q && old === t._auO) umBlendPose(R, old, R.out, 1 - Math.exp(-dt * (battle ? 14 : 6)), R.out);
+    t._auO.set(R.out);
+    return R.out;
+  };
+  auDraw = function (t, u, tr, K, B, x, z, ang, yaw, wob, sx, sy, sz, opts, L, full) {
+    if (!ready(t) || typeof G === 'undefined' || !G || G.time == null || (typeof inIcon !== 'undefined' && inIcon))
+      return draw.apply(this, arguments);
+    const q = advance(t), s = q && G.time - q.at, p = q && position(t, q, s);
+    // The post stays in place in auDraw. A released spell can interrupt a charge.
+    if (p) { x = p.x; z = p.z; ang = p.yaw; wob = 0; }
+    const ok = draw(t, u, tr, K, B, x, z, ang, yaw, wob, sx, sy, sz, opts, L, full);
+    if (ok && q && q.fx) {
+      const R = umModel(AU_UNIT).R;
+      const world = (bone, pt) => M4.xf(_auC, ...umXf(R.out, bone, pt));
+      AU_FX.observe(q, s, world(R.bix.Sword, R.mk.SwordGrip), t.tipW,
+        world(R.bix.Shield, R.mk.ShieldFace), world(R.bix.Shield, sub(R.mk.ShieldFace, [.212, 0, 0])),
+        world(R.bix.Shield, add(R.mk.ShieldFace, [0, 0, .16])));
+    }
+    return ok;
+  };
+  return { position, sample, solve, gait, current, sweep, slam, contact, home, cross,
+    strike: (t, o) => start(t, 'strike', o.x, o.y),
+    stride: (t, o, k, last) => start(t, 'stride', o.x, o.y, 'ch_lionsdue', k, last),
+    dawnHit: (p, r) => AU_FX.dawnHit(p, r),
+    breakGround: q => { if (q.fx) AU_FX.breakGround(q); } };
+})();
+
+/* The Ford. Depth-tested geometry and sprites in the game's existing effects batch.
+   Bright leading edges disappear first. Fragments, smoke and the cooler afterglow have
+   separate lifetimes. All sampling is on game time, with no emission on render ticks. */
+// Five atlas tiles. The inlaid lion is cut from mirrored shapes with open
+// space between the locks of its mane. The corona repeats horizontally along
+// the cut, with streaks of hot metal peeling off into cool, transparent wisps.
+function auPaintFord(shape, pix) {
+  shape(VT.FORD, g => {
+    g.translate(64, 0);
+    const cut = (d, a = 1) => { g.fillStyle = 'rgba(255,255,255,' + a + ')'; g.fill(new Path2D(d)); };
+    cut('M0 2L7 14L0 27L-7 14Z M0 32L4 26L0 43L-4 26Z');
+    for (const sign of [-1, 1]) {
+      g.save(); g.scale(sign, 1);
+      cut('M4 28L14 11L16 22L33 13L21 31L10 28L5 40L9 24Z');
+      cut('M23 32Q40 20 48 25L42 40L40 29L30 36L35 43L22 38L10 32L17 45L6 39L10 30Z', .87);
+      cut('M45 41L57 53L48 51Q63 70 57 83L51 74L51 94L38 85Q52 74 40 52L44 68L33 54L38 44L38 35Z', .77);
+      cut('M36 58Q50 76 30 90L43 88L24 108L23 95L0 124L0 109L26 86L15 89Q36 79 36 58Z', .81);
+      cut('M3 46L22 45L33 40L28 49L14 53L8 66L10 51Z');
+      cut('M13 55L25 52L20 58L13 58Z M28 53L32 69L17 77L11 68L15 63L26 65L22 61Z');
+      cut('M0 66L9 67L15 78L7 81L1 76L4 73L7 70L0 69Z M18 79L14 89L12 83Z');
+      cut('M0 81L6 84L11 84L0 100L0 92L5 88L0 87Z');
+      g.restore();
+    }
+  }, .32);
+  // The four spearpoints echo the geometry cut into the lion's crown. Leave
+  // the sides open so overlapping marks don't fence in a group of enemies.
+  shape(VT.FORD_MARK, g => {
+    g.translate(64, 64);
+    for (let i = 0; i < 4; i++) {
+      g.rotate(Math.PI / 2);
+      g.fillStyle = '#ffefb5';
+      g.fill(new Path2D('M0 -61 L3 -53 L0 -45 L-3 -53 Z'));
+      g.fillStyle = '#d27d2c';
+      g.fill(new Path2D('M0 -60 L2 -53 L0 -47 Z'));
+      for (const side of [-1, 1]) {
+        g.save(); g.scale(side, 1);
+        g.fillStyle = '#ffcf70';
+        g.fill(new Path2D('M5 -54 Q21 -51 33 -41 Q20 -49 7 -51 Z'));
+        g.fillStyle = '#ffefd2';
+        g.fill(new Path2D('M5 -51 Q20 -49 28 -43 Q12 -49 6 -48 Z'));
+        g.restore();
+      }
+    }
+  }, .42);
+  // A broken, tiling soil surface. Sparse inclusions break up the stronger
+  // facets. The airborne silt is a separate, feathered turbulent density map.
+  pix(VT.FORD_SOIL, (x, y, o) => {
+    const bed = vtFbm(x * 7, y * 7, 4, 7, 7), grain = vtNoise(x * 91, y * 91, 91, 91);
+    const chip = vtFbm(x * 25 + bed * 1.6, y * 25, 3, 25, 25);
+    const f = .42 + .29 * bed + .29 * grain + .31 * vtSm(.49, .75, chip);
+    o[0] = f; o[1] = f; o[2] = f; o[3] = 1;
+  });
+  pix(VT.FORD_DUST, (x, y, o) => {
+    const X = x * 2 - 1, Y = y * 2 - 1, r = Math.hypot(X, Y);
+    const n = vtFbm(3.4 * x, 3.8 * y, 4), u = x * 5.6 + 1.9 * n, v = y * 6 - 1.5 * n;
+    const roll = vtFbm(u, v, 4), grit = vtFbm(2.4 * u + n, 2.3 * v, 3);
+    const d = r + (n - .53) * .43 + (roll - .53) * .45 + .17 * (grit - .47);
+    const al = vtSm(.98, .58, d) * vtSm(1, .83, r);
+    const f = .34 + .62 * vtSm(.25, .78, roll) + (grit - .4) * .55;
+    o[0] = f; o[1] = f; o[2] = f;
+    o[3] = al * vtSm(.06, .71, roll + .22 * (grit - .5) + .19 * (.67 - r));
+  });
+  pix(VT.CORONA, (x, y, out) => {
+    const w = vtFbm(4 * x, y * 2, 3, 4) - .5;
+    const h = y + w * .55 * (1 - y);
+    const curl = vtFbm(6 * x + 1.7 * w, 8 * h, 3, 6);
+    const comb = vtNoise(11 * x + 2 * w, h * 26 + curl * 3, 11);
+    const body = vtSm(.43, .89, h + (curl - .5) * .92);
+    const sparks = vtSm(.57, .82, comb) * vtSm(.55, .8, curl);
+    const edge = Math.exp(-Math.pow((h - .945) * 28, 2));
+    out[0] = 1; out[1] = .42 + h * .56; out[2] = .19 + h * h * .78;
+    out[3] = vtSm(0, .25, y) * vtSm(1, .97, y) * (body * (.26 + .84 * comb) + sparks + edge * .82);
+  });
+}
+
+const AU_FX = (() => {
+  const { sin, cos, PI, sqrt, pow, abs, min, max, hypot } = Math;
+  const { add, sub, sc, lerp } = UMX, sat = u => min(1, max(0, u)), sm = umSm;
+  const on = () => typeof sfxLive === 'function' && sfxLive() && !SFX_V2_OFF && vfxReady();
+  const ink = [.13, .078, .075], soot = [.24, .174, .123], coal = [.31, .124, .04], gold = [1.2, .51, .076];
+  const sun = [1.34, .86, .29], white = [1.58, 1.41, .94], ice = [.445, .835, 1.15], dusk = [.083, .19, .31];
+  // A fixed permutation keeps the same flecks alive when the renderer switches quality.
+  const dice = i => { const v = sin(i * 76.8471 + 10.248) * 8741.327; return v - Math.floor(v); };
+  const bell = (t, a, b, c, d) => sm(a, b, t) * (1 - sm(c, d, t));
+  const mark = (p, size, col, alpha, layer = VT.GLOW, rot = 0) =>
+    vfxSprite(VX, p[0], p[1], p[2], size, size, rot, col, alpha, layer, 1);
+  const floor = (p, w, h, angle, col, a, layer = VT.GLOW, add = 1) =>
+    vfxFlat(VX, p[0], p[2], p[1], w, h, angle, col, a, layer, add);
+  function flare(p, size, col, a, ang) {
+    mark(p, size, col, a * .38);
+    vfxSprite(VX, ...p, size * 1.2, size * .37, ang, white, a, VT.STAR, 1);
+    mark(p, .45 * size, white, a, VT.STAR, ang + .06);
+  }
+  // A curved line in world space, tapered to a point at each end.
+  function line(points, width, color, alpha, layer = VT.GLOWS, add = 1, flat = false, shift = 0, scale = 1) {
+    if (alpha < .004 || points.length < 2) return;
+    vfxRb.begin(VX, layer, add, 0, flat);
+    for (let i = 0; i < points.length; i++) {
+      const u = i / (points.length - 1), f = Math.sqrt(4 * u * (1 - u));
+      vfxRb.pt(...points[i], width * (.08 + .92 * f), color, alpha * min(1, f * 2.4), shift + u * scale);
+    }
+    vfxRb.end();
+  }
+  function curve(n, point) {
+    const a = []; for (let i = 0; i <= n; i++) a.push(point(i / n)); return a;
+  }
+  // Actual ruled surface between two moving edges. Camera-facing ribbons are used
+  // only for the narrow filament along the lip and its soft spill.
+  function sheet(lo, hi, c0, c1, a, layer, addMode, shift, scale) {
+    const n = lo.length;
+    if (a <= .004 || n < 2 || !VX.room(n * 2, (n - 1) * 6)) return;
+    for (let i = 0; i < n; i++) {
+      const s = i / (n - 1), u = shift + scale * s, e = a * min(1, 5 * s, 8 * (1 - s));
+      const j = VX.vert(...lo[i], u, 0, ...c0, e * .61, layer, addMode, 0);
+      VX.vert(...hi[i], u, 1, ...c1, e, layer, addMode, 0);
+      if (i) VX.tri2(j - 2, j, j + 1, j - 1);
+    }
+  }
+  function observe(q, age, grip, tip, face, heel, rim) {
+    q.shield = { face, heel, rim };
+    if (q.hit != null && !q.ground) q.ground = heel;
+    const path = q.path, last = path[path.length - 1];
+    if (last && age - last.age < .004) return;
+    path.push({ age, grip, tip });
+    while (path.length > 2 && (age - path[1].age > .2 || path.length > 24)) path.shift();
+  }
+  function edge(q, time, intensity, lite) {
+    const path = q.path, last = path[path.length - 1];
+    if (!last || time - last.age > .095 || intensity < .006) return;
+    const basic = q.kind === 'strike', sweep = q.kind === 'sweep';
+    // A change of direction sheds the previous trace. Ease the glint
+    // with the tip's actual speed so the recovery doesn't leave a flare.
+    const prevTip = path[path.length - 2] || last;
+    const speed = hypot(...sub(last.tip, prevTip.tip)) / max(.004, last.age - prevTip.age);
+    const a = intensity * (basic ? .77 : .92) * (.32 + .68 * sm(1.6, 9, speed));
+    const px = vfxPx(), tail = sweep ? .136 : basic ? .083 : .113;
+    const cutoff = basic && q.twice && time > .38 ? .367 : 0;
+    const upper = [], lower = [];
+    // Interpolate both ends at matching times. A bowed outer edge keeps the tip's
+    // velocity continuous between 30 Hz samples, even through a very fast lateral cut.
+    for (let i = 1; i < path.length; i++) {
+      const p = path[i - 1], b = path[i], d = b.age - p.age;
+      if (b.age < time - tail || d > .105) continue;
+      const prev = path[max(0, i - 2)], next = path[min(path.length - 1, i + 1)];
+      const n = min(6, Math.ceil(d * (lite ? 73 : 140)));
+      for (let j = 0; j < n; j++) {
+        const u = j / n, v = 1 - u, age = time - p.age - d * u;
+        if (age > tail || time - age < cutoff) continue;
+        const k = d * u * v, h = u * u * (1 + 2 * v);
+        const tip = add(lerp(p.tip, b.tip, h), sub(sc(sub(b.tip, prev.tip), k * v / (b.age - prev.age)),
+          sc(sub(next.tip, p.tip), k * u / (next.age - p.age))));
+        upper.push(tip);
+        lower.push(lerp(tip, lerp(p.grip, b.grip, u), (sweep ? .83 : .67) * pow(sin(PI * age / tail), .66)));
+      }
+    }
+    upper.push(last.tip); lower.push(last.tip);
+    if (upper.length > 2) {
+      sheet(lower, upper, coal, white, a * .79, VT.CORONA, 1, -time * 1.8, 1.25);
+      if (!lite) {
+        sheet(lower, upper, dusk, gold, a * .64, VT.ENERGY, 1, -time * 2.8, 2);
+        const wisp = upper.map((p, i) => lerp(p, lower[i], .14 + .054 * sin(i / (upper.length - 1) * 17 + time * 31)));
+        line(wisp, .023 * px, sun, a * .89);
+        line(lower, .026 * px, ice, a * .73);
+      }
+      line(upper, .132 * px, gold, .54 * a);
+      line(upper, .035 * px, white, a);
+    }
+    const v = sub(last.tip, last.grip);
+    vfxStreak(VX, ...last.tip, ...v, hypot(...v) * .81, .085 * px, sun, a, VT.GLOWS, 1);
+    flare(last.tip, basic ? .127 : .19, gold, a, -.26);
+  }
+
+  // Fragment positions are analytic. Dust lags the heavy chips and spreads along the ground.
+  function debris(origin, age, face, spread, power, count, seed, stone = false) {
+    const lite = vfxLite(), px = vfxPx();
+    for (let i = 0; i < (lite ? Math.ceil(count * .44) : count); i++) {
+      const j = seed + i * 7, k = dice(j), b = dice(j + 1), a = face + (2 * dice(j + 2) - 1) * spread;
+      const t = age - .075 * dice(j + 3), life = .22 + .48 * dice(j + 4);
+      if (t < 0 || t >= life) continue;
+      const f = 1 - t / life, rock = stone && i % 3 === 1, v = power * (.34 + k * 2.3);
+      const dist = v * t * (1 - .58 * t), dy = power * (.7 + b * 2.3), g = rock ? 11 : 7.8;
+      const x = origin[0] + sin(a) * dist, z = origin[2] + cos(a) * dist, y = origin[1] + t * (dy - g * t * .5);
+      if (y < .04) continue;
+      if (rock) {
+        const s = (.037 + .054 * b) * power;
+        vfxSprite(VX, x, y, z, s, s * .67, a + t * v * 3, [.72, .54, .4], min(1, f * 4), VT.ROCK, 0);
+        vfxFlat(VX, x, z, .04, s * 1.5, s, a, ink, .55 * f, VT.GLOW, 0);
+      } else {
+        const c = i % 5 ? (i % 2 ? sun : white) : ice;
+        const w = (.012 + .024 * b) * px * power;
+        vfxStreak(VX, x, y, z, sin(a) * v, dy - g * t, cos(a) * v, (.035 + k * (stone ? .143 : .21)) * f * power, w * (stone ? .77 : 1), c, min(1, 2.45 * f), VT.GLOWS, 1);
+        if (!lite && i % 3 === 0) vfxSprite(VX, x, y, z, w * 1.7, w * 1.7, a + t * 8, c, .9 * f, VT.STAR, 1);
+      }
+    }
+  }
+  function mist(p, t, size, angle, a) {
+    const k = bell(t, 0, .12, .22, .76) * a;
+    if (k < .01) return;
+    const s = size * (.6 + 1.3 * sqrt(t));
+    vfxSprite(VX, p[0], p[1] + t * .26, p[2], s, s * .64, angle + t * .42, soot, k * .69, VT.PUFF, 0, .08);
+    vfxSprite(VX, p[0], p[1] + t * .32, p[2], s, s * .61, angle - t * .4, gold, k * .24, VT.SMOKE, 1, .08);
+  }
+  // Cast marker on the ground. Its radius is the exact simulation radius.
+  // In the quarter-second anticipation, arcs of enamel fill towards four gilded points.
+  function seal(q, t, lite) {
+    if (t > .82) return;
+    const r = q.r, p = [q.cx, .052, q.cz], px = vfxPx();
+    const k = sm(-.05, .094, t) * (1 - sm(.256, .536, t)), along = sm(0, .25, t);
+    const fade = bell(t, .025, .19, .303, .81), a = q.face - PI / 2;
+    const base = (v, d) => [q.cx + r * d * cos(v), .055, q.cz + r * d * sin(v)];
+    floor(p, r * 1.14, r * 1.14, a, ink, fade * .96, VT.GLOW, 0);
+    floor(p, .72 * r, .72 * r, a, gold, fade * .177, VT.SUN);
+    floor(p, r * .538, r * .538, 0, sun, fade * (.34 - .19 * bell(t, .16, .244, .38, .5)), VT.FORD);
+    if (k < .004) return;
+    for (let i = 0; i < 4; i++) {
+      const th = i * PI / 2, s0 = th + .032, s1 = th + PI / 2 - .032;
+      const outline = curve(lite ? 9 : 18, s => base(s0 + (s1 - s0) * s, 1));
+      line(outline, .036 * px, sun, k * .72, VT.GLOWS, 1, true);
+      if (!lite) {
+        const growing = curve(16, s => base(s0 + (s1 - s0) * along * s, .936));
+        line(growing, .021 * px, ice, k * .66, VT.GLOWS, 1, true);
+        mark(growing[16], .096, white, k * .9, VT.STAR, th);
+        for (const sign of [-1, 1]) {
+          line([base(th, .79), base(th + sign * .047, .96), base(th, 1.076)], .043 * px, sun, k, VT.GLOWS, 1, true);
+        }
+      }
+    }
+  }
+
+  // The curve opens across the aimed circle. The outer tips lag behind its centre,
+  // breaking into fine filaments which carry on after the heavy part has evaporated.
+  function dawn(q, t, lite) {
+    if (t < .146 || t > .92) return;
+    const d = hypot(q.cx - q.x, q.cz - q.z), r = q.r, u = sat((t - .15) / .385);
+    const open = sm(.145, .292, t), leading = sm(.151, .26, t);
+    const dist = .56 + (d - .56) * leading + r * .82 * (1 - pow(1 - sat((t - .25) / .29), 2));
+    const opacity = bell(t, .15, .212, .303, .586), px = vfxPx(), n = lite ? 16 : 33;
+    const shape = (s, off = 0, drop = 0) => {
+      const v = -1 + 2 * s * open, f = 1 - v * v;
+      const across = v * r * (.66 + .33 * open) * (.76 + .33 * sm(.145, .42, t));
+      const depth = dist - r * (.52 + .19 * u) * v * v - off * f;
+      return [q.x + q.ux * depth + q.uz * across,
+        .525 + f * .126 - .23 * v - .32 * u + .096 * sin(v * 3 + u * 4) - drop * f,
+        q.z + q.uz * depth - q.ux * across];
+    };
+    if (opacity > 0) {
+      const outer = curve(n, s => shape(s)), inner = curve(n, s => shape(s, .44 + .23 * u, .18));
+      const lip = curve(n, s => shape(s, .12, .045));
+      const fringe = curve(n, s => {
+        const b = .17 * sin(s * 11 - u * 5) + .13 * sin(s * 31 + u * 5.7) + .087 * sin(s * 77 - u * 14);
+        return shape(s, .74 + .32 * u + b, .22 - .56 * b);
+      });
+      sheet(fringe, outer, ink, dusk, opacity * .96, VT.ENERGY, 0, -t * 2, 1.45);
+      sheet(fringe, outer, dusk, sun, opacity * .97, VT.CORONA, 1, -t * 1.7, 1.34);
+      sheet(inner, outer, coal, gold, opacity * .89, VT.ENERGY, 1, -t * .92, 2);
+      sheet(lip, outer, gold, white, opacity * .9, VT.SHAFT, 1, -t * 3, 1.25);
+      line(outer, .22 * px, gold, opacity * .42);
+      line(outer, .037 * px, white, opacity);
+      line(inner, .035 * px, ice, opacity * .65);
+      if (!lite) {
+        for (let j = 0; j < 9; j++) {
+          const a = dice(j + 11) * .68, w = .14 + .18 * dice(j + 42), lift = dice(j + 13);
+          const h = (j % 3 ? 1 : -1) * (.09 + lift * (.25 + .43 * u));
+          line(curve(12, s => shape(a + w * s, h * (1 + .24 * s), .095 * sin(s * PI + j) + h * .27)),
+            j % 2 ? .018 : .028, j % 3 ? sun : ice, .86 * opacity);
+        }
+        // Each fragment rides one point on the crest before drifting off.
+        for (let i = 0; i < 53; i++) {
+          const f = u - .61 * dice(i + 23);
+          if (f < 0 || f > .57) continue;
+          const j = dice(i * 12), h = dice(i * 12 + 4), m = f * (1.45 - f);
+          const b = shape(.07 + .86 * j, (dice(i * 12 + 3) - .35) * m * 2.6, -(h - .36) * m * 1.38);
+          const v = sub(b, shape(.085 + .86 * j, .1, -.065));
+          const brightness = opacity * bell(f, 0, .058, .14, .57);
+          vfxStreak(VX, ...b, ...v, .045 + h * .19, (.012 + .023 * h) * px, i % 6 ? sun : ice, brightness, VT.GLOWS, 1);
+          if (i % 4 === 0) mark(b, .06, white, brightness, VT.STAR, j + u * 5);
+        }
+        if (vfxFid().dist) {
+          vfxRb.begin(VD, VT.GLOWS, 0, 0);
+          for (let i = 0; i <= n; i++) vfxRb.pt(...outer[i], .23, white, opacity * .18 * sin(PI * i / n), i / n);
+          vfxRb.end();
+        }
+      }
+      flare(shape(.92), .26, sun, opacity, -.27);
+    }
+    const post = t - .25;
+    if (post < 0) return;
+    const aim = [q.cx, .056, q.cz], fall = 1 - sm(.05, .615, post);
+    floor(aim, r, r, q.face, gold, fall * .25);
+    // Clusters of sparks skim along the wave's outward tangents.
+    for (let j = 0; j < (lite ? 9 : 21); j++) {
+      const an = q.face + 1.67 * (2 * dice(j + 19) - 1), k = dice(j + 13);
+      const l = r * (.21 + (.5 + .28 * dice(j + 32)) * (1 - pow(1 - sat(post / .476), 2)));
+      const f = bell(post, .007 * (j % 5), .098, .13, .27 + .31 * k);
+      const x = q.cx + sin(an) * l, z = q.cz + cos(an) * l;
+      vfxStreak(VX, x, .074 + post * k * 1.42, z, sin(an), k * .19, cos(an), l * (.064 + .26 * k) * f, (.012 + .028 * k) * px, sun, .81 * f, VT.GLOWS, 1);
+      if (!lite && j % 3) mark([x, .09 + post * k, z], .063, white, f, VT.STAR, an);
+    }
+    if (!lite) debris([q.cx, .31, q.cz], post, q.face, PI, 1.02, 29, 53);
+  }
+
+  // The shield's boss and two rim axes come from its skin matrix. Use that plane
+  // for the luminous inlay so it foreshortens with the face instead of the camera.
+  function crest(q, t, lite) {
+    if (!q.shield) return;
+    const k = bell(t, .024, .158, .211, .435);
+    if (!k) return;
+    const { face, heel, rim } = q.shield, v = sub(heel, face), h = sub(rim, face);
+    const a = sm(.007, .155, t), size = 1 + .22 * sm(.196, .33, t);
+    const ring = (s, r) => add(face, add(sc(v, size * r * cos(s)), sc(h, size * r * sin(s))));
+    for (const sign of [-1, 1]) {
+      const path = curve(lite ? 8 : 20, s => ring(PI * (1 + sign * s * a), 1.07));
+      line(path, .093, gold, k * .46); line(path, .028, white, k * .94);
+      if (!lite) line(curve(15, s => ring(PI * (1 + sign * s * a), .86)), .016, sun, k * .85);
+    }
+    // The heraldry follows the shield in perspective, even edge-on.
+    if (!lite && VX.room(4, 6)) {
+      const j = VX.nv;
+      for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+        const p = add(face, add(sc(h, .9 * x), sc(v, .82 * y)));
+        VX.vert(...p, (x + 1) / 2, (y + 1) / 2, ...white, k * .76, VT.FORD, 1, 0);
+      }
+      VX.tri2(j, j + 1, j + 2, j + 3);
+    }
+    mark(face, .34, sun, .2 * k);
+    flare(heel, .22, gold, k * .81, .09);
+  }
+  // All pieces are authored in the ground plane, in the shield's local frame.
+  // The same elevation field drives the dark underside, lifted turf, sunlit
+  // bevel and contact shadow. Give each chunk a different footprint and tilt.
+  function breakBed(q) {
+    const bed = [];
+    for (let i = 0; i < 33; i++) {
+      const seed = 179 + i * 27, noise = j => dice(seed + j);
+      const large = i < 9, lip = i < 4, k = noise(0);
+      const a = lip ? (i - 1.5 + .46 * noise(1)) * .392 : (2 * noise(1) - 1) * .69;
+      const d = lip ? .103 + k * .173 : large ? .29 + .397 * noise(4) : .065 + noise(4) * .784;
+      const w = (large ? .107 + .075 * noise(2) : .021 + .073 * noise(2)) * Math.min(1.15, q.r / 3);
+      const shape = [], count = large ? 6 : 5;
+      for (let j = 0; j < count; j++) {
+        const an = (j + .39 * noise(9 + j)) * 2 * PI / count;
+        const radius = .57 + noise(15 + j) * .64;
+        shape.push([radius * cos(an), radius * sin(an), .55 + .58 * noise(21 + j)]);
+      }
+      bed.push({ a, d, w, shape, large, skew: .42 + noise(3) * .62,
+        yaw: noise(5) * 2 * PI, edge: .72 + .46 * noise(6), tint: .79 + noise(25) * .39,
+        fly: (large ? .21 : .51) + noise(7) * (large ? .42 : .76), axis: noise(8) * 2 - 1 });
+    }
+    return bed;
+  }
+  function clod(b, loc, age, wind, fade) {
+    if (age < 0 || fade < .01) return;
+    const { w, shape, large } = b, n = shape.length;
+    const rise = sm(0, .053, age), settle = sm(.19, .46, age);
+    const flight = sat(age / (.193 + .255 * b.fly)), roll = (1 - (1 - flight) ** 2);
+    const kick = 4 * flight * (1 - flight), bounced = sin(PI * sat((age - .193 - .255 * b.fly) / .121));
+    const slide = b.fly * (.41 * roll + .068 * settle), angle = b.yaw + b.axis * roll * (large ? .36 : 2.18);
+    const rot = wind + .37 * b.axis, cx = loc[0] + sin(rot) * slide, cz = loc[2] + cos(rot) * slide;
+    const a = fade * rise, size = w * (.78 + .22 * rise) * (.36 + .64 * fade);
+    const hh = size * (.374 + .14 * b.edge), flightY = b.fly * b.fly * (.39 * kick + .052 * bounced);
+    const y = .044 + flightY + hh * (.48 + .42 * kick - .83 * settle - .89 * (1 - fade));
+    const co = cos(angle), si = sin(angle);
+    const pitch = b.axis * (.67 * rise + (large ? .35 : 2.4) * roll) - .52 * b.axis * settle;
+    const cp = cos(pitch), sp = sin(pitch);
+    const hot = (.21 + .57 * b.edge) * (1 - sm(.026, .279, age));
+    const shadow = [cx + .14 * flightY, .045, cz + .11 * flightY];
+    floor(shadow, 1.73 * size, 1.31 * size, angle, [.043, .033, .029], a * .91 / (1 + flightY * 5), VT.GLOW, 0);
+    if (!VX.room(n * 10 + 1, n * 15)) return;
+    const ring = shape.map(([u, v, z]) => {
+      const point = (f, ht) => {
+        const px = size * f * u, pz = size * f * v * b.skew, top = ht * hh * z;
+        const rz = pz * cp - top * sp;
+        return [cx + co * px - si * rz, max(.036, y + top * cp + pz * sp), cz + si * px + co * rz];
+      };
+      return { bottom: point(.4 + .35 * z, -1.22), edge: point(1, .16), top: point(.29 + .45 * z, .82), u, v };
+    });
+    // Flat-shaded walls below a chipped bevel. The underside catches the
+    // amber wave for a few frames. The top keeps its own cooler skylight.
+    const vertex = (p, u, v, c) => VX.vert(...p, .5 + .31 * u, .5 + .31 * v, ...c, a, VT.FORD_SOIL, 0, 0);
+    for (let j = 0; j < n; j++) {
+      const l = ring[j], r = ring[(j + 1) % n];
+      const dx = r.edge[0] - l.edge[0], dz = r.edge[2] - l.edge[2];
+      const sunlit = sat((dx - dz) / (Math.hypot(dx, dz) * 1.42 + .0001));
+      const back = max(0, -(sin(wind) * dz - cos(wind) * dx) / (Math.hypot(dx, dz) + .001));
+      const f = b.tint * (.63 + .53 * sunlit), glow = hot * (.58 + .42 * back);
+      const wall = [.268 * f + .742 * glow, .205 * f + .306 * glow, .158 * f + .049 * glow];
+      const rim = [.52 * f + .93 * glow, .457 * f + .577 * glow, .371 * f + .12 * glow];
+      const dark = [.104 + .469 * glow, .071 + .196 * glow, .047 + .026 * glow];
+      const k = vertex(l.bottom, -1, 1, dark);
+      vertex(r.bottom, 1, .85, dark);
+      vertex(r.edge, 1, -.94, wall);
+      vertex(l.edge, -.85, -1, wall);
+      VX.tri2(k, k + 1, k + 2, k + 3);
+      const m = vertex(l.edge, l.u, l.v, wall);
+      vertex(r.edge, r.u, r.v, wall);
+      vertex(r.top, r.u * .8, r.v * .8, rim);
+      vertex(l.top, l.u * .8, l.v * .8, rim);
+      VX.tri2(m, m + 1, m + 2, m + 3);
+    }
+    const key = (.64 + .37 * cp) * b.tint, col = [.423 * key + .28 * hot, .37 * key + .143 * hot, .292 * key + .067 * hot];
+    const c = vertex([cx, max(.036, y + hh * cp), cz], 0, 0, col);
+    for (const r of ring) vertex(r.top, r.u, r.v, sc(col, .98 + .24 * r.v));
+    for (let i = 0; i < n; i++) {
+      VX.i[VX.ni++] = c; VX.i[VX.ni++] = c + 1 + i; VX.i[VX.ni++] = c + 1 + (i + 1) % n;
+    }
+  }
+  function silt(p, t, size, spin, dir, gain) {
+    if (t <= 0 || t > .79) return;
+    const a = gain * bell(t, 0, .08, .14, .705), k = sqrt(t);
+    const d = .57 * size * k, x = p[0] + sin(dir) * d, z = p[2] + cos(dir) * d;
+    const y = .052 + size * .48 * k, r = size * (.46 + 1.44 * k);
+    const glow = 1 - sm(.03, .294, t);
+    const col = [.587 + .345 * glow, .495 + .145 * glow, .392 + .022 * glow];
+    vfxSprite(VX, x, y, z, r, .76 * r, spin + k * .82, col, a, VT.FORD_DUST, 0, .056);
+    vfxSprite(VX, x, y + .19 * r, z, r * 1.13, .79 * r, spin - k, sun, .19 * a * glow, VT.FORD_DUST, 1, .082);
+  }
+  // Chips thrown from the travelling pressure front curl away from the
+  // larger blocks. Fade them on landing, with a final glint as they turn.
+  function scree(p, s, dir, seed) {
+    for (let j = 0; j < 7; j++) {
+      const i = seed + 11 * j, f = dice(i), t = s - .068 * f;
+      if (t < 0 || t > .48) continue;
+      const speed = 1.37 + 2.1 * dice(i + 2), up = .64 + 2.21 * dice(i + 3);
+      const y = .057 + t * (up - 6.9 * t);
+      if (y < .044) continue;
+      const phi = dir + 1.93 * (dice(i + 6) - .5), d = speed * t * (1 - .94 * t);
+      const x = p[0] + sin(phi) * d, z = p[2] + cos(phi) * d;
+      const k = (.013 + .029 * f) * (1 - t), a = sm(.04, .108, y);
+      const ang = f * 5 + t * (9 + 8 * f), lit = pow(abs(cos(ang)), 14);
+      vfxSprite(VX, x, y, z, k * 1.34, k * .84, ang, [.92, .75, .54], a, VT.ROCK, 0);
+      if (lit > .1) mark([x, y, z], k * 1.48, sun, a * lit * .82);
+    }
+  }
+  function fault(q, age, lite) {
+    if (age < 0) return;
+    const half = PI * 40 / 180, face = q.face, r = q.r, px = vfxPx();
+    const heel = q.ground || [q.cx + q.ux * .57, .058, q.cz + q.uz * .57];
+    const x = heel[0], z = heel[2], b = [x, .058, z];
+    // The front begins at the actual point of contact and opens out into
+    // the attack cone. Invert its travel curve so every piece starts to
+    // lift when the wave reaches it, even when frames are skipped.
+    const at = (a, d, y) => [x + d * (q.cx + r * sin(face + a) - x), y, z + d * (q.cz + r * cos(face + a) - z)];
+    const arrival = d => .342 * (1 - pow(1 - sat(d), .48));
+    const advance = 1 - pow(1 - sat(age / .342), 1 / .48);
+    const fall = 1 - sm(.46, 1.06, age);
+    const energy = 1 - sm(.12, .44, age);
+    if (!q.bed) q.bed = breakBed(q);
+    floor(b, .67, .54, face, soot, fall * .64, VT.DIRT, 0);
+    // Irregular bed of displaced earth. No bright outline remains on the grass.
+    for (let i = 0; i < (lite ? 7 : 15); i++) {
+      const d = .054 + .74 * dice(5 * i + 8), a = (2 * dice(7 * i) - 1) * .56;
+      const t = age - arrival(d);
+      if (t < 0) continue;
+      const p = at(a, d, .043), k = sm(0, .059, t) * fall, size = .22 + .29 * dice(i + 24);
+      floor(p, size * 1.46, size * .81, 1.57 - face - a, [.22, .159, .108], .56 * k, VT.DIRT, 0);
+      if (t < .255) floor(p, size * 1.31, size * .73, 1.57 - face - a, sun, k * .254 * (1 - sm(.015, .255, t)));
+    }
+    for (let i = 0; i < (lite ? 12 : q.bed.length); i++) {
+      const piece = q.bed[i], t = age - arrival(piece.d);
+      clod(piece, at(piece.a, piece.d, 0), t, face + piece.a, fall);
+    }
+    if (age < .236) {
+      const f = 1 - sm(.015, .236, age), strike = [x, .123, z];
+      flare(strike, .52, sun, .86 * f, -.14);
+      mark(strike, .43 + age * 1.86, gold, .75 * f, VT.BURST + Math.min(7, Math.floor(age * 39)));
+      line(curve(8, u => [x, .054 + u * .62, z]), .21, gold, .55 * f, VT.SHAFT);
+    }
+    if (energy > .002 && advance > .001) {
+      const n = lite ? 18 : 50, t = advance;
+      const point = (s, radial, y) => {
+        const theta = half * (s * 2 - 1);
+        const swell = (sin(s * 12 - age * 6) + .61 * cos(s * 32 + age * 11) + .21 * sin(s * 69)) * t;
+        return at(theta, max(0, t * (1 - radial) + .007 * swell), .066 + y * (1 + .35 * swell) * sin(PI * s));
+      };
+      const lip = curve(n, s => point(s, 0, .049));
+      const roll = curve(n, s => point(s, .127 + .064 * cos(s * 14), .26 + .082 * sin(29 * s + 14 * age)));
+      const skirt = curve(n, s => point(s, .32, .064));
+      sheet(skirt, roll, ink, soot, energy * .77, VT.ENERGY, 0, -age, 2);
+      sheet(roll, lip, coal, sun, energy * .93, VT.CORONA, 1, age * .7, 2.5);
+      sheet(skirt, lip, coal, gold, energy * .47, VT.ENERGY, 1, -age * 2.6, 1.42);
+      line(lip, .206 * px, gold, energy * .56, VT.ENERGY);
+      line(lip, .033 * px, white, energy * .82);
+      if (!lite) {
+        // White caps appear briefly and break away from the dusty curtain.
+        for (let i = 0; i < 9; i++) {
+          const g = dice(i + 52), u = .82 * dice(i + 32), f = energy * (.58 + .42 * cos(age * 25 + i));
+          const span = curve(10, s => point(u + s * (.112 + .082 * g), .084 - .055 * s, .23 * sin(PI * s) + .115 * g));
+          line(span, .037 * px, i % 4 ? sun : ice, f);
+        }
+        if (vfxFid().dist) {
+          vfxRb.begin(VD, VT.GLOWS, 0, 0);
+          for (let j = 0; j <= n; j++) vfxRb.pt(...lip[j], .34, white, .22 * energy * sin(PI * j / n), j / n);
+          vfxRb.end();
+        }
+      }
+    }
+    for (let i = 0; i < (lite ? 6 : 19); i++) {
+      const a = half * (2 * dice(10 * i + 7) - 1), d = .11 + .79 * dice(10 * i + 13);
+      const t = age - arrival(d);
+      if (t <= 0) continue;
+      const p = at(a, d, .049), dir = face + a, k = dice(10 * i + 17);
+      silt(p, t, .293 + .285 * k, i * 2.18, dir, lite ? .85 : .54);
+      if (!lite && i % 2) scree(p, t, dir, 613 + i * 81);
+      if (!(i % 3)) debris(p, t, dir, 1.21, .73 + .39 * k, 8, 193 + i * 23, true);
+    }
+    silt(b, age, .49, -1.3, face, .42);
+    debris(b, age, face, 1.47, 1.25, 24, 36, true);
+  }
+  // Follow the skinned body's curved route. Two twisting pinstripes separate at
+  // speed, then rejoin and die away. The return leaves a cooler, quieter trace.
+  function wake(q, t, lite, back) {
+    const basic = q.kind === 'strike', duration = back ? q.life - q.recall : basic ? .26 : .18;
+    const s = t - (back ? q.recall : 0), a = bell(s, 0, .09, duration, duration + .26);
+    if (a <= .004 || (basic && (back || lite))) return;
+    const l = hypot(q.ex - q.x, q.ez - q.z);
+    if (!back && l < .12) return;
+    if (!back) {
+      const land = s - duration + .026;
+      const f = sat(l);
+      if (f > .22 && land >= 0) {
+        mist([q.ex, .055, q.ez], land, .47 * f, q.face, basic ? .44 : .66);
+        if (!lite) debris([q.ex, .06, q.ez], land, q.face + PI, 1.12, .7 * f, 9, q.k * 19, true);
+      }
+    }
+    const n = lite ? 7 : 18, u = sat(s / duration), start = sat((s - .31) / duration);
+    const points = curve(n, i => {
+      const k = start + (u - start) * i, p = AU_FORD.position(q.owner, q, (back ? q.recall : 0) + k * duration);
+      return [p.x, .21 + .27 * sin(PI * k), p.z];
+    });
+    const side = sign => points.map((p, i) => {
+      const k = i / n, r = sign * sin(PI * k) * (.13 + .08 * sin(9 * k + q.k)), f = 4 * k + t * 4;
+      return [p[0] + r * cos(f) * q.uz, p[1] + r * sin(f), p[2] - r * cos(f) * q.ux];
+    });
+    const left = side(1), right = side(-1);
+    const e = a * (basic ? .48 : back ? .56 : .92);
+    sheet(left, right, dusk, back ? ice : sun, e * .72, VT.ENERGY, 1, -t, 1.7);
+    if (!basic && !lite) {
+      // A low wake stays on the road while the shoulder trace rolls off into sparks.
+      const wing = points.map((p, i) => {
+        const v = i / n, cross = (q.k % 2 ? -1 : 1) * .29 * sin(PI * v);
+        return [p[0] + q.uz * cross, p[1] + (.18 + .56 * v) * sin(PI * v), p[2] - q.ux * cross];
+      });
+      sheet(left, wing, dusk, back ? ice : gold, e * .61, VT.CORONA, 1, -t * 2, .92);
+      line(wing, .029, back ? sun : ice, e * .88);
+      for (let i = 2; i < n; i += 2) {
+        const h = dice(q.k * 25 + i), p = wing[i];
+        mark([p[0] + .19 * (h - .5), p[1] + .68 * s * h, p[2] + .14 * h], .027 + .032 * h, sun, e, VT.STAR, t * 3 + i);
+      }
+    }
+    line(points, .16, back ? ice : gold, e * .41);
+    line(left, .032 * vfxPx(), back ? ice : white, e);
+    if (!lite) line(right, .021 * vfxPx(), back ? sun : ice, e);
+  }
+  function bloom(q, t, lite) {
+    const { p, sign, heavy, basic } = q, f = 1 - sm(.018, .205, t);
+    const size = basic ? .61 : heavy ? 1.24 : .94, a = q.face;
+    if (f > 0) {
+      flare(p, .45 * size, gold, f, sign * .59);
+      if (!lite) {
+        const progress = sat(t / .194);
+        mark(p, size * (.41 + .51 * progress), gold, .75 * f, VT.BURST + Math.floor(progress * (VT.BURST_N - .001)), sign * .72);
+      }
+      // A cross of light falls across the actual struck foe. Its two cuts have
+      // different rates, so the finishing stroke survives the impact flash.
+      for (let i = 0; i < (heavy ? 2 : 1); i++) {
+        const k = (i ? -sign : sign), u = sm(.028 * i, .085 + .028 * i, t);
+        const l = size * (.36 + .35 * u) * (i ? .73 : 1);
+        const path = curve(10, v => {
+          const w = v * 2 - 1;
+          return [p[0] + l * (cos(a) * w * k + .21 * sin(a) * (1 - w * w)),
+            max(.035, p[1] + l * w * .84), p[2] + l * (-sin(a) * w * k + .21 * cos(a) * (1 - w * w))];
+        });
+        line(path, .157 * size, i ? ice : gold, .77 * f);
+        line(path, .04 * vfxPx(), white, f);
+      }
+    }
+    if (!basic || !lite) debris(p, t, a + .53 * sign, 1.81, size, basic ? 10 : heavy ? 30 : 18, q.seed);
+    if (!basic) {
+      const e = 1 - sm(.044, .49, t);
+      floor([p[0], .052, p[2]], .77 * size, .47 * size, PI / 2 - a, sun, .36 * e);
+      if (heavy) {
+        const lift = bell(t, .005, .087, .134, .44);
+        if (lift > .002) {
+          const h = .34 + 1.53 * (1 - pow(1 - sat(t / .324), 2));
+          for (const side of [-1, 1]) {
+            const arc = (u, w) => {
+              const k = side * (.015 + (.51 + w) * sin(PI * u * .93)), b = .36 * cos(u * PI * 1.53 + .17);
+              return [p[0] + k * cos(a) + b * sin(a), .066 + h * u, p[2] - k * sin(a) + b * cos(a)];
+            };
+            const top = curve(lite ? 8 : 18, s => arc(s, .12)), inner = curve(lite ? 8 : 18, s => arc(s, -.11));
+            sheet(inner, top, dusk, sun, lift * .91, VT.CORONA, 1, -t * 3.1, 1.16);
+            line(top, .031, white, lift);
+          }
+          mark([p[0], h, p[2]], .18, white, lift, VT.STAR, -.17);
+        }
+        mist([p[0], .09, p[2]], t, .47, 0, .85);
+        const h = 1.38 * sm(0, .16, t);
+        for (let i = -1; i <= 1; i++) {
+          const x = p[0] + i * cos(a) * .19, z = p[2] - i * sin(a) * .19;
+          const y = h * (i ? .65 : 1);
+          vfxStreak(VX, x, y, z, 0, 1, 0, y, i ? .13 : .26, i ? sun : white, e * .66, VT.SHAFT, 1);
+        }
+      }
+    }
+  }
+  SFX_DRAW.auFordMove = o => {
+    const q = o.move, t = G.time - q.at, lite = vfxLite();
+    if (t < 0 || !q.fx || q.owner.wrecked || !G.towers.includes(q.owner)) return;
+    const cancel = q.owner.ab && q.owner.ab.windLast;
+    if (cancel && cancel.at >= q.at && cancel.id === q.id && q.owner.ab.lastAt !== q.at) return;
+    if (q.kind === 'slam') { crest(q, t, lite); if (q.hit != null) fault(q, G.time - q.hit, lite); }
+    else if (q.kind === 'sweep') { seal(q, t, lite); edge(q, t, bell(t, .067, .165, .273, .411), lite); dawn(q, t, lite); }
+    else {
+      const strike = q.kind === 'strike', k = strike ? bell(t, .132, .216, .297, .414) : bell(t, .035, .132, .22, .36);
+      edge(q, t, max(k, q.twice ? bell(t, .38, .43, .489, .588) : 0), lite);
+      wake(q, t, lite, false);
+      if (q.last || q.returning) wake(q, t, lite, true);
+    }
+  };
+  SFX_DRAW.auFordHit = o => bloom(o, G.time - o.at, vfxLite());
+  return { on, observe,
+    judgement(x, z, r, f, fresh) {
+      if (!on() || !VX.room(4, 6)) return false;
+      const radius = r * (.879 + .118 * fresh * fresh);
+      vfxFlat(VX, x, z, .047, radius, radius, .145 * fresh, [1, .86, .72],
+        .193 + .133 * f + .218 * fresh, VT.FORD_MARK, .6);
+      return true;
+    },
+    move(t, q) {
+      q.owner = t; q.path = [];
+      sfxAdd({ k: 'auFordMove', move: q, life: q.kind === 'slam' ? 1.32 : 1.04 });
+    },
+    impact(q, o, secondary) {
+      if (!on()) return;
+      const basic = q.kind === 'strike', heavy = !basic && q.last, p = [o.x + (o.kbx || 0), hitH(o) + (basic ? .16 : .24), o.y + (o.kbz || 0)];
+      sfxAdd({ k: 'auFordHit', p, at: G.time, life: heavy ? .78 : .61, face: q.face,
+        sign: q.k % 2 || secondary ? -1 : 1, seed: q.k * 41 + (secondary ? 16 : 0), basic, heavy });
+      if (!basic) flashLight(p[0], p[2], p[1], [.95, .46, .095], heavy ? 1.95 : 1.27, .17);
+    },
+    dawnHit(p, r) { if (on()) flashLight(p.x, p.y, .49, [.85, .4, .073], r * 1.18, .185); },
+    breakGround(q) {
+      if (!on()) return;
+      q.hit = G.time;
+      flashLight(q.cx + q.ux * .77, q.cz + q.uz * .77, .26, [1, .61, .22], 1.41, .162);
+    }
+  };
+})();
 
 /* The Astrologer, sculpted (behind the Sculpted units switch, unitmodels.js): the owner's silver-haired star mage in violet
    robes (model_unit_astrologer.js: assets/unit-art/astrologer/scripts/rig.py, tools/make_gunman.py) drawn as the Conclave's
@@ -145922,7 +147145,12 @@ function brCrumble(x, z, h, r) {
   sdShot('spore', x, h * .6, z, r * 3 + .3, .6, { vy: .2, grow: .6, p0: .8, a: .8, col: BRW_COL.ash }, 'briarfield', 'crumble');
 }
 
-if (typeof SD_FRAMES !== 'undefined') SD_FRAMES.push(now => { brThickets(now); brMoths(now); brWithers(now); brRooted(now); });
+const brBloomOn = () => typeof BRIAR_BLOOM !== 'undefined' && BRIAR_BLOOM.on && brwOn();
+if (typeof SD_FRAMES !== 'undefined') SD_FRAMES.push(now => {
+  if (brBloomOn()) BRIAR_BLOOM.frame(now);
+  else { brThickets(now); brMoths(now); brWithers(now); }
+  brRooted(now);   // other units in the Grove still use the shared root mesh
+});
 
 /* ---- the older drawing stepped aside (it comes back with SD.off, or where the toolkit is not up) ---- */
 // a rooted foe: its roots in place of the discs and flat spikes
@@ -145946,7 +147174,15 @@ if (typeof rootStrike === 'function') {
   const _rs = rootStrike;
   rootStrike = function (t, st, tg) {
     const wide = !!(st && st.caps && st.caps.overgrow && (t.shots + 1) % 2 === 0), x = tg.x, z = tg.y;
-    const r = brHush(() => _rs.apply(this, arguments));
+    // A plain strike can be previewed separately from a Deep Roots hold.
+    // Only the Element Lab's own stand-in gets the optional talent.
+    let inputs = arguments;
+    if (typeof ELEMLAB !== 'undefined' && ELEMLAB && ELEMLAB.t === t && ELEMLAB.spell === 'rootstrike'
+        && st && sdV('rootstrike', 'roots').deepRoots) {
+      inputs = Array.from(arguments);
+      inputs[1] = { ...st, caps: { ...st.caps, bwRoot: 1 } };
+    }
+    const r = brHush(() => _rs.apply(this, inputs));
     if (wide && brwOn()) brRoll(x, z, 1.2, BRW_COL.earth, 6, 'rootstrike', 'burst');   // Overgrowth: the earth heaves out to its real reach
     return r;
   };
@@ -145955,7 +147191,13 @@ if (typeof ABIL !== 'undefined' && ABIL.thicket && typeof ABIL.thicket.cast === 
   const _tc = ABIL.thicket.cast;
   ABIL.thicket.cast = function (t, st, c, ab) {
     const x = c.x, z = c.y, r = brHush(() => _tc.apply(this, arguments));
-    if (brwOn()) { const d = byT(ab.by.root, t); BRW.thickets.push({ x, z, r: ab.rr, at: G.time, dur: d, seed: R(TAU) }); brRoll(x, z, ab.rr, BRW_COL.earth, 5, 'thicket', 'burst'); }
+    if (brwOn() && r !== false) {
+      const d = byT(ab.by.root, t);
+      const q = { t, x, z, r: ab.rr, at: G.time, dur: d, seed: R(TAU) };
+      BRW.thickets.push(q);
+      if (brBloomOn()) BRIAR_BLOOM.thicket(q);
+      else brRoll(x, z, ab.rr, BRW_COL.earth, 5, 'thicket', 'burst');
+    }
     return r;
   };
 }
@@ -145973,7 +147215,9 @@ if (typeof GVC_FX !== 'undefined') {
     if (!brwOn()) return _wi.apply(this, arguments);
     BRW.withers.push({ c: o.c, t, at: G.time, T: o.T, A: brAnchor(t), seed: R(TAU) });
   };
-  GVC_FX.crumble = function (C, t, o) { if (!brwOn()) return _cr.apply(this, arguments); brCrumble(o.x, o.z, o.h, o.r); };
+  GVC_FX.crumble = function (C, t, o) { if (!brwOn()) return _cr.apply(this, arguments);
+    if (brBloomOn()) BRIAR_BLOOM.crumble(o, t);
+    else brCrumble(o.x, o.z, o.h, o.r); };
 }
 // every root of the Grove's sounds like roots, not like the Sand Burrower
 if (typeof AB_SFX !== 'undefined') AB_SFX.roots = 'rootrise';
@@ -145990,13 +147234,13 @@ if (typeof ELEM_FX_SPELLS !== 'undefined') {
     rootstrike: {
       // the roots round a held foe: how many, their height (x the foe's), how far out they stand (x its radius), how fast
       // they break out (s), clods thrown up
-      roots: { count: 5, h: .55, grip: .8, grow: .22, clods: 4 },
+      roots: { count: 5, h: .55, grip: .8, grow: .22, clods: 4, deepRoots: 1 },
       burst: {},
     },
     thicket: {
       // the brambles: how many, how many of them ring its edge, their height, how long the break-out takes to reach the
       // edge (s), how fast each grows (s)
-      brambles: { count: 13, rim: 6, h: .6, spread: .22, grow: .25 },
+      brambles: { count: 13, rim: 6, h: .6, spread: .22, grow: .25, roseSize: 1, petalBlush: 1, unfurlRate: 1 },
       burst: {},
     },
     constrict: {
@@ -146014,18 +147258,2076 @@ if (typeof ELEM_FX_SPELLS !== 'undefined') {
       crumble: { leaves: 12, dust: 6, reach: 1.2 },
     },
   });
-  if (typeof EFX_INFO !== 'undefined') Object.assign(EFX_INFO, { grip: ['Stand out from it (x its radius)', .3, 1.6, .01], clods: ['Clods thrown up', 0, 12, 1], rim: ['Of them, round its edge', 0, 12, 1], wing: ['Wing length', .03, .4, .005], leaves: ['Leaves', 0, 24, 1], dust: ['Dust billows', 0, 12, 1] });
+  if (typeof EFX_INFO !== 'undefined') Object.assign(EFX_INFO, {
+    roseSize: ['Wild rose size (0 hides blooms)', 0, 1.4, .05],
+    petalBlush: ['Petal blush', 0, 1.7, .05],
+    unfurlRate: ['Petal opening speed', .4, 1.8, .05],
+    deepRoots: ['Lab preview with Deep Roots', 0, 1, 1], grip: ['Stand out from it (x its radius)', .3, 1.6, .01], clods: ['Clods thrown up', 0, 12, 1], rim: ['Of them, round its edge', 0, 12, 1], wing: ['Wing length', .03, .4, .005], leaves: ['Leaves', 0, 24, 1], dust: ['Dust billows', 0, 12, 1] });
   if (typeof EFX_LNAME_SEED !== 'undefined') Object.assign(EFX_LNAME_SEED, { roots: 'Roots round a held foe', brambles: 'Brambles (across its real radius)', moths: 'Moths (body and two wings)', veil: 'Veil of wing dust', stream: 'Leaves streaming from the staff', leaves: 'Dead leaves falling round it', crumble: 'The crumble (leaves and dust to its real reach)' });
   if (typeof EFX_LKIND_SEED !== 'undefined') Object.assign(EFX_LKIND_SEED, { roots: 'c', brambles: 'c', moths: 'c', veil: 'c', stream: 'c', leaves: 'c', crumble: 'c' });
   if (typeof ELEM_FX_ROWS !== 'undefined') ELEM_FX_ROWS.push(['briarwarden', 'Briarwardens']);
   if (typeof efxSync === 'function') efxSync();
 }
 
+/* Briarwarden material and geometry. The simulation tells us what landed and when.
+   All motion below is evaluated in world space on G.time. Solid forms use the same
+   geometry in the light and camera passes. Only pollen, fog and light use VX.
+   ?briarVideo=1 plays the archived films, ?briarVideo=0 the original plant kit. */
+const BRIAR_BLOOM = (() => {
+  const mode = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('briarVideo');
+  const stats = { instances: 0, triangles: 0, calls: 0, dropped: 0 };
+  const api = { on: mode !== '1' && mode !== '0', films: mode === '1', stats, frame, strike, thicket, crumble, slow, prime, finale, critical, impact, tint, caster, spread, rootburst, regalia };
+  const PI = Math.PI, tau = 2 * PI, { cos, sin, sqrt, abs, min, max, exp, floor, hypot } = Math;
+  const sat = v => min(1, max(0, v)), lerp = (x, y, u) => x + (y - x) * u;
+  const ss = (a, b, t) => { const v = sat((t - a) / (b - a)); return v * v * (3 - 2 * v); };
+  const frac = x => x - floor(x), rand = n => frac(sin(n * 11.724 + 1.23) * 42562.372);
+  const out = u => 1 - (1 - sat(u)) ** 3;
+  const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+  const mix = (a, b, u) => [lerp(a[0], b[0], u), lerp(a[1], b[1], u), lerp(a[2], b[2], u)];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const norm = a => mul(a, 1 / (hypot(a[0], a[1], a[2]) || 1));
+  const ZERO = [0, 0, 0], UP = [0, 1, 0], EAST = [1, 0, 0], SOUTH = [0, 0, 1];
+  const radial = (a, r, y) => [cos(a) * r, y, sin(a) * r];
+  const rgb = (r, g, b) => [r / 255, g / 255, b / 255];
+  const C = {
+    sap: rgb(110, 255, 100), light: rgb(224, 255, 146), mint: rgb(76, 246, 192),
+    jade: rgb(25, 172, 103), ivory: rgb(255, 246, 182),
+    honey: rgb(255, 180, 62), rust: rgb(255, 97, 25),
+    dirt: rgb(134, 95, 54), ash: rgb(138, 104, 73), soot: rgb(54, 36, 39)
+  };
+  const MAT = { bark: 0, thorn: 1, leaf: 2, fore: 3, hind: 4, body: 5, chip: 6, bud: 7, loose: 8, soil: 9, petal: 10, calyx: 12, sepal: 13, filament: 14, pollen: 15 };
+  const VF = 14, IF = 20;
+  // A mesh is made once per form, never once per cast. Each vertex also has a
+  // growth joint and a birth distance. The tip can advance along the centre
+  // line without scaling or sliding the portion that has already emerged.
+  function form() {
+    const v = [], ix = [], surfaces = [];
+    function point(P, N, A, u, t, m, birth, detail) {
+      const i = v.length / VF;
+      v.push(...P, ...N, ...A, u, t, m, birth, detail);
+      return i;
+    }
+    function grid(n, k, fn) {
+      const base = v.length / VF;
+      for (let i = 0; i <= n; i++) for (let j = 0; j <= k; j++) fn(i / n, j / k, i, j);
+      surfaces.push({ base, n, k, mat: v[base * VF + 11], seed: v[base * VF + 13] });
+    }
+    // Index the same vertex data at three densities. Coarser grids keep
+    // endpoints, the leaf midrib and both sides of the UV seam. They switch
+    // without a new mesh, texture, shader variant or per-frame geometry work.
+    function index({ base, n, k, mat, seed }, quality) {
+      let rows = n, cols = k;
+      if (quality < 2) {
+        if (mat === MAT.petal) {
+          rows = quality ? 6 : 4; cols = quality ? 10 : 6;
+        } else if (mat === MAT.leaf) {
+          rows = quality ? 12 : 8; cols = quality ? 4 : 2;
+        } else if (mat === MAT.sepal) {
+          rows = quality ? 4 : 3; cols = 2;
+        } else if (mat === MAT.pollen || (mat === MAT.filament && k === 3)) {
+          // Drop a complete stamen and its filament together.
+          if (seed % (quality ? 2 : 3)) return;
+          rows = mat === MAT.pollen ? 3 : 2;
+          cols = min(k, quality ? 4 : 3);
+        } else if (mat === MAT.bark || mat === MAT.thorn || mat === MAT.calyx) {
+          rows = Math.ceil(n * (quality ? .86 : .66));
+          cols = max(4, Math.ceil(k * (quality ? .81 : .59)));
+        }
+      }
+      for (let i = 1; i <= rows; i++) {
+        const from = base + Math.round((i - 1) * n / rows) * (k + 1);
+        const to = base + Math.round(i * n / rows) * (k + 1);
+        for (let j = 1, a = 0; j <= cols; j++) {
+          const b = Math.round(j * k / cols);
+          ix.push(from + a, to + a, to + b, from + a, to + b, from + b);
+          a = b;
+        }
+      }
+    }
+    function finish() {
+      const ranges = [];
+      const lod = surfaces.some(q => q.mat === MAT.bark);
+      for (let quality = 2; quality >= 0; quality--) {
+        if (!lod && quality < 2) { ranges[quality] = ranges[2]; continue; }
+        const first = ix.length;
+        for (const surface of surfaces) index(surface, quality);
+        ranges[quality] = { offset: first * 2, count: ix.length - first };
+      }
+      return { vertices: new Float32Array(v), indices: new Uint16Array(ix), ranges };
+    }
+    // Parallel-transport the cross-section through each turn. This keeps
+    // longitudinal fluting continuous even on a branch curling back on itself.
+    function tube(path, radius, n, sides, mat, seed, joint = null, born = 0, span = 1) {
+      // Put extra rings on a tight bend. Uniform sampling otherwise turns
+      // by as much as 34 degrees in one step just below the rose.
+      let knots;
+      if (mat === MAT.bark && n >= 23) {
+        const ticks = 3 * n;
+        const cost = [0];
+        let P = path(0), prior;
+        for (let i = 1; i <= ticks; i++) {
+          const Q = path(i / ticks), T = norm(sub(Q, P));
+          const turn = prior ? hypot(...sub(T, prior)) : 0;
+          cost.push(cost[i - 1] + 1 + 12 * turn);
+          prior = T; P = Q;
+        }
+        knots = [0];
+        for (let j = 1, i = 1; j < n; j++) {
+          const d = cost[ticks] * j / n;
+          while (cost[i] < d) i++;
+          knots.push((i - 1 + (d - cost[i - 1]) / (cost[i] - cost[i - 1])) / ticks);
+        }
+        knots.push(1);
+      }
+      let U, V, A, T, r, slope;
+      grid(n, sides, (t, u, i, j) => {
+        if (knots) t = knots[i];
+        if (!j) {
+          A = path(t);
+          const before = max(0, t - .004), after = min(1, t + .004);
+          const delta = sub(path(after), path(before));
+          T = norm(delta);
+          // The change in radius is measured along the centre line, so
+          // lighting at a bend is independent of the tessellation.
+          slope = (radius(before) - radius(after)) / max(.00001, hypot(...delta));
+          if (!U) U = abs(T[0]) > .85 ? SOUTH : EAST;
+          V = norm(cross(T, U)); U = cross(V, T);
+          r = radius(t);
+        }
+        const a = tau * u + seed + .58 * t + .18 * sin(t * 4 + seed);
+        const N = add(mul(U, cos(a)), V, sin(a));
+        const lobes = mat === MAT.bark ? 1 + .175 * cos(4 * a - 2.4 * t) + .117 * sin(3 * a + 8 * t + seed) + .044 * sin(9 * a + 31 * t + seed)
+          : mat === MAT.pollen ? 1 + .229 * cos(2 * a) - .081 * cos(4 * a) : 1;
+        const grad = mat === MAT.bark ? -.56 * sin(4 * a - 2.4 * t) + .29 * cos(3 * a + 8 * t + seed)
+          : mat === MAT.pollen ? -.458 * sin(2 * a) + .324 * sin(4 * a) : 0;
+        const no = add(add(N, T, slope), cross(N, T), grad);
+        point(add(A, N, r * lobes), norm(no), joint || A, u, t, mat, born + t * span, seed);
+      });
+    }
+    // A leaf is folded about a real midrib and twists towards the tip.
+    function blade(A, F, N, len, wide, birth, seed, material = MAT.leaf, n = 9) {
+      const Z = norm(F), X = norm(cross(N, Z)), Y = cross(Z, X);
+      const thornLeaf = material === MAT.leaf;
+      grid(thornLeaf ? 16 : n, thornLeaf ? 6 : 4, (t, u, i) => {
+        const s = 2 * u - 1, curl = sin(PI * t), twist = (seed % 1 - .5) * 1.3 * t;
+        const U = add(mul(X, cos(twist)), Y, sin(twist)), V = cross(Z, U);
+        let w = wide * (.012 + .988 * (sin(PI * t ** .78) ** .83)), ridge = 0;
+        if (thornLeaf) {
+          // Serrations lean toward the tip. Their blades join a recessed
+          // midrib and have a narrow, dark attachment to the stem.
+          const tooth = i % 2 ? 1 : 0;
+          w *= ss(.02, .26, t) * (.91 + .084 * tooth * abs(s) ** 3);
+          ridge = (.031 * sin(seed + 17 * t) * s * s + .017 * tooth * abs(s)) * w;
+        } else w *= i % 2 ? .89 : 1;
+        const p = add(add(add(A, Z, t * len + (thornLeaf && i % 2 ? .014 * len * s * s : 0)), U, w * s + .05 * len * curl * sin(seed)),
+                    V, len * .14 * curl + w * .26 * abs(s) - len * .1 * t * t + ridge);
+        const no = norm(add(add(V, U, -s * .48), Z, -.4 * cos(PI * t) + .2 * t + (thornLeaf ? .11 * cos(seed + 17 * t) * s * s : 0)));
+        point(p, no, A, s, t, material, birth + .045 * t, seed);
+      });
+    }
+    return { point, grid, tube, blade, finish };
+  }
+
+  // Start the whole basal cross-section below the terrain. As the cane
+  // tightens this keeps even the high side of the open tube in the soil.
+  function runnerPath(t) {
+    return [t * .98, -.075 - .038 * (1 - ss(0, .17, t)) + .22 * sin(t * PI) ** .77 + .7 * ss(.62, 1, t), .12 * sin(t * 6.2) + .24 * t * t];
+  }
+  function lashPath(t) {
+    return [1.16 + .18 * sin(t * 4) - .39 * t - .54 * t * t, -.16 - .158 * (1 - ss(0, .142, t)) + 1.32 * sin(1.78 * t) ** 1.27, .18 * sin(5 * t) + .32 * t];
+  }
+  function crownPath(t) {
+    const a = -.12 + t * 1.77 + .077 * sin(t * 6), r = .91 - .136 * sin(t * PI * 2.1 + .4) - .092 * cos(t * 9.2) + .027 * sin(t * 20);
+    return radial(a, r, -.12 - .056 * (1 - ss(0, .137, t)) + 1.03 * sin(t * 2.27) ** 1.16 + .115 * sin(t * 12) + .031 * sin(t * 24.4));
+  }
+  function gripPath(t) {
+    const r = 1.23 - .42 * ss(.02, .77, t) + .084 * sin(t * 14) + .037 * cos(t * 21);
+    return radial(t * 3.23 + .1 * sin(10 * t), r, -.155 - .173 * (1 - ss(0, .167, t)) + 1.04 * sin(t * 1.91) ** 1.3 + .055 * sin(13 * t) + .022 * sin(t * 23));
+  }
+  // A double whorl of dog-rose petals, with an alternating overlap. The fan
+  // is wider than the gap between petals. Its scalloped lip curves back on
+  // itself. Sample the two derivatives for a smooth normal along each fold.
+  // All parts share one branch joint and are drawn with the crown.
+  function bloom(g, A, born, seed) {
+    const foot = .061;
+    function surface(at, n, k, material, timing, id) {
+      g.grid(n, k, (v, u) => {
+        const s = u * 2 - 1;
+        const tang = sub(at(v, s + .002), at(v, s - .002));
+        const axis = sub(at(v + .002, s), at(v - .002, s));
+        g.point(at(v, s), norm(cross(tang, axis)), A, s, v, material, timing, id);
+      });
+    }
+    // Fluted green receptacle and the five recurving tips beneath the guard petals.
+    g.tube(t => [0, .074 * t, 0], t => .013 + .021 * ss(.09, .72, t) - .012 * ss(.76, 1, t), 7, 9, MAT.calyx, seed, A, born - .11, 0);
+    for (let i = 0; i < 5; i++) {
+      const a = tau * (i + .49) / 5;
+      surface((v, s) => {
+        const x = .014 + .073 * v, z = s * (.013 + .01 * sin(PI * v)) * (1 - .99 * v * v);
+        const y = .029 + .049 * v - .036 * v * v + .007 * sin(PI * v) + .007 * s * s * (1 - v);
+        return [x * cos(a) - z * sin(a), y, x * sin(a) + z * cos(a)];
+      }, 6, 4, MAT.sepal, born - .075, i);
+    }
+    for (let j = 0; j < 10; j++) {
+      const inside = j >= 5, id = j + seed * .071, drift = rand(id + 5) - .5;
+      const a = tau * (j + (inside ? .51 : 0)) / 5 + .093 * drift;
+      const radius = (inside ? .087 : .127) * (.966 + .108 * rand(id + .31));
+      const arch = (inside ? .81 : .355) + .116 * drift;
+      const shoulder = .786 + .068 * rand(id + 8);
+      surface((v, s) => {
+        const tip = ss(.61, 1, v), cup = sin(PI * v), edge = sin(1.185 * s);
+        const lobe = .017 * sin(10 * s + id) + .009 * sin(18 * s + id * .76) - .073 * exp(-58 * (s - .13 * drift) ** 2);
+        // Keep the radial derivative positive at the corners of the lip.
+        // A reversed corner makes the underside flash through the next petal.
+        const round = (.073 * s * s + .187 * s ** 6) * v * (.39 + .61 * v);
+        const r = radius * (.08 + .92 * v + .032 * cup + tip * lobe - round + .015 * drift * s);
+        const angle = a + shoulder * edge + (.058 + .041 * drift) * v * (1 - s * s);
+        // An open saucer on the outside, a steeper, ruffled cup at the core.
+        const arc = arch * (.43 * v + .57 * ss(.0, .862, v)) + (inside ? .04 : .124) * cup - .142 * tip;
+        const roll = (.129 * edge * edge + .167 * edge) * (.89 * v + .23 * cup);
+        const crimp = .019 * sin(9 * s + 2 * v + id) * v + .021 * sin(16 * s + id + v) * tip;
+        const y = foot + (inside ? .009 : 0) + radius * (arc + roll + crimp + .072 * drift * v);
+        return radial(angle, r, y);
+      }, 8, 20, MAT.petal, born, id);
+    }
+    // A recessed disk under a spiral of slender filaments. Each ends in
+    // its own pollen sac. Leave small dark gaps to keep the centre readable.
+    g.tube(t => [0, foot + .034 * t, 0], t => .025 * sin(PI * t) ** .59, 5, 9, MAT.filament, seed, A, born, 0);
+    for (let i = 0; i < 19; i++) {
+      const a = i * 2.399963, r = .034 * sqrt((i + .41) / 19);
+      const h = .104 + .017 * rand(i + seed) + .009 * (1 - i / 19);
+      const stalk = t => radial(a, r * (.36 + .32 * t + .32 * t * t), lerp(.076, h, t));
+      const tip = stalk(1), k = .0034 + .00203 * rand(i + 15);
+      g.tube(stalk, t => .00175 - .00055 * t, 3, 3, MAT.filament, i, A, born, 0);
+      g.tube(t => add(tip, radial(a, k * (t - .5), k * (2.6 * t - 1.3))), t => k * sin(PI * t) ** .65, 5, 8, MAT.pollen, i, A, born, 0);
+    }
+  }
+  function branch(kind) {
+    const g = form(), rim = kind === 'crown', bind = kind === 'grip', stab = kind === 'lash';
+    const seed = rim ? 4.4 : bind ? 2.3 : stab ? 3.7 : 1.6;
+    // The grip curls inward, the crown stitches the rim in overlapping arcs.
+    // Low runners between the radial roots and the rim share the same origin.
+    function path(t) {
+      if (rim) return crownPath(t);
+      if (bind) return gripPath(t);
+      return stab ? lashPath(t) : runnerPath(t);
+    }
+    const r0 = bind ? .177 : rim ? .088 : stab ? .172 : .061;
+    const radius = t => r0 * (.009 + .991 * (1 - t) ** .66) * (1 + .135 * sin(17 * t + .9) + .09 * cos(31 * t) + .053 * sin(53 * t));
+    g.tube(path, radius, rim ? 42 : bind ? 34 : 20, rim || bind ? 14 : 10, MAT.bark, seed);
+    // One interlaced secondary stem that splits from the main root and
+    // takes a different line to the tip. A small bud marks its fork.
+    if (rim || bind) {
+      const fork = t => {
+        const u = .09 + t * .82;
+        const angle = (rim ? 1.5 : 2.7) * u + PI * .44;
+        return add(path(u), radial(angle, r0 * 1.69 * sin(PI * t) * cos(t * 6), r0 * 2.25 * sin(t * 7) * sin(PI * t)));
+      };
+      g.tube(fork, t => r0 * .58 * (1 - t) ** .82, 25, 8, MAT.bark, seed + 3, null, .12, .84);
+      // Fine lateral rootlets turn back into the soil near the bulky foot.
+      for (let i = 0; i < 3; i++) {
+        const u = .114 + i * .071, A = path(u), dir = (rim ? 1.77 : 2.78) * u + (i % 2 ? -1 : 1) * .83;
+        const reach = (.67 + .66 * rand(i + seed)) * r0 * 2.7;
+        const tendril = t => add(A, radial(dir + sin(t * 4 + seed) * .43, reach * t * (i === 1 ? -1 : 1),
+                              .48 * r0 * sin(4 * t) - (A[1] + .12) * t ** 1.13));
+        g.tube(tendril, t => r0 * .39 * (1 - t) ** .87, 9, 6, MAT.bark, seed + i + .6, null, u + .01, .24);
+      }
+    }
+    if (bind) {
+      // A lateral shoot catches the shins at a shallower angle than the
+      // main stem, so it reads as a restraint even in the top-down view.
+      const A = path(.3);
+      const wrap = t => mix(A, radial(.96 - 2.65 * t, .94 + .078 * sin(11 * t), .4 + .14 * sin(t * 5 + .5)), ss(0, .32, t));
+      g.tube(wrap, t => .093 * (1 - t) ** .71, 23, 8, MAT.bark, seed + 11, null, .34, .6);
+      for (let l = 0; l < 3; l++) {
+        const t = .34 + .2 * l, B = wrap(t), a = .96 - 2.65 * t;
+        g.blade(B, radial(a - .55, 1, .33 + l * .27), UP, .32 + .14 * rand(l + 7), .118, .38 + .6 * t, seed + 8 + l);
+      }
+    }
+    if (rim) bloom(g, path(.642), .798, seed);
+    const count = rim ? 7 : bind ? 6 : stab ? 3 : 4;
+    for (let j = 0; j < count; j++) {
+      const u = .18 + .72 * (j + .18 * rand(seed + j)) / count, A = path(u);
+      const side = j % 2 ? -1 : 1, f = norm(sub(path(u + .01), path(u - .01)));
+      const a = (rim ? 1.77 : bind ? 3.23 : .3) * u + side * (.28 + .64 * rand(32 + j));
+      // Project away the component parallel to the cane. Each hook
+      // breaks through the bark before turning back toward the stem.
+      const axis = norm(radial(a, j % 4 === 1 ? -.79 : 1, .64 + rand(j + 5) * 1.24));
+      const R = norm(add(axis, f, -.93 * dot(axis, f)));
+      const k = r0 * (1.78 + 1.39 * rand(seed + 4 * j)) * (1.11 - u * .35) * (bind ? .85 : 1);
+      const tip = t => add(add(A, R, k * t), f, k * (.29 * t - .843 * t * t));
+      // Leave the node under the calyx free. A thorn here can otherwise
+      // pierce the stamens when a short stem and a large flower coincide.
+      if (!rim || abs(u - .642) > .066)
+        g.tube(tip, t => k * .208 * ss(-.056, .134, t) * (1 - t) ** 1.61, 10, 8, MAT.thorn, seed + j, A, u + .005, .08);
+      if (!stab && (j % 2 || rim && j === 2)) {
+        const s = seed + j * 1.72;
+        for (let l = 0; l < (j % 3 === 1 ? 3 : 2); l++) {
+          const fan = norm(add(radial(a + .46 + l * .83, side, .45 + .88 * rand(s + l)), f, .35));
+          const D = dot(fan, R) > .68 ? norm(add(add(fan, R, -.816), f, .339)) : fan;
+          const len = r0 * (1.96 + 1.97 * rand(s + l * 2)) * (1.09 - u * .23) * (bind ? .78 : 1);
+          g.blade(A, D, UP, len, len * (.19 + .12 * rand(s + 11 + l)), u + .05 + l * .018, s + l);
+        }
+        if (j === 1 && bind) {
+          const B = tip(.42);
+          g.tube(t => add(B, R, k * t * .33), t => k * .139 * (.12 + .88 * sin(t * PI)), 5, 6, MAT.bud, s, A, u + .105, .04);
+        }
+      }
+    }
+    // The crown terminates in an outward then inward hook, readable at game zoom.
+    if (!stab) {
+      const A = path(.79), B = path(.93), d = norm(sub(B, A)), len = r0 * 2.83;
+      g.tube(t => add(add(A, d, t * len), UP, t * t * len * .72), t => r0 * .42 * (1 - t) ** 1.28, 7, 7, MAT.thorn, seed, A, .86, .14);
+    }
+    return g.finish();
+  }
+
+  function luna() {
+    const g = form();
+    // A swept forewing and scalloped hindwing on each side. The long
+    // hindwing tails flex a fraction of a beat later in the vertex shader.
+    for (const side of [-1, 1]) {
+      for (const hind of [0, 1]) g.grid(12, 8, (u, v) => {
+        const span = hind ? .79 : 1, edge = sin(PI * v);
+        const x = span * u * (1 - (hind ? .18 : .077) * (1 - edge) + .041 * sin(15 * v) * u + .039 * (1 - 2 * v));
+        const tip = hind ? .8 * exp(-((v - .76) ** 2) / .012) * u ** 3 : 0;
+        const z = hind ? .07 - .13 * u + (.13 + .54 * sin(PI * u * .85)) * v + tip : -.11 - .53 * sin(u * 1.59) + (.22 + .61 * sin(PI * u * .8)) * v + .05 * u * u - .11 * (1 - v) * u;
+        const y = .09 * edge * u + .09 * sin(PI * u) - .1 * tip;
+        const n = norm([side * (.14 - .29 * cos(u * PI)), 1, .12 - .23 * cos(v * PI)]);
+        g.point([x * side, y, z], n, ZERO, u, v, hind ? MAT.hind : MAT.fore, 0, side);
+      });
+      g.tube(t => [side * (.02 + .27 * t), .045 + .17 * t, -.2 - .23 * t - .06 * sin(t * PI)], t => .022 * (1 - .69 * t), 5, 4, MAT.body, 1);
+    }
+    g.tube(t => [0, .002 + .032 * sin(t * PI), -.27 + .69 * t], t => (.02 + .073 * sin(t * PI) ** .45) * (1.36 - .96 * t), 9, 8, MAT.body, 0);
+    return g.finish();
+  }
+  function formFor(key) {
+    if (key === 'luna') return luna();
+    if (key === 'soil') {
+      const g = form();
+      g.grid(5, 5, (u, t) => g.point([2 * u - 1, 0, 2 * t - 1], UP, ZERO, 2 * u - 1, 2 * t - 1, MAT.soil, 0, 0));
+      return g.finish();
+    }
+    if (key === 'leaf' || key === 'chip') {
+      const g = form();
+      if (key === 'leaf') g.blade([0, 0, -.48], SOUTH, UP, 1, .295, 0, 2.82, MAT.loose, 13);
+      else g.tube(t => [sin(t * 5) * .11, t - .5, cos(t * 3) * .06], t => .41 * (sin(PI * t) ** .52), 4, 5, MAT.chip, 3.4);
+      return g.finish();
+    }
+    return branch(key);
+  }
+
+  // Per instance: three scaled basis vectors, origin, growth, energy,
+  // phase, senescence, and the seed and position of the sap pulse.
+  function vertex(shadow) { return `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aP;
+layout(location=1) in vec3 aN;
+layout(location=2) in vec3 aJoint;
+layout(location=3) in vec2 aUV;
+layout(location=4) in vec3 aTag;
+layout(location=5) in vec4 iX;
+layout(location=6) in vec4 iY;
+layout(location=7) in vec4 iZ;
+layout(location=8) in vec4 iO;
+layout(location=9) in vec4 iStyle;
+uniform mat4 uVP;
+uniform vec2 uRose;
+${BEND_GLSL}
+out vec3 vW, vN, vRest;
+out vec2 vUV;
+out vec4 vInk, vLife;
+flat out int vM;
+void main() {
+  int m=int(aTag.x+.5);
+  vec3 p=aP,n=aN;
+  float g=iX.w, t=iZ.w, age=iO.w;
+  if(m==8&&iStyle.w>.5)m=11;
+  bool flower=m==10||m>=12;
+  if(m<=2 || m==7 || flower){
+    float growth=smoothstep(0.,m==0?.112:.15,g-aTag.y);
+    if(flower){
+      // Work around the local axis of the bud. Keep the flower round even
+      // if its parent vine has a particularly short or tall instance basis.
+      float seed=iStyle.x, v=aUV.y, opening=iStyle.w;
+      if(m==10||m==13){
+        bool sepal=m==13;
+        float layer=step(5.,aTag.z);
+        float start=sepal?0.:.089+.216*layer+.078*sin(aTag.z*3.72+seed);
+        float open=smoothstep(start,start+(sepal?.54:.607),opening);
+        float folded=1.-open;
+        vec2 ray=normalize(p.xz);
+        float r=length(p.xz);
+        float budR=sepal?.018+.011*sin(3.14159*v)-.008*v:.012+.013*sin(3.14159*v)-.01*v;
+        float budY=sepal?.029+.081*v:.061+.076*v;
+        // A closed bud has staggered lips. Nest the inner petals within
+        // the guard petals so their surfaces never coincide.
+        if(!sepal){
+          float lap=.0029*aUV.x+.0007*sin(2.1*aTag.z);
+          budR*=1.09-.237*layer;
+          budR+=lap*(.27+.73*sin(3.14159*v));
+          budY+=v*(.0037*layer+lap);
+        }
+        // The lip is the last part to uncurl. Its normal rolls from the
+        // inside wall of the bud to the soft upper surface of a petal.
+        float curl=folded*(1.+.48*open*v*v);
+        p.xz=ray*mix(r,budR,curl);
+        p.y=mix(p.y,budY,curl);
+        p.y+=v*v*(.0037*sin(3.4*t+aTag.z)-.067*age)*open;
+        n=normalize(mix(n,vec3(-ray.x,.24+.62*v,-ray.y),folded));
+      }else if(m>=14){
+        float stretch=smoothstep(.15,.91,opening);
+        p.xz*=.32+.68*stretch;
+        p.y=.061+(p.y-.061)*(.28+.72*stretch);
+      }
+      float tilt=.55+.22*sin(2.83*seed)+.052*sin(3.2*t+seed)+age*.43;
+      float azimuth=.963+.19*sin(3.72*seed);
+      vec3 axis=vec3(cos(azimuth),0.,sin(azimuth)),up=vec3(0.,1.,0.);
+      vec3 F=cos(tilt)*axis-sin(tilt)*up;
+      vec3 U=sin(tilt)*axis+cos(tilt)*up;
+      vec3 S=vec3(-axis.z,0.,axis.x);
+      float turn=seed*3.43+.061*sin(2.8*t);
+      mat3 basis=mat3(F*cos(turn)+S*sin(turn),U,S*cos(turn)-F*sin(turn));
+      float scale=uRose.x*clamp(.94*sqrt(length(iX.xyz)),.68,1.27)*(1.+.113*sin(3.8*seed));
+      vec3 fix=max(vec3(.01),vec3(length(iX.xyz),length(iY.xyz),length(iZ.xyz)));
+      p=aJoint+(basis*p)*scale/fix;
+      n=(basis*n)*fix;
+    }
+    growth*=1.-.942*smoothstep(.26,.93,age);
+    p=mix(aJoint,p,growth);
+    // Flex the whole plant about its base, then the free end of each leaf.
+    // Bend a rose at its stem. All the filaments follow that joint so
+    // they never slide out of the cup as the stem sways.
+    float bend=max(flower?aJoint.y:p.y,0.);
+    p.xz+=.036*bend*bend*vec2(sin(t*2.+bend*4.),cos(t*1.65+2.*bend));
+    if(m==2) p.y+=aUV.y*aUV.y*(.043*sin(t*7.+aTag.z)-age*.21);
+    // A dying branch sinks below the ground as its girth collapses.
+    // This hides the final slivers at the cut through its basal joint.
+    float sink=.39*smoothstep(.37,.937,age)*(1.-smoothstep(.13,.665,g));
+    p.y-=age*.14*bend*bend+sink;
+  } else if(m==3 || m==4){
+    float u=aUV.x, v=aUV.y;
+    float beat=t-.34*u-.24*v-(m==4?.32:0.);
+    float theta=aTag.z*(.26+.84*sin(beat)+.15*sin(2.*beat-.2));
+    mat2 rot=mat2(cos(theta),sin(theta),-sin(theta),cos(theta));
+    p.xy=rot*p.xy; n.xy=rot*n.xy;
+    p.y+=.085*u*v*cos(beat);
+  } else if(m==11){
+    // Reuse the loose-leaf grid for a rounded, folded petal in the wind.
+    // Its longer axis resolves the two small lobes at the lip.
+    float s=aUV.y*2.-1.,v=.5+.5*aUV.x;
+    float edge=sin(1.28*s),tip=smoothstep(.6,1.,v);
+    float r=.08+.92*v+tip*(-.12*s*s-.151*pow(abs(s),6.)-.083*exp(-85.*s*s));
+    float ang=.79*edge+.09*v;
+    p.xz=vec2(sin(ang),cos(ang))*r-vec2(0.,.52);
+    p.y=.25*v+.16*edge*edge*v+.081*sin(t+v*3.)*v-.102*tip;
+    n=normalize(vec3(-.31*edge,1.,.42*v-.34));
+    vUV=vec2(s,v);
+  } else if(m==8){
+    p.y+=.087*aUV.y*aUV.y*sin(t*3.3+3.*aUV.y)+age*.139*aUV.x*aUV.x;
+    p.x*=1.-.31*age*age;
+    p.z-=.122*age*aUV.y*aUV.y;
+  }
+  mat3 M=mat3(iX.xyz,iY.xyz,iZ.xyz);
+  vec3 d=max(vec3(dot(iX.xyz,iX.xyz),dot(iY.xyz,iY.xyz),dot(iZ.xyz,iZ.xyz)),vec3(.00000001));
+  vRest=aP;
+  vW=iO.xyz+M*p;
+  vN=normalize(M*(n/d));
+  if(m!=11)vUV=aUV;
+  vM=m;
+  vInk=vec4(aTag.z,iStyle.x,iY.w,age);
+  vLife=vec4(aTag.y,g,iStyle.z,iStyle.y);
+  gl_Position=uVP*vec4(${shadow ? "vW" : "bendW(vW)"},1.);
+}`; }
+  // Both passes cut exactly the same holes in a dying leaf.
+  const decayMask=`
+float leafFlecks(vec2 uv,vec2 seeds) {
+  return fbm(uv*vec2(4.,10.)+seeds.x+seeds.y);
+}
+float leafMargin(vec2 uv,float fleck,float age) {
+  float eaten=(1.-fleck)*.69+.13*uv.y+.46*abs(uv.x)+.13*sin(37.*uv.y);
+  return 1.55-.66*smoothstep(.49,1.,age)-eaten;
+}`;
+  function shadowMaterial() { return `#version 300 es
+precision highp float;
+in vec3 vW;
+in vec2 vUV;
+in vec4 vInk;
+flat in int vM;
+${NOISE_GLSL}
+${decayMask}
+void main(){
+  if(vW.y<.003)discard;
+  if(vM==8 && leafMargin(vUV,leafFlecks(vUV,vInk.xy),vInk.w)<0.)discard;
+}`; }
+  function material() { return `#version 300 es
+precision highp float;
+precision highp sampler2DShadow;
+in vec3 vW,vN,vRest;
+in vec2 vUV;
+in vec4 vInk,vLife;
+flat in int vM;
+uniform vec3 uEye,uSun,uKey,uAmbient;
+uniform vec2 uRose;
+uniform mat4 uLVP;
+uniform sampler2DShadow uShadow;
+uniform float uCast;
+out vec4 o;
+${NOISE_GLSL}
+${decayMask}
+float band(float value,float radius){
+  float a=clamp(.65*fwidth(value),.002,.45);
+  return 1.-smoothstep(radius-a,radius+a,abs(value));
+}
+// Sample the cane before it bends or grows. The small cracks and patches
+// of lichen have no UV seam and keep their scale on the inside of a turn.
+float pith(vec3 p) {
+  vec3 i=floor(p),f=fract(p);
+  f=f*f*(3.-2.*f);
+  vec2 stride=vec2(17.,43.),a=mod(i.xy+i.z*stride,151.);
+  vec4 w=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
+  vec2 b=mod(a+stride,151.);
+  vec2 dx=vec2(1.,0.),dy=vec2(0.,1.);
+  float l=dot(w,vec4(hash(a),hash(mod(a+dx,151.)),hash(mod(a+dy,151.)),hash(mod(a+1.,151.))));
+  float h=dot(w,vec4(hash(b),hash(mod(b+dx,151.)),hash(mod(b+dy,151.)),hash(mod(b+1.,151.))));
+  return mix(l,h,f.z);
+}
+// Only differentiate the original height fields. Their pixel filters
+// multiply the gradients afterwards to avoid second-order derivatives.
+vec3 bump(vec3 N,vec3 height,vec3 strength) {
+  vec3 x=dFdx(vW),y=dFdy(vW),a=cross(y,N),b=cross(N,x);
+  float det=dot(x,a);
+  vec3 gradient=sign(det)*(dot(strength,dFdx(height))*a+dot(strength,dFdy(height))*b)/max(abs(det),1.e-10);
+  float power=dot(gradient,gradient);
+  return normalize(N-gradient*inversesqrt(1.+7.*power));
+}
+float shade(){
+  if(uCast<.5)return 1.;
+  vec4 q=uLVP*vec4(vW,1.);
+  vec3 p=q.xyz/q.w*.5+.5;
+  if(any(lessThan(p,vec3(0)))||any(greaterThan(p,vec3(1))))return 1.;
+  return .48+.52*texture(uShadow,p-vec3(0,0,.0011));
+}
+void main(){
+  if(vW.y<.001)discard;
+  if(vM==9){
+    // A patch of disturbed ground, cut by irregular glowing cracks.
+    // The alpha fades radially into the painted terrain. No depth writes.
+    vec2 p=vUV, grid=p*4.1+vInk.y;
+    float chip=fbm(grid*5.);
+    float gravel=vnoise(21.*grid);
+    float soil=fbm(grid*1.7+chip*.56);
+    float r=length(p)+.37*(soil-.5)+.14*(chip-.5);
+    float coverage=1.-smoothstep(.47,.927,r+.32*(1.-vLife.y));
+    coverage*=1.-smoothstep(.87,.998,length(p));
+    if(coverage<.001)discard;
+    vec2 tile=grid+.36*(chip-.5)+.19*sin(grid.yx*3.5);
+    vec2 f=fract(tile),id=floor(tile);
+    float near1=9., near2=9.;
+    for(int i=-1;i<=1;i++)for(int j=-1;j<=1;j++){
+      vec2 k=vec2(i,j);
+      vec2 diff=k+vec2(hash(id+k),hash(id+k+6.18))-f;
+      float d=dot(diff,diff);
+      near2=min(near2,max(near1,d));
+      near1=min(near1,d);
+    }
+    float groove=sqrt(near2)-sqrt(near1);
+    float gouge=1.-smoothstep(.021,.054,groove);
+    float vein=1.-smoothstep(.025,.12,groove);
+    float flash=1.-smoothstep(.034,.25,abs(r-vLife.z));
+    float luma=clamp(.17+.52*soil+.45*(gravel-.6)+.12*vein-.44*gouge,0.,1.);
+    vec3 c=mix(vec3(.017,.013,.008),vec3(.345,.209,.108),luma)*shade();
+    vec3 sap=mix(vec3(.04,.68,.315),vec3(.86,1.,.17),flash);
+    c+=sap*(.77*gouge+.27*vein+.14*flash)*(.05+.68*vInk.z+.78*flash)*
+        vLife.w*max(0.,1.-r*.61)*smoothstep(.27,.66,chip+.14*flash);
+    o=vec4(c,clamp(coverage*vLife.y*(.72-.27*soil+.29*gouge),0.,1.));
+    return;
+  }
+  vec3 V=normalize(uEye-vW),N=normalize(vN),L=normalize(uSun);
+  if(dot(N,V)<0.)N=-N;
+  float u=vUV.x, v=vUV.y, detail=vInk.x, seed=vInk.y, heat=vInk.z, age=vInk.w;
+  float facing=clamp(dot(N,V),0.,1.), rim=pow(1.-facing,2.);
+  float sh=shade(), wrap=clamp(.35+.65*dot(N,L),0.,1.);
+  vec3 alb=vec3(0), lit=vec3(0);
+  float spec=.11, through=.0;
+  // Bark follows the sweep, so grain and light stay attached through growth.
+  if(vM==0) {
+    float t=u*6.2831853, side=cos(t), front=sin(t);
+    // Coarse grooves follow the sweep. Finer detail is sampled from the
+    // undeformed branch, even where the circumference shrinks at a fork.
+    vec3 pos=vRest+vec3(.87*detail,.36*seed,.57*detail);
+    vec2 cord=vec2(4.2*side+2.*front+3.9*detail,36.*v+2.5*front+seed);
+    float footprint=length(fwidth(vec2(side,front)))+3.3*fwidth(v);
+    float coarse=1.-smoothstep(.5,1.59,footprint);
+    float fine=1.-smoothstep(.085,.45,footprint);
+    float px=max(length(dFdx(vRest)),length(dFdy(vRest)));
+    float wide=1.-smoothstep(.37,1.27,px*19.);
+    float chips=1.-smoothstep(.32,1.02,px*74.);
+    float poresFade=1.-smoothstep(.29,1.12,px*186.);
+    float b=pith(pos*19.),burl=vnoise(cord*vec2(.51,.39));
+    float f=vnoise(cord+.83*b+1.4*burl);
+    float ch=pith(pos*74.+.82*b),po=pith(pos*186.+.48*ch);
+    float knot=mix(.5,mix(b,burl,.43),wide),fleck=mix(.5,f,coarse);
+    float chip=mix(.5,ch,chips),pores=mix(.5,po,poresFade);
+    float strand=t*5.+1.61*burl+.52*b+.83*sin(19.*v+t+detail)+.76*f;
+    float ridges=cos(strand)*coarse;
+    float splits=1.-smoothstep(.044,.44,abs(sin(1.5*strand+.51*chip)));
+    splits=mix(.137,splits,.19*coarse+.81*fine);
+    float fibre=11.39*sin(t+strand*.2)+5.13*cos(t)+seed;
+    float grain=mix(.5,vnoise(vec2(fibre,48.*v+1.1*sin(t)+detail)+.46*chip),fine);
+    float fissure=(1.-smoothstep(.021,.114,abs(chip-.467)))*smoothstep(.52,.66,grain+.24*pores)*chips;
+    float scale=smoothstep(.55,.77,.62*chip+.36*grain+.18*pores);
+    float lichen=smoothstep(.737,.886,.26*pores+.53*knot+.23*chip+.246*fleck-.05*front)*smoothstep(.12,.52,N.y+.24);
+    float moss=smoothstep(.389,.791,.46*knot+.403*fleck+.21*N.y+.177*grain+.125*chip-.153);
+    vec3 woodColor=mix(vec3(.043,.012,.009),vec3(.247,.098,.024),clamp(.76*fleck+.41*knot+.24*ridges,0.,1.));
+    alb=mix(woodColor,vec3(.018,.133,.042),moss*.86);
+    alb*=max(.17,.827+.294*ridges+.69*(grain-.48)+.35*(chip-.49)-.47*splits);
+    alb=mix(alb,vec3(.144,.248,.047)*(.48+.81*pores),lichen*.72);
+    alb*=1.+.53*(pores-.5)+.284*scale-.32*fissure;
+    alb+=vec3(.073,.048,.026)*scale*max(0.,grain-.26);
+    // A surface gradient adds soft relief but no extra shadow geometry.
+    vec3 relief=vec3(ch,po,cos(strand));
+    N=bump(N,relief,vec3(.0033*chips,.00117*poresFade,.0038*coarse));
+    wrap=clamp(.35+.65*dot(N,L),0.,1.);
+    alb*=mix(vec3(1.),vec3(.55,.34,.23),age);
+    // Light lives in thin fissures, with an advancing hot front and a
+    // quieter, irregular pulse under the bark after the plant has unfurled.
+    float vein=abs(sin(t*2.+1.23*burl+.27*b+.65*sin(v*16.+seed)+.376*f));
+    float seam=mix(.046,band(vein,.059),coarse);
+    float hot=1.-smoothstep(.0,.226,abs(vLife.x-vLife.z));
+    float edge=1.-smoothstep(.07,.26,vLife.y-vLife.x);
+    float sap=(.043+heat*.66+hot*1.83+edge*1.43)*(1.-age);
+    vec3 core=mix(vec3(.061,.843,.248),vec3(1.08,1.53,.24),min(.8*hot+edge,1.));
+    float sapWidth=mix(.19,pow(max(0.,1.-vein),4.),coarse);
+    lit=core*(seam*(.53+.66*fleck)+.358*sapWidth)*sap*smoothstep(.215,.705,.69*pores+.31*grain+.09*hot);
+    lit+=mix(vec3(.016,.153,.046),vec3(.14,.4,.019),edge)*(.58*hot+edge+.18*rim)*heat;
+    lit*=.45+.55*smoothstep(.0,.12,vW.y);
+    spec=.043+.033*ridges+.018*scale;
+  } else if(vM==1 || vM==7) {
+    float angle=6.2831853*u;
+    float fibre=fbm(vec2(8.*sin(angle)+detail,v*6.7+3.*cos(angle)+seed));
+    float width=1.-smoothstep(.087,.52,length(fwidth(vec2(cos(angle),sin(angle)))));
+    float cut=sin(angle*8.+2.6*fibre+v);
+    float stria=width*band(cut,.26)*(1.-smoothstep(.13,.68,v));
+    float relief=fibre-.21*(1.-smoothstep(.07,.43,abs(cut)));
+    fibre=mix(.5,fibre,width);
+    float ribs=.53+.16*cos(18.85*u+v*1.3)+.66*fibre;
+    vec3 horn=mix(vec3(.028,.039,.014),vec3(.332,.059,.014),smoothstep(.18,.62,v));
+    horn*=.59+.92*fibre-.29*stria;
+    N=bump(N,vec3(relief),vec3(.00069*width,0.,0.));
+    wrap=clamp(.35+.65*dot(N,L),0.,1.);
+    alb=mix(horn,vec3(.95,.598,.198),smoothstep(.35,.92,v+.19*(fibre-.5)))*ribs;
+    lit=mix(vec3(.42,.051,.006),vec3(1.,.87,.29),v)*(.64+heat)*pow(v,2.39)*(1.-age);
+    if(vM==7){alb=vec3(1.,.44,.08);lit=vec3(1.2,.72,.21)*(.49+heat)*(1.-age);}
+    spec=.047+.19*v;
+  } else if(vM==10||vM==11){
+    // Warm light through a thin petal. The vein fans and the darker
+    // overlapping side are intrinsic to each petal, not screen-space lines.
+    float inner=vM==10?step(5.,detail):.44;
+    float width=abs(u), under=1.-smoothstep(-.27,.09,dot(normalize(vN),V));
+    float flush=.52+.307*sin(seed*4.15+.56*detail)+.17*sin(3.13*seed);
+    float grain=fbm(vec2(u*6.+detail,v*3.+seed));
+    float ray=u*(4.5+1.5*v)+.18*sin(v*5.+detail)+.61*(grain-.5);
+    float fine=1.-smoothstep(.24,1.57,fwidth(ray));
+    float vein=(1.-smoothstep(.028,.17,abs(fract(ray+.5)-.5)))*fine;
+    float thread=.5+.5*cos(ray*13.+.13*sin(12.*u+v));
+    float rimDist=min(1.-width,1.-v);
+    float rimBand=1.-smoothstep(.012,.12,rimDist);
+    float lip=1.-smoothstep(.0,.04,rimDist);
+    float tip=smoothstep(.68,1.,v+.091*(grain-.44));
+    float soft=smoothstep(.04,.86,v+.09*grain-.12*width);
+    vec3 cream=vec3(.979,.807,.589);
+    vec3 blush=mix(vec3(.886,.321,.209),vec3(.848,.057,.109),.65*flush+.31*inner);
+    vec3 heart=mix(vec3(.342,.06,.029),vec3(.284,.008,.026),inner);
+    alb=mix(heart,cream,soft);
+    float tint=(.426*tip+.24*rimBand+.199*inner+.12*under)*(.56+.57*flush);
+    alb=mix(alb,blush,min(1.,tint*uRose.y));
+    float overlap=(1.-.41*smoothstep(.11,.94,-u))*(.61+.39*soft);
+    float flecks=vnoise(vec2(18.*u+detail,27.*v+seed));
+    float pollen=smoothstep(.805,.946,flecks)*smoothstep(.02,.27,v)*(1.-smoothstep(.24,.51,v));
+    alb*=overlap*(.96+.105*grain-.118*vein+.055*fine*(thread-.5));
+    alb=mix(alb,vec3(.781,.36,.031),pollen*fine*.61);
+    alb=mix(alb,vec3(.47,.092,.016),.72*age);
+    lit=vec3(1.,.49,.184)*(.041+.049*heat)*(1.-soft);
+    lit+=alb*(.089+.077*heat+.151*lip+.081*rim)*(1.-.75*age);
+    float pressed=1.-smoothstep(.028,.17,abs(fract(ray+.5)-.5));
+    N=bump(N,vec3(thread,pressed,grain),vec3(.000087,-.00013,.000173)*fine);
+    wrap=clamp(.35+.65*dot(N,L),0.,1.);
+    through=.59; spec=.073;
+  } else if(vM==12||vM==13){
+    float line=vM==12?.5+.5*cos(u*31.416):band(u,.111);
+    float mottled=fbm(vec2(5.*u+seed,4.*v+detail));
+    alb=mix(vec3(.01,.037,.008),vec3(.179,.412,.045),.23*mottled+.28*line+.42*v);
+    alb*=.49+.45*v;
+    lit=alb*(.096+.39*line*heat);
+    spec=.13;through=.24;
+  } else if(vM==14||vM==15){
+    // Deeper ochre at the base of the filaments keeps the anthers distinct.
+    float bright=vM==15?.54+.25*v+.19*cos(detail*3.71):.49*v*v;
+    alb=mix(vec3(.223,.033,.002),vec3(1.,.61,.023),bright);
+    lit=vec3(1.,.433,.011)*bright*(.205+.192*heat)*(1.-age);
+    if(vM==15){
+      // The paired lobes of an anther keep a warm seam between them.
+      float a=6.2831853*u+detail+.58*v+.18*sin(v*4.+detail);
+      float cleft=band(cos(a),.176)*sin(3.14159*v);
+      float dots=vnoise(vec2(13.*sin(a)+detail,14.*v+2.*cos(a)));
+      float mask=1.-smoothstep(.38,1.97,fwidth(a));
+      alb*=1.+mask*(.42*(dots-.5)-.51*cleft);
+      lit*=1.+mask*(.31*(dots-.5)-.57*cleft);
+    }
+    spec=.17;
+  } else if(vM==2) {
+    // Rose foliage. Veins curve into the tip and fork near the toothed
+    // margin. Taper them and filter fine texture out as the camera recedes.
+    float w=abs(u), t=v*6.3-w*(.47+.32*w+.48*v)+.12*sin(v*7.+detail);
+    float grain=fbm(vec2(4.*u+detail,10.*v-seed));
+    float fork=v*13.+.93*w+.64*grain;
+    float pat=sin(3.14159*(t+.15*(grain-.5)));
+    float mesh=sin(3.14159*fork);
+    float rib=band(u,.042-.031*v);
+    float vein=band(pat,.134-.082*w)*(1.-.73*w);
+    float fine=1.-smoothstep(.077,.49,fwidth(t));
+    float side=band(mesh,.084)*fine*smoothstep(.06,.31,w)*(1.-w*.58);
+    float border=band(w-1.,.031);
+    float stem=smoothstep(.0,.38,v);
+    float shadeMix=clamp(.23*sin(detail*3.3+seed)+.64*grain+.26*v-.136*w+.055*u,0.,1.);
+    float tooth=(.5+.5*cos(v*50.27+detail*.031))*w*w;
+    alb=mix(vec3(.002,.064,.032),vec3(.215,.56,.016),shadeMix);
+    alb*=mix(.47,1.12,stem)*(.73+.43*grain+.066*tooth+.091*pat*fine);
+    float line=.45*rib*(1.-.6*v)+.28*vein+.091*side+.19*border;
+    alb=mix(alb,vec3(.482,.73,.093),line);
+    alb=mix(alb,vec3(.714,.257,.011),smoothstep(.05,.77,age+.43*(grain-.5)));
+    alb=mix(alb,vec3(.43,.029,.012),smoothstep(.43,.93,age+.4*(grain-.5)));
+    lit=mix(vec3(.52,.88,.163),vec3(.912,.41,.039),age)*(.21*line+.042*rim+.04*v)*(.54+heat);
+    lit+=vec3(.021,.317,.067)*heat*(.08+.43*grain);
+    vec3 height=vec3(1.-smoothstep(.0,.056,w),1.-smoothstep(.0,.19,abs(pat)),grain);
+    N=bump(N,height,vec3(.00071,.00032,.00024)*fine);
+    wrap=clamp(.35+.65*dot(N,L),0.,1.);
+    spec=.092;through=.43;
+  } else if(vM==8) {
+    float w=abs(u), pat=v*6.-w*(1.13-.35*v)+.3*u*u;
+    float veins=band(sin(3.14159*pat),.135)*(1.-w);
+    float rib=band(u,.049)*(1.-.66*v);
+    float fleck=leafFlecks(vUV,vInk.xy);
+    float rust=smoothstep(.15,.77,age+.57*(fleck-.5)+.12*w);
+    float dry=smoothstep(.50,.98,age+.47*(fleck-.5)+.085*v);
+    float sunlit=clamp(.21*sin(seed+detail*3.51)+.41*v+.41*fleck+.055*u-.18,0.,1.);
+    vec3 green=mix(vec3(.015,.18,.121),vec3(.52,.89,.015),sunlit);
+    alb=mix(green,vec3(1.,.43+.16*fleck,.021),rust);
+    alb=mix(alb,vec3(.54,.058,.016),dry);
+    alb*=.64+.68*fleck;
+    float edge=band(w-1.,.074);
+    vec3 sap=mix(vec3(.76,1.,.38),vec3(1.,.58,.086),rust);
+    lit=sap*(.49*rib+.28*veins+.28*edge+.086*rim+.067*v)*(.34+heat);
+    lit+=mix(vec3(.017,.36,.093),vec3(1.,.13,.006),rust)*heat*(.11+.66*fleck);
+    // Copper oxidation leaves the main vein intact as the edges fray.
+    float margin=leafMargin(vUV,fleck,age);
+    float edgeHeat=smoothstep(.49,1.,age);
+    float rimFire=1.-smoothstep(.02,.15,abs(margin));
+    lit+=.14*sap*sunlit+.053*green+vec3(1.,.27,.012)*rimFire*edgeHeat;
+    if(margin<0.)discard;
+    through=.46; spec=.13;
+  } else if(vM==3 || vM==4) {
+    // Luna moths: scalloped, ink-edged wings, radial venation and tiny
+    // crescent eyespots. Iridescence shifts with the wing, never the camera plane.
+    float h=vM==4?1.:0.;
+    float marbling=fbm(vec2(5.*u+seed,8.*v+u*1.9));
+    float scales=mix(.5,vnoise(vUV*vec2(67.,41.)),1.-smoothstep(.008,.047,length(fwidth(vUV))));
+    float mottling=clamp(.57+sin(seed*3.72)*.41,.02,.94);
+    float ribbons=sin(3.14159*(v*(5.+2.*h)+.43*u*u+.23*sin(v*7.)));
+    float ribs=band(ribbons,.112)*u;
+    float rimDist=min(1.-u,min(v,1.-v));
+    float hem=1.-smoothstep(.029,.086,rimDist);
+    float trim=band(1.-u-.15-.034*sin(23.*v),.021);
+    float dashes=band(1.-u-.067,.022)*smoothstep(.0,.6,sin(44.*v));
+    vec2 p=(vUV-vec2(.641-.094*h,.508+.06*h))*vec2(1.18,.92);
+    float eye=length(p);
+    vec3 jade=mix(vec3(.02,.45,.36),vec3(.27,.78,.22),.36+.32*sin(seed+facing*3.));
+    float pale=clamp(.32+.58*marbling+.23*mottling-.61*pow(u,3.)-.26*h+.07*rim,0.,1.);
+    alb=mix(jade,vec3(.96,.852,.37),pale);
+    alb=mix(alb,vec3(.058,.012,.033),clamp(.92*hem+.66*ribs+.25*trim,0.,1.));
+    alb*=.74+.37*scales;
+    alb=mix(alb,vec3(.038,.014,.028),1.-smoothstep(.127,.159,eye));
+    alb=mix(alb,vec3(1.,.49,.022),band(eye-.122,.023));
+    alb=mix(alb,vec3(.86,1.,.62),1.-smoothstep(.041,.079,length(p-vec2(.03,.015))));
+    lit=alb*(.23+heat*.58)+jade*(.04+.32*rim)*(1.-hem);
+    lit+=vec3(.94,.71,.26)*(.36*trim+.086*ribs+.76*dashes);
+    spec=.12; through=.56;
+  } else if(vM==5){
+    alb=mix(vec3(.21,.055,.014),vec3(.97,.73,.25),v);
+    lit=vec3(.97,.52,.11)*(.26+.64*heat)*v;
+  } else {
+    alb=mix(vec3(.036,.017,.011),vec3(.38,.21,.1),v*(.79+.21*cos(u*18.85)));
+    lit=vec3(.34,.22,.038)*heat*v; spec=.03;
+  }
+  float contact=mix(.21,1.,smoothstep(0.,.21,vW.y));
+  vec3 sun=clamp(uKey,vec3(.39),vec3(1.8));
+  vec3 sky=mix(vec3(.16,.19,.21),clamp(uAmbient,vec3(.08),vec3(.68)),.53);
+  vec3 base=alb*(sky*(.69+.37*N.y)+sun*(.17+wrap*.82)*sh+through*max(0.,-dot(N,L)))*contact;
+  float gleam=pow(max(0.,dot(normalize(V+L),N)),28.);
+  vec3 color=base+sun*spec*sh*(gleam+.21*rim)+lit*vLife.w;
+  // A soft shoulder preserves the green, gold and amber channels in the tips.
+  color=color/(1.+.54*color);
+  o=vec4(pow(max(color,vec3(0.)),vec3(.51)),1.);
+}`; }
+
+  // Stream a contiguous run per form, once even when both passes are enabled.
+  // Stable caps prevent a chain of roots from creating unbounded mesh buffers.
+  const limits = { grip: 160, lash: 84, crown: 56, runner: 48, luna: 168, leaf: 320, chip: 128, soil: 52 };
+  const batches = Object.create(null);
+  // The lab can change the size of all flowers together. One uniform keeps
+  // the heads and their shadows in sync without a new instance attribute.
+  let roseSize = 1, petalBlush = 1;
+  let device = null, level = 2, gain = 1, accentBudget = 0;
+  function batch(key) {
+    if (batches[key]) return batches[key];
+    const b = formFor(key);
+    b.n = 0; b.data = new Float32Array(limits[key] * IF);
+    batches[key] = b;
+    return b;
+  }
+  function submit(key, P, X, Y, Z, growth, heat, phase, age, seed, wave = -1, shape = 0) {
+    if (growth <= 0) return;
+    const b = batch(key);
+    if (b.n >= limits[key]) { stats.dropped++; return; }
+    let i = b.n++ * IF;
+    const d = b.data;
+    d[i++] = X[0]; d[i++] = X[1]; d[i++] = X[2]; d[i++] = growth;
+    d[i++] = Y[0]; d[i++] = Y[1]; d[i++] = Y[2]; d[i++] = heat;
+    d[i++] = Z[0]; d[i++] = Z[1]; d[i++] = Z[2]; d[i++] = phase;
+    d[i++] = P[0]; d[i++] = P[1]; d[i++] = P[2]; d[i++] = age;
+    d[i++] = seed; d[i++] = gain; d[i++] = wave; d[i++] = shape;
+    stats.instances++; stats.triangles += b.ranges[level].count / 3;
+  }
+  function upload(gl, b) {
+    if (!b.vao) {
+      b.vao = gl.createVertexArray(); gl.bindVertexArray(b.vao);
+      const attribs = (loc, sizes, stride, divisor) => {
+        let offset = 0;
+        for (const size of sizes) {
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride * 4, offset * 4);
+          if (divisor) gl.vertexAttribDivisor(loc, 1);
+          offset += size; loc++;
+        }
+      };
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, b.vertices, gl.STATIC_DRAW);
+      attribs(0, [3, 3, 3, 2, 3], VF, false);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, b.indices, gl.STATIC_DRAW);
+      b.instances = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, b.instances);
+      gl.bufferData(gl.ARRAY_BUFFER, b.data.byteLength, gl.DYNAMIC_DRAW);
+      attribs(5, [4, 4, 4, 4, 4], IF, true);
+    }
+    if (!b.n) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, b.instances);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, b.data, 0, b.n * IF);
+  }
+  // Start linking while the Grove models load. Avoid synchronous shader
+  // status queries until the driver has finished both programs.
+  let pending = null;
+  function link(gl, vs, fs) {
+    const p = gl.createProgram();
+    for (const [kind, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const shader = gl.createShader(kind);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(p, shader);
+      gl.deleteShader(shader);
+    }
+    gl.linkProgram(p);
+    return p;
+  }
+  function linked(gl, p) {
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const log = gl.getAttachedShaders(p).map(s => gl.getShaderInfoLog(s)).join(' ');
+      throw Error(gl.getProgramInfoLog(p) + ' ' + log);
+    }
+    const u = Object.create(null), n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) {
+      const name = gl.getActiveUniform(p, i).name;
+      u[name] = gl.getUniformLocation(p, name);
+    }
+    return { p, u };
+  }
+  function initDevice(R) {
+    const gl = R.gl;
+    if (device && device.gl === gl) return;
+    for (const key in batches) batches[key].vao = null;
+    if (pending && pending.gl === gl) {
+      device = { gl, solid: linked(gl, pending.solid), shadow: linked(gl, pending.shadow) };
+      pending = null;
+    } else {
+      // No parallel compiler or a cast before the model was ready.
+      device = { gl, solid: R.vfx.prog(vertex(false), material()), shadow: R.vfx.prog(vertex(true), shadowMaterial()) };
+    }
+    api.prime = null;
+  }
+  function prime(R) {
+    if (!api.on || !R || !R.gl || pending || device) return;
+    const gl = R.gl, parallel = gl.getExtension('KHR_parallel_shader_compile');
+    if (!parallel && !R.vfx) return;
+    api.prime = null;
+    if (parallel) {
+      try {
+        pending = { gl, solid: link(gl, vertex(false), material()), shadow: link(gl, vertex(true), shadowMaterial()) };
+      } catch (e) { fallback(e); return; }
+    }
+    // Do this between frames. A battlefield cast can take over at any point.
+    const warm = () => {
+      if (!api.on || device || gl.isContextLost()) return;
+      if (pending && (!gl.getProgramParameter(pending.solid, parallel.COMPLETION_STATUS_KHR) ||
+                    !gl.getProgramParameter(pending.shadow, parallel.COMPLETION_STATUS_KHR))) {
+        setTimeout(warm, 15);
+        return;
+      }
+      const vao = gl.getParameter(gl.VERTEX_ARRAY_BINDING), array = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+      try {
+        initDevice(R);
+        for (const key in limits) upload(gl, batch(key));
+      } catch (e) { fallback(e); }
+      finally {
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, array);
+      }
+    };
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(warm, { timeout: 550 });
+    else setTimeout(warm, 0);
+  }
+  if (api.on && typeof assetReady === 'function') assetReady('model_unit_treewizard', () => {
+    if (api.prime && typeof RD !== 'undefined') prime(RD);
+  });
+  function prepare(R) {
+    const gl = R.gl;
+    initDevice(R);
+    for (const key in batches) if (batches[key].n) upload(gl, batches[key]);
+    gl.bindVertexArray(null);
+    R.spellSolids = solids;
+  }
+  const solids = { draw(R, shadow) {
+    const { gl } = R;
+    const { p, u } = shadow ? device.shadow : device.solid;
+    gl.useProgram(p); gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.BLEND);
+    gl.uniformMatrix4fv(u.uVP, false, shadow ? R.lvp : R.vp);
+    gl.uniform2f(u.uRose, roseSize, petalBlush);
+    if (!shadow) {
+      gl.uniformMatrix4fv(u.uLVP, false, R.lvp);
+      gl.uniform3fv(u.uBend, R.bend);
+      gl.uniform3fv(u.uEye, R.cam);
+      gl.uniform3fv(u.uSun, R.sunDir);
+      gl.uniform3fv(u.uKey, R.sunCol);
+      gl.uniform3fv(u.uAmbient, R.sky);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, R.shadowTex);
+      gl.uniform1i(u.uShadow, 0); gl.uniform1f(u.uCast, R.shadowOn ? 1 : 0);
+    }
+    let calls = 0;
+    for (const key in batches) {
+      const b = batches[key];
+      if (!b.n || key === 'soil' || (shadow && (key === 'chip' || (level < 2 && (key === 'luna' || key === 'leaf'))))) continue;
+      gl.bindVertexArray(b.vao);
+      const range = b.ranges[level];
+      gl.drawElementsInstanced(gl.TRIANGLES, range.count, gl.UNSIGNED_SHORT, range.offset, b.n); calls++;
+    }
+    const patch = batches.soil;
+    if (!shadow && patch && patch.n) {
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+      gl.bindVertexArray(patch.vao);
+      const range = patch.ranges[level];
+      gl.drawElementsInstanced(gl.TRIANGLES, range.count, gl.UNSIGNED_SHORT, range.offset, patch.n); calls++;
+      gl.depthMask(true); gl.disable(gl.BLEND);
+    }
+    gl.bindVertexArray(null);
+    if (!shadow) stats.calls = calls;
+    return calls;
+  } };
+  // Replace only the default slow mark on a currently affected walker.
+  // Keep the game's original indicator when the spell layer is hidden or full.
+  const marks = [];
+  function slow(c, r) {
+    const now = G.time;
+    // The last Wither tick can keep its slow for another 0.4 s. Let the ash
+    // fade with that slow instead of flashing a fresh default ring at expiry.
+    const tail = c.gvcWithT <= now && now - c.gvcWithT < .4 && c.slowT <= .4 && BRW.withers.some(q => q.c === c);
+    const curse = c.gvcWithT > now || tail;
+    if (!api.on || (!curse && !(c.gvcCloudT > now)) || !brwOn() ||
+       (typeof ELEMLAB !== 'undefined' && ELEMLAB && ELEMLAB.mask)) return false;
+    const V = curse ? sdV('briarfield', 'leaves') : sdV('constrict', 'veil');
+    if (V._g && !V.on) return false;
+    if (marks.length && marks[0].now !== now) marks.length = 0;
+    if (marks.length >= 36) return false;
+    marks.push({ c, r, now, curse });
+    return true;
+  }
+  function slowMarks(now) {
+    for (const m of marks) {
+      const { c, r, curse } = m;
+      if (now !== m.now || c.dead || c.leaked) continue;
+      const P = base(c), s = c.anim || 0;
+      const size = max(.17, r * 1.2);
+      const passed = curse ? now - (c.gvcWith0 ?? now) : now;
+      const decay = curse ? sat(passed / max(.5, c.gvcWithD || 5)) : 0;
+      const power = ss(0, .254, curse ? min(c.slowT ?? 1, c.gvcWithT + .4 - now) : c.gvcCloudT - now);
+      const col = curse ? mix(C.sap, C.rust, decay) : C.ivory;
+      gain = curse ? sdV('briarfield', 'leaves').glow ?? 1 : sdV('constrict', 'veil').glow ?? 1;
+      // A low, soft pool of light and falling dust. No circular decals.
+      const light = (.173 + .067 * cos(5 * passed + s)) * power * gain;
+      vfxFlat(VX, P[0], P[2], .037, size * 1.38, size * 1.16, s, col, light, VT.GLOW, 1);
+      if (!level) continue;
+      const n = level === 2 ? 9 : 5;
+      for (let i = 0; i < n; i++) {
+        const seed = s + i * 2.39996, u = frac(passed * (.7 + .38 * rand(seed + 2)) + rand(seed));
+        const a = seed + .66 * u;
+        const h = (curse ? .48 : .86) * (1 - u) ** 1.52;
+        const p = add(P, radial(a, size * (.5 + .46 * rand(seed + 5) + .29 * u), .039 + h));
+        const k = power * sin(PI * u);
+        if (curse && i % 3 === 1) {
+          const t = ss(.37, .78, u);
+          spin('leaf', p, a, (1 - t) * sin(u * 7), 1.28 * (1 - t) * cos(seed + u * 14),
+               .126 * k, .38, seed + u * 5, sat(.34 + decay), seed);
+        } else {
+          spark(p, .034 + .021 * rand(seed + 8), col, .94 * k, seed + u * 3);
+          if (i % 3 === 1) glow(p, .089, col, .31 * k);
+        }
+      }
+    }
+    marks.length = 0;
+  }
+  function soil(P, r, amount, heat, seed, front) {
+    if (amount < .002 || !(r > .001) || batches.soil && batches.soil.n >= 52) return;
+    const x = cos(seed) * r, z = sin(seed) * r;
+    submit('soil', [P[0], .018, P[2]], [x, 0, z], UP, [-z, 0, x], sat(amount), heat, 0, 0, seed, front);
+  }
+  function tip(P, yaw, r, h, p, phase, wilt, side = 1) {
+    const b = max(0, p[1]), amp = b * b * .036;
+    const x = p[0] + amp * sin(2 * phase + 4 * p[1]), z = side * (p[2] + amp * cos(1.65 * phase + 2 * p[1]));
+    return [P[0] + r * (x * cos(yaw) - z * sin(yaw)), P[1] + h * (p[1] - .14 * wilt * b * b), P[2] + r * (x * sin(yaw) + z * cos(yaw))];
+  }
+  function plant(key, P, yaw, r, h, g, heat, phase, age, seed, wave, side = 1, opening = 0) {
+    const x = cos(yaw) * r, z = sin(yaw) * r;
+    submit(key, P, [x, 0, z], [0, h, 0], [-side * z, 0, side * x], g, heat, phase, age, seed, wave, opening);
+  }
+  function spin(key, P, yaw, pitch, bank, size, heat, phase, age, seed, petal = 0) {
+    if (size < .002) return;
+    const c = cos(yaw), s = sin(yaw), cp = cos(pitch), sp = sin(pitch), cr = cos(bank), sr = sin(bank);
+    // Forward is -Z; pitch and bank are applied in the object's local frame.
+    const X = [size * (c * cr - s * sp * sr), size * cp * sr, size * (s * cr + c * sp * sr)];
+    const Y = [size * (-c * sr - s * sp * cr), size * cp * cr, size * (-s * sr + c * sp * cr)];
+    const Z = [-size * s * cp, -size * sp, size * c * cp];
+    submit(key, P, X, Y, Z, 1, heat, phase, age, seed, -1, petal);
+  }
+  const hits = [], bindings = new Map(), bursts = [], winding = [];
+  const sizeOf = c => max(.42, min(2.35, ffFoeH(c)));
+  const base = c => [ffFoeX(c), max(.004, ffFoeY(c)), ffFoeZ(c)];
+  const center = c => [ffFoeX(c), max(.11, ffFoeY(c) + sizeOf(c) * .54), ffFoeZ(c)];
+  const anchor = (t, palm) => t && G.time - t._wizSeen < .25 && (palm ? t._wizPalm : t._wizOrb)
+      ? (palm ? t._wizPalm : t._wizOrb).slice(0, 3) : palm ? sdAnchor(t).hand : brAnchor(t);
+  function layer(s, l) {
+    const v = sdV(s, l);
+    gain = v._g ? v.glow : 1;
+    return sdOnL(s, l) || 0;
+  }
+  function accent() {
+    if (accentBudget <= 0) return false;
+    accentBudget--;
+    return true;
+  }
+  function glow(P, r, col, a) {
+    if (a > .004 && r > .001 && accent()) {
+      // Scale the height fade with the halo so large accents roll into the soil.
+      vfxSprite(VX, ...P, r, r, 0, col, a * gain, VT.GLOW, 1, max(.036, r * .34));
+    }
+  }
+  function spark(P, r, col, a, rot) {
+    if (r < .001 || a < .003 || !accent()) return;
+    vfxSprite(VX, ...P, r, r, rot, col, a * gain, VT.STAR, 1);
+  }
+  function spill(P, r, col, a) {
+    if (!level || a < .035 || RD.lights.length >= 6) return;
+    RD.lights.push([P[0], P[1], P[2], r, col[0] * a * gain, col[1] * a * gain, col[2] * a * gain]);
+  }
+  // A ribbon only represents moving light. Sampled paths, widths and colours
+  // are continuous in world space, including where they pass behind a body.
+  function filament(path, n, width, col, a, scroll = 0, tex = VT.GLOWS) {
+    if (a <= .004 || !accent()) return;
+    vfxRb.begin(VX, tex, 1, .018);
+    for (let i = 0; i <= n; i++) {
+      const u = i / n, P = path(u), f = sin(PI * u);
+      vfxRb.pt(...P, width * (.075 + .925 * sqrt(f)), col, a * gain * min(1, 4 * f), scroll + u * 1.5);
+    }
+    vfxRb.end();
+  }
+  // The same particles are evaluated at arbitrary times. No per-frame random
+  // calls, accumulated integration error, or duplicate bursts while paused.
+  function erupt(P, age, seed, r, k, big = false) {
+    if (age < 0 || age > .84 || !k) return;
+    const heat = exp(-age * 7.6);
+    const O = add(P, UP, .092);
+    spill(O, .6 + r, C.sap, 2.65 * heat * k);
+    glow(O, r * .81, C.sap, .63 * heat * k);
+    if (heat > .026 && accent()) vfxFlat(VX, O[0], O[2], .034, r * 1.64, r * 1.53, seed, C.sap, .41 * heat * k * gain, VT.GLOW, 1);
+    if (level) {
+      const u = sat(age / .66);
+      for (let i = 0; i < (big ? 6 : 3); i++) {
+        const a = seed + i * 2.4, size = r * (big ? .73 : .88) * (.32 + 1.26 * sqrt(u));
+        const p = add(P, radial(a, r * (.21 + .62 * out(u)), .053 + .12 * u));
+        if (accent()) vfxSprite(VX, ...p, size, size * .64, a + .32 * u, C.dirt, .45 * k * (1 - u) ** 2, VT.PUFF, 0, .06);
+      }
+    }
+    const n = Math.round((big ? 17 : 2.25 * sdV('rootstrike', 'roots').clods) * (level === 2 ? 1 : level ? .7 : .44));
+    for (let i = 0; i < n; i++) {
+      const s = seed + i * 1.38, v = rand(s + 4), a = s * 2.4;
+      const t = age - .052 * rand(s + 2), T = .31 + .44 * v;
+      if (t < 0 || t >= T) continue;
+      const u = t / T, rr = r * (.25 + rand(s + 1) * .42 + u * .87);
+      const h = .025 + (big ? .77 : .54) * (1.2 - v * .43) * 4 * u * (1 - u);
+      const p = add(P, radial(a, rr, h));
+      spin('chip', p, a + t * 9, v + t * 12, s, .095 * k * (.48 + v) * (1 - ss(.62, 1, u)), heat, s, 0, s);
+      if (level && u < .62) {
+        const q = add(P, radial(a + .35, rr * 1.06, .08 + h * (1.22 + v * .46)));
+        spark(q, .044 + .023 * v, i % 3 ? C.light : C.honey, 1 - u * 1.5, s + t * 3);
+        if (accent()) vfxStreak(VX, ...q, cos(a), 2.2 - 4.4 * u, sin(a), .12 * (1 - u), .016, C.sap, (1 - u) * .88, VT.SPARK, 1);
+      }
+    }
+  }
+
+  // The animated rig provides a fresh grip on each live draw. The charge
+  // follows the attack's real wind-up, including changes in attack speed.
+  // There is no timer to cancel if the Warden loses its target.
+  function caster(t, R) {
+    if (api.prime) prime(R);
+    if (t.cd > 0 && t.tg && !t.tg.dead && t.windup > .09 && !(t.ab && t.ab.cast) &&
+       !(t._wizAt != null && G.time - t._wizAt < 1.25) && winding.length < 24 && brwOn()) winding.push(t);
+  }
+  function windups(now) {
+    if (!winding.length) return;
+    const k = layer('rootstrike', 'burst');
+    if (k) for (const t of winding) {
+      const A = anchor(t, true), f = t.windup;
+      const u = ss(.09, .99, f), power = ss(.1, .52, f), size = k * (.61 + .39 * u);
+      glow(A, .205 * size, C.jade, .51 * u);
+      spark(A, .105 * size, C.light, .87 * u, 6 * f);
+      if (!level) continue;
+      spill(A, .48, C.jade, .86 * u);
+      const count = level === 2 ? 7 : 4;
+      for (let i = 0; i < count; i++) {
+        const s = (t.id || 0) * .315 + i * 2.39996;
+        const curve = v => {
+          const a = s + (i % 2 ? -1 : 1) * v * 5.93 + .38 * now;
+          const r = (.235 + .142 * rand(s + 7)) * (1 - ss(.02, 1, v)) + .018;
+          return add(A, radial(a, r, r * (.67 * sin(s + v * 3.5) - .41)));
+        };
+        const P = curve(f), a = (1 - u * .79) * power;
+        if (i % 3 === 0) spin('leaf', P, s + f * 6, .58 * sin(s + f * 4), s + now * 5, .133 * size * a, .81, s + f * 4, .084, s);
+        else spark(P, .045 * size, i % 2 ? C.light : C.honey, .97 * a, s + now * 3.9);
+        if (i % 3 === 1) filament(v => curve(max(.03, f - .19 * (1 - v))), 8, .021 * k, i % 2 ? C.mint : C.sap, .71 * a);
+      }
+    }
+    winding.length = 0;
+  }
+  function strike(t, targets) {
+    if (!brwOn() || !t.def || t.def.unit !== 'briarwarden') return;
+    for (const c of targets) {
+      if (hits.length >= 52) break;
+      hits.push({ at: G.time, t, c, first: targets[0] === c, x: ffFoeX(c), z: ffFoeZ(c), h: c.fly ? hitH(c) : 0,
+        seed: tau * rand(G.time * 4 + c.x + c.y * 11), size: sizeOf(c) });
+    }
+  }
+  function strikes(now) {
+    if (!hits.length) return;
+    const k = layer('rootstrike', 'burst');
+    let live = 0;
+    for (const q of hits) {
+      const t = now - q.at;
+      if (t > .82 || t < 0) continue;
+      hits[live++] = q;
+      if (!k) continue;
+      const P = [q.x, q.h + .006, q.z], R = min(.58, .27 + q.size * .145);
+      if (q.first && t < .28) {
+        const A = anchor(q.t, true), heat = (1 - ss(.043, .28, t)) * k;
+        glow(A, .24, C.jade, heat * .72);
+        spark(A, .11, C.light, heat * 1.28, q.seed + t * 7);
+        spill(A, .61, C.sap, heat * .92);
+        if (level) for (let i = 0; i < 4; i++) {
+          const a = q.seed + i * 2.4 + 7 * t;
+          const p = add(A, radial(a, .041 + .52 * t, .61 * t));
+          spark(p, .035, C.honey, heat * .78, a);
+        }
+      }
+      if (q.h) { spark(P, .21, C.light, 1 - ss(0, .24, t), q.seed); continue; }
+      // A cut of roots through the earth reads immediately, even if a hit
+      // killed outright or was made before acquiring the Deep Roots talent.
+      if (q.bound == null) q.bound = q.c.rootT > now && q.c.rootAt >= q.at - .002;
+      erupt(P, t, q.seed, R, k);
+      if (!q.bound) soil(P, R * 1.83, ss(0, .043, t) * (1 - ss(.22, .62, t)), exp(-t * 5), q.seed, t * 3.48);
+      const finish = q.bound ? .24 : .492;
+      if (t >= finish) continue;
+      const e = 1 - ss(.141, finish, t), f = ss(0, .087, t);
+      const n = q.bound ? 2 : 3;
+      for (let j = 0; j < n; j++) {
+        const a = q.seed + j * tau / n, s = q.seed + j * 2.2;
+        const bend = f * e, H = (q.bound ? .34 : .711) * (.78 + .22 * rand(s)) * min(1.5, q.size) * k;
+        const h = .01 + H * (.45 + .55 * e) * (.941 + .155 * exp(-((t - .112) ** 2) * 552));
+        plant('lash', P, a, R, h, bend * 1.18, e, s + t * 5, 1 - e, s, f, j % 2 ? 1 : -1);
+        if (level && e > .1) {
+          const u = sat(bend * 1.18 - .1);
+          const head = tip(P, a, R, h, lashPath(u), s + t * 5, 1 - e, j % 2 ? 1 : -1);
+          glow(head, .139, C.jade, e * .67);
+          spark(head, .063, C.light, e * .94, s + 9 * t);
+          if (!q.bound && f > .16) {
+            const light = ss(0, .048, t) * (1 - ss(.124, .347, t));
+            const curl = v => tip(P, a, R, h, lashPath(u * v), s + t * 5, 1 - e, j % 2 ? 1 : -1);
+            filament(curl, 12, .047 * k, C.sap, light * .88, -t * 4);
+            filament(curl, 12, .016 * k, C.ivory, light, -t * 6, VT.ENERGY);
+            const v = ss(.084, .411, t);
+            const A = tip(P, a, R, H, lashPath(.715), s + .55, 0, j % 2 ? 1 : -1);
+            const p = add(A, radial(a + .68, .36 * out(v), .185 * sin(v * PI) - .571 * v * v));
+            spin('leaf', p, a + t * 7, s + t * 14, t * 13, .177 * k * sin(PI * v), .76, s + 6 * t, .23, s);
+          }
+        }
+      }
+    }
+    hits.length = live;
+  }
+
+  // Talent procs are reported by their own combat callbacks. A runner
+  // must end at the neighbour that actually received the secondary hold.
+  const runners = [], waves = [];
+  function spread(c, o, t) {
+    if (o.rootBy !== t || o.rootAt !== G.time || runners.length >= 32) return;
+    const P = base(c), D = sub(base(o), P), length = hypot(D[0], D[2]);
+    if (length < .04) return;
+    const s = rand(o.x * 6.8 + o.y * 11 + G.time) * tau, side = sin(s) > 0 ? 1 : -1;
+    const end = runnerPath(1);
+    const a = Math.atan2(D[2], D[0]) - side * Math.atan2(end[2], end[0]);
+    runners.push({ at: G.time, P, s, a, side, r: length / hypot(end[0], end[2]) });
+  }
+  function rootburst(x, z) {
+    if (waves.length < 9) waves.push({ P: [x, .006, z], s: tau * rand(4 * x + z + G.time), at: G.time });
+  }
+  function regalia(t, x, z) {
+    const field = { t, x, z, r: 1.05, at: G.time, dur: 2, impact: .051, seed: tau * rand(7 * x + z + G.time) };
+    thicket(field);
+    BRW.thickets.push(field);
+  }
+  function procs(now) {
+    if (!waves.length && !runners.length) return;
+    const k = layer('rootstrike', 'burst');
+    let live = 0;
+    for (const q of runners) {
+      const t = now - q.at;
+      if (t < 0 || t >= .46) continue;
+      runners[live++] = q;
+      if (!k) continue;
+      const { P, s, r, a, side } = q;
+      const u = ss(0, .164, t), drop = ss(.206, .46, t), h = .16 * k;
+      const g = u * (1 - drop), heat = 1 - ss(.146, .39, t);
+      plant('runner', P, a, r, h, 1.19 * g, .53 + .76 * heat, s + t, drop, s, u, side);
+      const p = tip(P, a, r, h, runnerPath(u), s + t, drop, side);
+      glow(p, .197 * k, C.jade, .93 * heat);
+      spark(p, .075 * k, C.honey, .94 * heat, s + 8 * t);
+      if (level && u > .04 && heat > .05) filament(v => tip(P, a, r, h,
+        runnerPath(max(0, u - .62 * (1 - v))), s + t, drop, side), 10, .039 * k, C.mint, .69 * heat);
+    }
+    runners.length = live;
+    live = 0;
+    for (const q of waves) {
+      const t = now - q.at;
+      if (t < 0 || t >= .84) continue;
+      waves[live++] = q;
+      if (!k) continue;
+      const P = q.P, R = 1.2, u = ss(0, .231, t), fade = 1 - ss(.3, .72, t);
+      if (!q.n) q.n = waves.length > 3 ? 4 : [5, 7, 9][level];
+      if (t < .72) soil(P, R * 1.36, ss(0, .069, t) * fade, exp(-t * 7.64), q.s, u);
+      erupt(P, t, q.s, R * .74, k, true);
+      // Outward-running shoots turn up into an open fan of hooked thorns.
+      for (let j = 0; j < q.n; j++) {
+        const s = q.s + j * 2.37, a = q.s + j * tau / q.n + .21 * rand(s);
+        const lag = .037 * rand(s + 2), lift = ss(.048 + lag, .225 + lag, t);
+        const h = (.44 + .29 * rand(s + 8)) * k * (1 - .39 * ss(.2, .55, t));
+        const base = add(P, radial(a, .96 * R, 0)), power = exp(-3.8 * t);
+        const g = lift * (1 - ss(.245 + lag, .588 + lag, t));
+        if (g > 0) plant('lash', base, a + PI, .47 * R, h, 1.18 * g, .52 + power, s + t * 4, 1 - fade, s, lift);
+        if (fade > 0) plant('runner', P, a - .21, R, .25 * k, 1.16 * u * fade, .43 + .94 * power, s + t, 1 - fade, s, u);
+        if (!level || t >= .619) continue;
+        const p = tip(base, a + PI, R * .47, h, lashPath(min(1, g * 1.1)), s + t * 4, 1 - fade);
+        glow(p, .179 * k, C.sap, g * .71);
+        spark(p, .078 * k, C.honey, g, s + t * 7);
+        const v = sat((t - lag) / .57);
+        const A = add(P, radial(a - .21, R * (.18 + out(v)), .13 + .66 * sin(v * PI)));
+        spin('leaf', A, a + t * 7, s + t * 11, t * 9, .164 * k * sin(v * PI), .7, s + t * 6, v * .77, s);
+      }
+    }
+    waves.length = live;
+  }
+
+  // Match the actual targets and hold times. Roots may be extended by a
+  // hero, shortened by resistance, replaced by another spell, or broken early.
+  function thicket(q) {
+    q.held = new Map();
+    let end = 0;
+    for (const c of G.creeps) {
+      if (c.dead || c.rootBy !== q.t || c.rootAt !== q.at || !(c.rootT > q.at) || hypot(c.x - q.x, c.y - q.z) > q.r + .001) continue;
+      const until = min(c.rootT, q.at + (c.rootDur || q.dur));
+      q.held.set(c, until); end = max(end, until);
+      const prior = bindings.get(c);
+      if (prior) prior.until = q.at;
+    }
+    q.dur = end ? end - q.at : min(q.dur, .51);
+  }
+  function grips(now) {
+    const en = BRW.rooted;
+    if (!en.length && !bindings.size) return;
+    const V = sdV('rootstrike', 'roots'), k = layer('rootstrike', 'roots');
+    let other = 0;
+    for (const e of en) {
+      const c = e.c;
+      if (!c || !c.rootBy || !c.rootBy.def || c.rootBy.def.unit !== 'briarwarden') { en[other++] = e; continue; }
+      if (c.dead) continue;
+      // A single thicket owns the shared hold. Only a longer remaining
+      // individual root should still be visible after the field recedes.
+      const bed = BRW.thickets.find(q => q.held && q.held.get(c) > now);
+      if (bed) continue;
+      let q = bindings.get(c);
+      if (!q || now > q.until + .025) {
+        const at = max(c.rootAt ?? now, now - .35);
+        q = { at, until: c.rootT, P: base(c), s: tau * rand(c.x + 19 * c.y + at), r: e.r, h: sizeOf(c),
+          n: max(2, min(7, Math.round(V.count * (en.length > 5 ? .49 : [.56, .76, .84][level])))) };
+        bindings.set(c, q);
+      }
+      q.until = c.rootT;
+      q.P = base(c);
+    }
+    en.length = other;
+    let remaining = bindings.size;
+    for (const [c, q] of bindings) {
+      remaining--;
+      if (c.dead || c.leaked || !(c.rootT > now) || !c.rootBy || !c.rootBy.def || c.rootBy.def.unit !== 'briarwarden') {
+        q.until = min(q.until, now);
+      }
+      const age = now - q.at, left = q.until - now;
+      if (left < -.27 || age < 0) { bindings.delete(c); continue; }
+      if (!k) continue;
+      const P = q.P, H = max(.235, q.h * V.h * 1.13) * k, R = max(.19, min(.7, max(q.h * .337, q.r * V.grip))) * k;
+      const lifetime = max(.03, q.until - q.at), grow = min(max(.09, V.grow * 1.31), lifetime * .48);
+      const wilt = ss(-.055, .26, -left);
+      soil(P, R * 2.15, ss(0, .075, age) * (1 - wilt), .25 + exp(-age * 4), q.s, age / grow);
+      // Reserve a visible coil for each following hold before adding
+      // decorative coils. A dense wave should still show who cannot move.
+      const spare = limits.grip - (batches.grip?.n || 0) - remaining;
+      const count = max(1, min(q.n, spare));
+      for (let i = 0; i < count; i++) {
+        const s = q.s + i * 2.53, yaw = q.s + i * tau / q.n + .28 * rand(s), lag = i * .24 / q.n;
+        const opened = ss(lag, .94 + lag, age / grow), g = opened * (1 - ss(.08 + lag * .4, 1, wilt));
+        if (g <= .001) continue;
+        const strain = sin(5 * age + s), heat = (.315 + .82 * exp(-age * 4) + .08 * strain) * (1 - wilt);
+        const r = R * (1.11 - .14 * opened + .022 * strain + .085 * wilt);
+        const h = H * (.81 + .31 * rand(s + 2)) * (1 + .027 * strain - .21 * wilt);
+        const wave = frac(age * .99 + lag + i * .218) * 1.5 - .22, side = i === 0 ? -1 : 1;
+        plant('grip', P, yaw, r, h, g * 1.19, heat, age + s, wilt, s, wave, side);
+        if (level && g > .11) {
+          const u = min(g * .99, max(.05, wave)), p = tip(P, yaw, r, h, gripPath(u), age + s, wilt, side);
+          const amp = (1 - wilt) * ss(.09, .31, u) * (1 - ss(.79, 1, u));
+          glow(p, .192, C.jade, .47 * amp);
+          spark(add(p, UP, .078), .065, C.light, .94 * amp, s + age * 4);
+        }
+      }
+      if (level && wilt < .98) {
+        // Pollen escapes between the coils as they tighten.
+        for (let i = 0; i < (level === 2 ? 9 : 5); i++) {
+          const s = q.s + i * 2.4, u = frac(age * (.84 + .59 * rand(i + 5)) + rand(s));
+          const a = s + 1.26 * u, r = R * (1.36 - .27 * u + .17 * sin(s + u * 6));
+          const c = add(P, radial(a, r, .026 + u * (.72 + .29 * rand(i)) * H));
+          const alpha = sin(PI * u) * ss(0, .25, age) * (1 - wilt);
+          spark(c, .027 + .031 * rand(i + 7), i % 3 ? C.light : C.honey, alpha * .9, s + age * 3);
+          if (i % 3 === 1) glow(c, .098, C.sap, .31 * alpha);
+        }
+      }
+      if (level && age < .46) {
+        const p = add(P, UP, .14 + H * .35 * ss(0, .32, age));
+        glow(p, R * 1.36, C.jade, .24 * (1 - ss(.09, .46, age)));
+      }
+    }
+  }
+
+  // The pollen light and shed petals originate at the same leaning flower
+  // axis as the solid mesh, regardless of the height of an individual cane.
+  function roseHead(P, a, r, h, s, phase) {
+    const tilt = .55 + .22 * sin(2.83 * s) + .052 * sin(3.2 * phase + s), az = .963 + .19 * sin(3.72 * s);
+    const scale = max(.68, min(1.27, .94 * sqrt(r))) * (1 + .113 * sin(3.8 * s));
+    const base = .115 * scale * roseSize;
+    return add(tip(P, a, r, h, crownPath(.642), phase, 0),
+               radial(a + az, base * sin(tilt), base * cos(tilt)));
+  }
+  // The last few petals break free of the crown while the roots withdraw.
+  // Evaluate the attachment at release so they never follow the retreating tip.
+  function petals(P, a, r, h, s, phase, t, k) {
+    if (!level || t < 0 || t > .45) return;
+    const start = roseHead(P, a, r, h, s, phase);
+    for (let j = 0; j < level; j++) {
+      const seed = s * 1.62 + j * 2.87;
+      const u = sat((t - .068 * rand(seed)) / (.291 + .092 * rand(seed + 4)));
+      if (u <= 0 || u >= 1) continue;
+      const angle = seed + .46 * sin(5 * u + seed);
+      const p = add(start, radial(angle, (.085 + .206 * rand(seed + 6)) * out(u), .12 * sin(PI * u) - .47 * u * u));
+      p[0] += .194 * u * u;
+      p[1] = max(.021, p[1]);
+      const d = ss(0, .12, u) * (1 - ss(.52, 1, u));
+      spin('leaf', p, seed + 3 * u, 1.17 * sin(4 * u + seed), seed + u * 6.38, .128 * k * d, .66 - .53 * u, seed + u * 4, .41 * u, seed, 1);
+      if (!j) spark(p, .041 * k, C.honey, .63 * d, seed + 6 * u);
+    }
+  }
+  function thickets(now) {
+    if (!BRW.thickets.length) return;
+    const V = sdV('thicket', 'brambles'), k = layer('thicket', 'brambles'), burst = layer('thicket', 'burst');
+    roseSize = max(0, min(1.4, V.roseSize ?? 1));
+    petalBlush = max(0, min(1.7, V.petalBlush ?? 1));
+    const rate = max(.4, min(1.8, V.unfurlRate ?? 1));
+    let live = 0;
+    for (const q of BRW.thickets) {
+      const age = now - q.at;
+      if (q.held && q.held.size && age < q.dur) {
+        let last = 0;
+        for (const [c, end] of q.held) if (!c.dead && !c.leaked) last = max(last, min(c.rootT || now, end));
+        q.dur = min(q.dur, max(now, last) - q.at);
+      }
+      const tail = age - q.dur;
+      if (age < 0 || tail > .46) continue;
+      BRW.thickets[live++] = q;
+      const P = [q.x, .006, q.z], R = q.r;
+      // A visible root knot forms at once. The shoot racing up the outer
+      // stems is synchronised to wizbolt's arrival after the staff drive.
+      if (q.impact == null) q.impact = q.t && q.t._wizId === 'thicket' && abs(q.t._wizAt - q.at) < .04 ? (q.t._wizD || 0) + .16 : .18;
+      const impact = min(q.impact, q.dur * .57);
+      const strikeT = age - impact, wilt = ss(-.06, .43, tail);
+      if (burst) {
+        gain = sdV('thicket', 'burst').glow ?? 1;
+        if (strikeT >= 0) erupt(P, strikeT, q.seed, R * .8, burst, true);
+        if (strikeT < .16) glow(add(P, UP, .08), R * .7, C.mint, .23 * ss(0, .1, age) * (1 - ss(0, .16, strikeT)));
+      }
+      if (!k) continue;
+      gain = V.glow ?? 1;
+      // Leave earth under the withdrawing roots until the last tip sinks.
+      soil(P, R * 1.53, ss(0, impact + .05, age) * (1 - ss(.192, .453, tail)), .31 + .84 * exp(-abs(strikeT) * 6), q.seed, age / (impact + .29));
+      const rim = max(4, min(11, Math.round(V.rim * (level ? 1 : .7))));
+      const spokes = max(3, min(10, Math.round((V.count - V.rim) * (level === 2 ? 1 : .7))));
+      const outer = R * .942, spread = max(.085, V.spread);
+      for (let j = 0; j < spokes; j++) {
+        const s = q.seed + j * 1.231, a = q.seed + j * tau / spokes + .25 * rand(s);
+        const birth = rand(s) * .095, f = ss(birth, impact + spread * .37, age);
+        const h = .2 + .19 * rand(22 + s) + .11 * exp(-abs(strikeT - .07) * 8);
+        plant('runner', P, a, outer, h * k, f * 1.19 * (1 - ss(0, .36, tail)), .34 + .65 * exp(-abs(strikeT) * 6), s + age, wilt, s, f);
+        if (level && f > 0 && f < 1) {
+          const p = add(P, radial(a + .135 * sin(f * 5), f * outer, .07 + .1 * f));
+          glow(p, .16, C.sap, .36);
+          spark(p, .058, C.light, .74, s);
+        }
+      }
+      for (let j = 0; j < rim; j++) {
+        const s = q.seed + j * 1.731;
+        const a = q.seed + j * tau / rim + .1 * (rand(s) - .5);
+        const birth = impact * .61 + spread * (.11 + .64 * rand(s + 4));
+        const u = (age - birth) / max(.19, V.grow * 1.54), e = ss(0, .94, u), d = ss(.005 + .08 * rand(s), .423, tail);
+        const g = e * (1 - d);
+        const height = V.h * k * 1.236 * (.74 + .58 * rand(s + .6)), r = outer * (.97 + .04 * rand(s + 4));
+        if (tail >= 0 && q.dur - birth > V.grow * 1.35) {
+          const h0 = height * (1 + .036 * sin(s + q.dur * 4));
+          if (roseSize > 0) petals(P, a, r, h0, s, q.dur + s, tail, k * roseSize);
+          const fade = ss(.065, .21, tail) * (1 - ss(.234, .45, tail));
+          if (level && fade > .01 && accent()) {
+            const w = .29 * r * (1 + tail);
+            const foot = add(P, radial(a + .15, r * .835, .045 + tail * .11));
+            vfxSprite(VX, ...foot, w, w * .47, s + tail, C.dirt, .36 * fade, VT.PUFF, 0, .074);
+          }
+        }
+        if (g < .001) continue;
+        const h = height * (1 + .09 * exp(-((u - .84) ** 2) * 31) + .036 * sin(s + age * 4) - d * .28);
+        const sweep = frac((age - birth) * .92 + .03 * j) * 1.65 - .18;
+        const heat = (.36 + .83 * exp(-abs(age - impact - .09) * 5)) * (1 - wilt);
+        const opening = ss(.659, 1.611 + .189 * rand(s + 12), .659 + (u - .659) * rate);
+        plant('crown', P, a, r, h, 1.2 * g, heat, age + s, wilt, s, sweep, 1, opening);
+        if (level && wilt < 1) {
+          const A = tip(P, a, r, h, crownPath(sat(1.14 * g - .047)), age + s, wilt);
+          const flare = (1 - ss(.84, 1.39, u)) * ss(.1, .71, u);
+          glow(A, .194, C.sap, flare * .68);
+          spark(A, .086, C.light, flare * .93, s + age * 4);
+          if (roseSize > 0 && opening > .53 && g > .85 && tail < .01) {
+            const bud = roseHead(P, a, r, h, s, age + s);
+            const light = ss(.53, .90, opening) * (1 - wilt) * (1 - ss(-.128, .003, tail));
+            // A glint crosses a single stamen, leaving the rest of the
+            // head in shade. Pollen lifts and drifts clear of the petals.
+            const glint = ss(.53, .78, opening) * (1 - ss(.77, 1, opening));
+            glow(bud, .092 * roseSize, C.honey, .21 * light);
+            spark(bud, .028 * roseSize, C.ivory, .88 * glint, s + age);
+            const f = frac((age - birth) * 1.53 + .57 * s);
+            const mote = add(bud, radial(s + f * 2, .097 * f, .189 * f));
+            spark(mote, .028 * k * roseSize, C.honey, light * .75 * sin(PI * f), s + age * 3);
+          }
+        }
+      }
+      if (level && strikeT > -.09 && tail < .34) {
+        const dt = strikeT + .09;
+        for (let i = 0; i < (level === 2 ? 17 : 9); i++) {
+          const seed = q.seed + i * 4.57, u = frac(.88 * dt + rand(seed)), a = seed + u * .92;
+          const f = sin(u * PI) * ss(0, .18, dt) * (1 - ss(-.1, .34, tail));
+          const p = add(P, radial(a, (.64 + rand(i + 17) * .38) * R, .09 + u * (.61 + .56 * rand(i))));
+          spark(p, .022 + .031 * rand(i), i % 3 ? C.light : C.honey, f, seed + dt * 3);
+          if (i % 3 === 0) glow(p, .081, C.jade, .43 * f);
+        }
+      }
+    }
+    BRW.thickets.length = live;
+  }
+
+  // Each moth owns a destination in a loose volume. It hovers, darts to a
+  // nearby perch, then hovers again. No motion depends on the projected
+  // distance to the target. A spread lifts these same insects into flight.
+  function hover(i, time, s, r) {
+    const a = i * 2.399963 + .09 * sin(s) + s * .02, d = r * (.19 + .81 * sqrt(frac(i * .75487766 + .13)));
+    const beat = time * (.85 + .68 * rand(s + 12)) + rand(s + 1), j = floor(beat);
+    const u = ss(.14, .72, frac(beat)), l = s + j * 4.55;
+    const drift = (k) => lerp(rand(l + k), rand(l + 4.55 + k), u) - .5;
+    const x = d * cos(a) + r * (.43 * drift(2.7) + .077 * sin(time * 3.15 + s));
+    const z = d * sin(a) + r * (.41 * drift(11.5) + .082 * cos(time * 3.62 + 2 * s));
+    const y = .44 * drift(3.4) + .095 * sin(5.27 * time + s) + .069 * sin(time * 8 + 2 * s) + .34 * (rand(s + 54) - .5);
+    return [x, y, z];
+  }
+  // Time a few dives to the zone's real damage beats. Each insect returns
+  // to its own patch of air, even when a walker dies mid-dive.
+  function sting(z, b, i, s, now, level) {
+    if (!level || !(z.hitAt > 0) || now < z.mv + z.mvT) return 0;
+    if (!b.dive && z.in?.size && z.hitAt - now < .25 && z.hitAt >= now && (i + floor(z.hitAt - z.settle + .5)) % 6 === 0) {
+      const list = [];
+      for (const c of z.in) if (!c.dead && !c.leaked) list.push(c);
+      if (list.length) {
+        const c = list[floor(rand(s + z.hitAt) * list.length)];
+        b.dive = { c, at: z.hitAt + .038 * rand(s) };
+      }
+    }
+    const d = b.dive;
+    if (!d) return 0;
+    const t = now - d.at;
+    if (t > .41) { b.dive = null; return 0; }
+    if (!d.c.dead && !d.c.leaked && z.in?.has(d.c)) {
+      d.point = add(base(d.c), radial(s, .21 * sizeOf(d.c), sizeOf(d.c) * (.76 + .14 * rand(s))));
+    }
+    if (!d.point) return 0;
+    const f = ss(-.25, 0, t) * (1 - ss(.01, .41, t));
+    if (t >= 0 && t < .28) {
+      const power = (1 - ss(0, .28, t));
+      glow(d.point, .209, C.honey, .45 * power);
+      spark(d.point, .092, C.ivory, 1.14 * power, s + 7 * t);
+      for (let j = 0; j < 3; j++) {
+        const A = add(d.point, radial(s + 2.4 * j, t * .8, t * (.87 + j * .19)));
+        spark(A, .044, C.honey, power, s + t * 6);
+      }
+    }
+    return f;
+  }
+  function moths(now) {
+    if (!BRW.moths.length) return;
+    const V = sdV('constrict', 'moths'), dust = sdV('constrict', 'veil');
+    const veil = layer('constrict', 'veil'), k = layer('constrict', 'moths');
+    let live = 0;
+    for (const q of BRW.moths) {
+      const z = q.z, age = now - q.at, dt = min(.15, max(0, now - (q.clock ?? now)));
+      q.clock = now;
+      const alive = q.t && q.t.ab && q.t.ab.zones.includes(z);
+      if (!alive && q.end == null) q.end = min(now, z.until);
+      const exit = now - (q.end ?? z.until);
+      if (exit > .85 || age < 0) continue;
+      BRW.moths[live++] = q;
+      let top = .62;
+      for (const c of G.creeps) if (!c.dead && !c.fly && hypot(c.x - z.tx, c.y - z.tz) < z.r + .37)
+        top = max(top, sizeOf(c) + ffFoeY(c));
+      const H = max(V.h, top + .188 + .5 * (V.h - .62));
+      const goal = [z.tx, H, z.tz];
+      const departure = min(.196, q.T * .27);
+      if (!q.flock) {
+        q.goal = goal;
+        q.n = max(1, min(36, Math.round(V.count * [.72, 1.21, 1.72][level])));
+        q.flock = Array.from({ length: q.n }, () => ({}));
+      }
+      const jump = q.mv != null && q.mv !== z.mv;
+      if (jump) {
+        q.old = q.goal; q.goal = goal;
+        for (const f of q.flock) { f.A = f.P; f.dive = null; }
+      }
+      q.mv = z.mv;
+      q.goal = mix(q.goal, goal, 1 - exp(-dt * 9.6));
+      const first = !q.old, start = first ? departure : 0, elapsed = now - z.mv;
+      const progress = sat((elapsed - start) / max(.06, z.mvT - start));
+      const duration = max(.06, z.mvT - start), palm = anchor(q.t, true);
+      const gathering = first ? ss(0, departure, age) * (1 - ss(.18, .52, age)) : 0;
+      gain = V.glow ?? 1;
+      if (k && gathering > 0) {
+        spark(palm, .12 * k, C.ivory, gathering * 1.26, age * 5);
+        glow(palm, .29 * k, C.honey, gathering * .39);
+        spill(palm, .59, C.honey, gathering * .95);
+      }
+      for (let i = 0; i < q.n; i++) {
+        const b = q.flock[i], s = q.seed + i * 4.735, fracI = i / max(1, q.n - 1);
+        const lag = fracI * (first ? .58 : .24) * duration, flight = elapsed - start - lag;
+        // Stagger the next flight without hiding insects still hovering at the old site.
+        if (first && flight < 0) continue;
+        if (!b.A) b.A = palm.slice();
+        const T = duration * (1 - fracI * (first ? .31 : .16)), u = sat(flight / T);
+        const a = age * V.speed, disperse = ss(.02, .78, exit - rand(s + 48) * .12), fade = 1 - dispersedFade(exit, s);
+        const leader = i % 7 === 0;
+        const w = V.wing * (leader ? .99 : .54 + .25 * rand(s + 4)) * k * (first ? ss(0, .079, flight) : 1) * fade;
+        const loc = hover(i, a, s, z.r);
+        const dive = exit < 0 || b.dive ? sting(z, b, i, s, now, level) : 0;
+        const B = dive > 0 ? mix(add(q.goal, loc), b.dive.point, dive) : add(q.goal, loc);
+        const f = ss(0, 1, u), bump = 4 * f * (1 - f);
+        const pos = mix(b.A, B, f);
+        const bend = .107 * sin(s + a * 6);
+        pos[0] += bump * (bend - .12) + disperse * .55 * cos(s);
+        pos[1] += bump * ((first ? .32 : .48) + .21 * cos(s)) + disperse * (.41 + .52 * rand(s + 2));
+        pos[2] += bump * (.189 * cos(s * 3) + .074 * sin(a * 12 + s)) + disperse * .58 * sin(s);
+        const A = b.P || b.A, vel = sub(pos, A);
+        if (b.yaw == null) b.yaw = Math.atan2(B[0] - b.A[0], b.A[2] - B[2]);
+        const moving = hypot(vel[0], vel[2]);
+        if (dt > 0) {
+          const angle = moving > .11 * dt ? Math.atan2(vel[0], -vel[2]) : b.yaw;
+          const turn = Math.atan2(sin(angle - b.yaw), cos(angle - b.yaw));
+          const response = 1 - exp(-dt * 10);
+          b.speed = lerp(b.speed || 0, moving / dt, response);
+          b.yaw += turn * response;
+          b.roll = lerp(b.roll || 0, .52 * sin(turn), response);
+          b.pitch = lerp(b.pitch || 0, .36 * Math.atan2(vel[1], moving + .01 * dt), response);
+        }
+        b.P = pos;
+        if (w < .002) continue;
+        const phase = age * (32 + 11 * rand(s + 4)) + s + .81 * sin(age * 6 + s);
+        spin('luna', pos, b.yaw, (b.pitch || 0) + .14 * cos(phase), .28 * sin(a * 4 + s) + (b.roll || 0), w, .35 + .22 * bump + .21 * dive, phase, 0, s);
+        if (i % 2 === 0 || bump > .08 || leader) glow(pos, w * 1.63, leader ? C.mint : C.ivory, .177 + .159 * bump);
+        // Only the largest luna moths leave persistent trails of wing dust.
+        // Retain actual world positions with a time cap instead of rebuilding
+        // the previous curve at the current orientation.
+        if (level && leader) {
+          const path = b.path || (b.path = []);
+          if (!path.length || now - path[path.length - 1].t >= .023) path.push({ p: pos, t: now });
+          while (path.length && path[0].t < now - .23) path.shift();
+          if (path.length >= 3) {
+            // Connect the latest sub-frame of flight. A pause preserves
+            // both the wake's intensity and the position of its wisps.
+            const rush = sat((b.speed || 0) * .35), amplitude = (.14 + .61 * rush) * fade;
+            const fresh = now > path[path.length - 1].t;
+            const n = path.length - 1 + (fresh ? 1 : 0);
+            const curve = v => { const j = Math.round(n * v); return j < path.length ? path[j].p : pos; };
+            filament(curve, n, .036, C.honey, amplitude);
+            if (rush > .2) filament(curve, n, .075, C.mint, .31 * amplitude);
+            const dustP = path[0].p;
+            spark(dustP, .042, C.ivory, amplitude * 1.27, phase * .14);
+            if (level === 2) for (let j = 0; j < 3; j++) {
+              const t = frac(age * 3.73 + j / 3 + rand(s));
+              const near = path[min(path.length - 1, j)].p;
+              const p = add(near, radial(s + j * 2.4, .104 * t, -.181 * t * t));
+              spark(p, .031, C.honey, sin(PI * t) * amplitude, phase * .31 + j);
+            }
+          }
+        }
+        if (level && bump > .02 && !leader && i % 3 === 0) {
+          const trail = min(.24, T * .35) / T;
+          filament(v => {
+            const x = max(0, u - trail * (1 - v)), y = ss(0, 1, x), z = 4 * y * (1 - y), p = mix(b.A, B, y);
+            p[0] += z * (bend - .12); p[1] += z * ((first ? .32 : .48) + .21 * cos(s));
+            p[2] += z * (.189 * cos(s * 3) + .074 * sin(a * 12 + s));
+            return p;
+          }, 7, .034, i % 2 ? C.ivory : C.mint, .86 * bump);
+        }
+        if (veil && level && flight > .06 && exit < .6) {
+          gain = dust.glow ?? 1;
+          const u = frac(a * 1.47 + rand(s)), bloom = sin(PI * u) * fade * ss(0, .26, flight);
+          const p = add(pos, radial(s + u * .6, .087 + u * .131, -.038 - u * .43));
+          spark(p, veil * (.033 + .022 * rand(s + 6)), i % 3 ? C.honey : C.mint, bloom * dust.a * 1.24, s + a * 2.6);
+          gain = V.glow ?? 1;
+        }
+      }
+      if (veil && progress > .3 && exit < .68) {
+        gain = dust.glow ?? 1;
+        const amount = ss(.3, 1, progress) * (1 - ss(0, .68, exit));
+        const c = mix(q.old || palm, q.goal, ss(0, 1, progress));
+        const n = max(1, Math.round(dust.count * (level ? 1 : .5)));
+        for (let i = 0; i < n; i++) {
+          const s = q.seed + i * 3.8, p = add(c, radial(s + .29 * sin(age + s), z.r * .48, .16 * cos(s + age * 3) - .14));
+          const w = z.r * dust.w * .53 * veil;
+          if (accent()) vfxSprite(VX, ...p, w, w * dust.thick * 1.3, s + age * .2, i % 2 ? C.ivory : C.mint, .13 * dust.a * amount * gain, VT.WISP, 1, .14);
+        }
+        if (level) {
+          const mist = level === 2 ? 24 : 11;
+          for (let i = 0; i < mist; i++) {
+            const s = q.seed + 2.73 * i, u = frac(.92 * age + rand(s));
+            const p = add(c, radial(s + .38 * u, (.37 + .66 * rand(i + 3)) * z.r, .24 - u * (.81 + .47 * rand(i + 11))));
+            const a = amount * sin(u * PI) * dust.a;
+            spark(p, .038 * veil, i % 4 ? C.ivory : C.mint, a * 1.17, s + u * 4);
+            if (i % 4 === 0) glow(p, .115 * veil, C.honey, a * .34);
+          }
+        }
+        spill(c, z.r * 1.42, C.honey, .42 * amount);
+      }
+    }
+    BRW.moths.length = live;
+  }
+  function dispersedFade(exit, s) { return ss(.24, .68, exit - rand(s + 48) * .12); }
+
+  // Travel down the staff axis into a tightening helix round the target.
+  // Sample both animated endpoints while the green stream is still attached.
+  function stream(q, age, B, k) {
+    if (!k || age > q.T + .39) return;
+    const V = sdV('briarfield', 'stream'), T = q.T;
+    const A = anchor(q.t, false), D = norm(sub(B, A)), U = norm(cross(D, abs(D[1]) > .94 ? EAST : UP)), Y = cross(U, D);
+    const wind = ss(.01, .125, age) * (1 - ss(.31, .6, age));
+    if (wind > 0) {
+      glow(A, .29 * k, C.jade, wind * .66);
+      spark(A, .113 * k, C.light, wind * 1.22, q.seed + age * 5);
+      spill(A, .7, C.jade, wind * 1.12);
+    }
+    const start = min(.115, T * .4), front = sat((age - start) / (T - start)), back = ss(T + .035, T + .35, age);
+    if (front <= 0 || back >= 1) return;
+    function strand(u, offset, width) {
+      const p = mix(A, B, u), a = offset + u * 7.55 - age * 12;
+      const r = (.136 + .039 * sin(4 * u + q.seed) + .022 * cos(11 * u - age * 7)) * sin(PI * u) * width;
+      p[1] += .156 * sin(u * PI);
+      return add(add(p, U, r * cos(a)), Y, r * sin(a));
+    }
+    const power = ss(0, .14, front) * (1 - back * .75);
+    for (let i = 0; i < (level ? 4 : 2); i++) {
+      const path = u => strand(lerp(back, front, u), q.seed + i * 2.39996, i === 0 ? .26 : 1);
+      filament(path, 19, (i === 0 ? .223 : .066) * k, i === 0 ? C.jade : i === 2 ? C.honey : C.mint, (i === 0 ? .61 : .56) * power, -age * 3.7);
+      if (level && i === 0) filament(path, 19, .123 * k, C.mint, .53 * power, -age * 5.4, VT.ENERGY);
+      filament(path, 19, (i === 0 ? .037 : .013) * k, i ? C.light : C.ivory, power * .94, -age * 4, VT.ENERGY);
+    }
+    const n = Math.round(V.leaves * (level === 2 ? 3.1 : 1.83));
+    for (let j = 0; j < n; j++) {
+      const time = (age - start - j * .325 / n) / (T - start);
+      if (time <= 0 || time > 1) continue;
+      const seed = q.seed + j * 2.4, u = ss(0, 1, time), f = sin(time * PI);
+      const p = strand(u, seed, 1.56);
+      const scale = V.w * k * (.48 + .49 * rand(seed)) * ss(0, .2, time) * (1 - ss(.74, 1, time));
+      const yaw = Math.atan2(D[0], -D[2]);
+      spin('leaf', p, yaw + .41 * sin(seed + u * 7), D[1] + .42 * cos(u * 10 + seed), seed + 7 * u, scale, .77, seed + u * 6, .45 * u, seed);
+      if (level) {
+        const dir = norm(sub(strand(min(1, u + .03), seed, 1.56), strand(max(0, u - .03), seed, 1.56)));
+        spark(add(p, UP, -.035), .047, j % 2 ? C.honey : C.light, f, seed + u * 4);
+        if (j % 2) filament(v => strand(max(0, u - (1 - v) * .21), seed, 1.56), 6, .036 * k, C.sap, f * .68);
+        if (j % 3 === 0 && accent()) vfxStreak(VX, ...p, ...dir, .11, .015, C.light, f, VT.SPARK, 1);
+      }
+    }
+    const head = strand(front, q.seed, .18);
+    glow(head, .23 * k, C.sap, .65 * power);
+    spark(head, .096 * k, C.ivory, power * .95, q.seed);
+  }
+  function withers(now) {
+    if (!BRW.withers.length) return;
+    const ks = layer('briarfield', 'stream'), k = layer('briarfield', 'leaves'), V = sdV('briarfield', 'leaves');
+    let live = 0;
+    for (const q of BRW.withers) {
+      const c = q.c, age = now - q.at;
+      if (!c || c.dead || c.leaked || age < 0) continue;
+      const since = age - q.T;
+      if (since > .08 && q.end == null && !(c.gvcWithT > now)) q.end = c.gvcWithT > q.at ? min(c.gvcWithT, now) : now;
+      if (q.end != null && now - q.end > .78) continue;
+      BRW.withers[live++] = q;
+      const B = center(c);
+      if (!q.echo) {
+        gain = sdV('briarfield', 'stream').glow ?? 1;
+        stream(q, age, B, ks);
+      }
+      if (since < 0 || !k) continue;
+      gain = V.glow ?? 1;
+      const H = sizeOf(c), R = max(.26, min(.85, H * .373));
+      const dur = max(.5, c.gvcWithD || 5), elapsed = max(0, now - (c.gvcWith0 ?? (q.at + q.T)));
+      const end = q.end ?? (c.gvcWithT > 0 ? c.gvcWithT : now + dur);
+      const phase = sat(elapsed / dur), decay = q.echo ? .56 + .44 * phase : ss(.06, .94, phase), peel = ss(-.18, .76, now - end);
+      const pulse = exp(-frac(elapsed) * 6.2) * (1 - peel), flare = exp(-since * 4.1), arrival = ss(0, .21, since);
+      const col = mix(C.mint, C.rust, decay), high = mix(C.light, C.honey, decay);
+      if (q.echo && age < .36 && level) {
+        const p = u => {
+          const x = lerp(sat((age - .13) / .22), sat(age / .17), u);
+          return add(mix(q.echo, B, x), UP, sin(PI * x) * .23);
+        };
+        filament(p, 11, .056 * k, C.rust, 1 - ss(.14, .33, age), -2 * age);
+        spark(p(1), .133 * k, C.honey, 1 - ss(.13, .33, age), age * 6);
+      }
+      glow(B, .71 * H, col, .36 * flare + .133 * pulse);
+      spill(B, max(.85, H), col, (.34 + phase * .44) * pulse + flare * 1.04);
+      // Twisting ribs of sap pass in front of and behind the silhouette.
+      // Each damage beat contracts them and releases amber flecks.
+      const power = arrival * (1 - peel), seed = q.seed;
+      const sweep = (u, side, jitter = 0, spread = 0) => {
+        const a = seed + PI * side + since * 2.25 + u * 4.91 + .136 * sin(u * 8 + since * 3.77) + jitter;
+        const r = R * (1.04 + .094 * sin(a * 2 + since) + .39 * peel + .58 * flare - .164 * pulse + spread);
+        const y = (.474 - .868 * u + .067 * sin(a + side) - peel * .47) * H;
+        return add(B, radial(a, r, y));
+      };
+      for (let i = 0; i < (level ? 2 : 1); i++) {
+        const path = u => sweep(u, i);
+        const e = power * (.43 + .62 * pulse + .12 * phase) * (q.echo ? .71 : 1);
+        filament(path, 21, .127 * k, col, .5 * e, -since * .72);
+        filament(path, 21, .029 * k, high, e, -since * 1.72, VT.ENERGY);
+        if (level) filament(u => sweep(u, i, .13 * sin(13 * u + since * 5), .09), 19, .022 * k, col, .67 * e, -since * .93);
+        // A bright point takes one trip down each helix per damage interval.
+        const f = frac(elapsed + i * .14), tip = path(f);
+        const light = sin(PI * f) * power;
+        glow(tip, .209 * k, col, light * .59);
+        spark(tip, .099 * k, high, light * 1.1, seed + since * 3);
+        if (level) filament(u => path(max(0, f - .29 * (1 - u))), 9, .038 * k, high, light * .88);
+      }
+      if (level && peel < .99) {
+        const n = q.echo ? 6 : level === 2 ? 16 : 10;
+        for (let i = 0; i < n; i++) {
+          const s = seed + i * 2.4, u = frac(elapsed + rand(s) * .16);
+          const p = sweep(.13 + .72 * rand(s + 1), i % 2, s, .79 * out(u) + .12 * rand(s + 8));
+          p[1] += (.44 + .25 * rand(s)) * u - .98 * u * u;
+          if (p[1] < .014) continue;
+          const a = power * (1 - ss(.03, .86, u));
+          spark(p, (.026 + .038 * rand(s + 4)) * k, i % 4 === 0 ? col : high, a, s + since * 7);
+          if (i % 3 === 0 && u < .5) glow(p, .129 * k, col, .39 * a);
+          if (u < .26 && accent()) vfxStreak(VX, ...p, p[0] - B[0], .29, p[2] - B[2], .116 * (1 - u * 3), .016, high, .84 * a, VT.SPARK, 1);
+        }
+      }
+      const n = Math.round(V.count * (level === 2 ? 3 : level ? 1.84 : 1) * (q.echo ? .55 : 1));
+      if (!q.shed) q.shed = [];
+      for (let i = 0; i < n; i++) {
+        const s = seed + 2.39996 * i, f = rand(s + 8);
+        const life = 1.42 + .83 * f, t = since / life + frac(.381966 * i + .13 * seed), loop = floor(t), u = frac(t);
+        const branch = s + loop * 4.37;
+        const release = ss(.58, .78, u), scatter = ss(.66, .96, u) + peel;
+        const a = (rand(branch) - .5) * .72 + .16 * sin(t * 8 + s);
+        const offset = .076 + .19 * rand(s + 3) + .13 * sin(u * 14 + s);
+        const p = sweep(u * .94, i % 2, a, offset + .42 * scatter);
+        const latch = q.shed[i];
+        if (!latch) q.shed[i] = { loop, B };
+        else if (u < .58 || latch.loop !== loop) { latch.loop = loop; latch.B = B; }
+        if (release > 0) {
+          const base = q.shed[i].B;
+          p[0] += (base[0] - B[0]) * release + .119 * sin(u * 17 + s) * scatter;
+          p[2] += (base[2] - B[2]) * release + .083 * cos(u * 13 + s) * scatter;
+          p[1] = max(.021, p[1] + (base[1] - B[1]) * release - .31 * scatter * H);
+        }
+        const tinge = sat(decay * .93 + .25 * u + .18 * (rand(s + 2) - .5) + peel);
+        const size = V.w * k * (.54 + f * .64) * ss(0, .089, u) * (1 - ss(.815, 1, u)) * power;
+        const roll = sin(s + 10 * u) * 1.34 + u * 6.6;
+        const yaw = Math.atan2(p[2] - B[2], p[0] - B[0]);
+        spin('leaf', p, -yaw + PI, .48 * cos(yaw) + .64 * sin(7 * u), roll, size, .31 + .76 * pulse + .12 * f, s + since * 4, tinge, s);
+        if (i % 2 === 0) {
+          const P = add(p, radial(s, .062, .05 * u));
+          spark(P, .056 * k, high, arrival * min(1, size * 6) * (.61 + .47 * pulse), s + since * 4);
+          if (level) glow(P, .136 * k, col, .31 * min(1, size * 6));
+        }
+        if (level && i % 3 === 0 && accent()) {
+          const fade = sin(PI * u) * power;
+          vfxSprite(VX, ...p, .214 * k, .25 * k, s + u * 2, C.soot, (.18 + .31 * decay) * fade, VT.SMOKE, 0, .087);
+        }
+      }
+    }
+    BRW.withers.length = live;
+  }
+  // Critical hits keep the gold cue. A prismatic spark at the hit and a soft
+  // pool on the ground take the place of the large, ground-clipped billboard.
+  const pulses = [];
+  // Keep the regular game flinch and damage timing. Replace only the white
+  // overlay for this caster, so scales and armour stay legible at impact.
+  const reacting = new WeakMap();
+  function impact(c, src) {
+    if (src?.def?.unit === 'briarwarden' && api.on && brwOn()) reacting.set(c, G.time);
+    else reacting.delete(c);
+  }
+  function tint(c, t) {
+    if (!api.on || !reacting.has(c) || abs(G.time - reacting.get(c)) > .15 || c.stunT > 0 && c.frostT > 0) return false;
+    const h = sat(c.hit / .14);
+    const amber = c.gvcWithT > G.time ? sat(c.gvcWithK || 0) : c.gvcCloudT > G.time ? .57 : .071;
+    t[0] *= 1 + (.37 + amber * .86) * h;
+    t[1] *= 1 + (1.36 - amber * .756) * h;
+    t[2] *= 1 + (.41 - amber * .26) * h;
+    t[3] = max(t[3], .059 * h);
+    return true;
+  }
+  function critical(c, src) {
+    if (!api.on || src?.def?.unit !== 'briarwarden' || !brwOn() || pulses.length >= 32) return false;
+    const P = base(c);
+    P[1] = max(.19, hitH(c), sizeOf(c) * .56);
+    pulses.push({ at: G.time, P, H: sizeOf(c), s: tau * rand(c.x + G.time * 23), kind: 'crit' });
+    return true;
+  }
+  // Pull the last coils into the dying victim until the delayed burst.
+  // The simulation still owns the instant of the burst and all secondary hits.
+  function finale(c, src) {
+    const killed = src?.def?.unit === 'briarwarden';
+    if (!api.on || pulses.length >= 32 || (!killed && !(c.gvcWithT > G.time) && !(c.rootT > G.time)) || !brwOn()) return false;
+    const root = c.rootT > G.time && c.rootBy?.st?.caps?.rootburst && G.rbN < 10;
+    const main = c.gvcWithT > G.time && c.gvcWithBy?.ab?.zones?.some(z => z.k === 'briarfield' && z.main === c);
+    if (!root && !main && !killed) return false;
+    const dust = !root && !main && c.gvcCloudT > G.time, dry = !root && !main && c.gvcWithT > G.time;
+    const V = main || dry ? sdV('briarfield', 'crumble') : dust ? sdV('constrict', 'veil') : sdV('rootstrike', 'burst');
+    if (V._g && !V.on) return false;
+    const P = center(c);
+    if (root && !main) P[1] = .27;
+    const last = main && BRW.withers.find(q => q.c === c);
+    pulses.push({ at: G.time, P, H: sizeOf(c), s: last ? last.seed + (G.time - last.at - last.T) * 2.25 : tau * rand(c.x + c.y), kind: main ? 'curse' : root ? 'root' : dry ? 'dry' : dust ? 'dust' : 'spray' });
+    return true;
+  }
+  function contacts(now) {
+    let live = 0;
+    for (const q of pulses) {
+      const { P, s, kind } = q, t = now - q.at;
+      const crit = kind === 'crit', curse = kind === 'curse';
+      const spray = kind === 'dust' || kind === 'dry' || kind === 'spray';
+      const life = crit ? .24 : spray ? .59 : curse ? .325 : .215;
+      if (t < 0 || t >= life) continue;
+      pulses[live++] = q;
+      gain = 1;
+      if (!crit && !(curse || kind === 'dry' ? layer('briarfield', 'crumble') :
+             kind === 'dust' ? layer('constrict', 'veil') : layer('rootstrike', 'burst'))) continue;
+      const u = t / life, fade = (1 - u) ** 2, heat = exp(-12 * t);
+      const hot = crit ? C.honey : curse || kind === 'dry' ? C.rust : kind === 'dust' ? C.mint : C.jade;
+      const bright = crit || kind === 'dust' ? C.ivory : curse || kind === 'dry' ? C.honey : C.light;
+      spill(P, crit ? .99 : 1.27, hot, heat * 2.5);
+      if (accent()) vfxFlat(VX, P[0], P[2], .039, .86, .86, s, hot, .35 * heat * gain, VT.GLOW, 1);
+      glow(P, crit ? .438 : .51, hot, .84 * heat);
+      spark(P, .175 + .056 * heat, bright, 1.38 * heat, s + 1.3 * u);
+      if (!level) continue;
+      if (crit) {
+        const A = add(P, UP, .113 * u);
+        // Non-uniform glint across the star. Keep the game's gold spark spray.
+        if (accent()) vfxSprite(VX, ...A, .506 + .211 * u, .061, -.19, bright, .92 * fade, VT.GLOW, 1, .04);
+        for (let j = 0; j < 4; j++) {
+          const phi = s + j * 2.39996;
+          const b = add(A, radial(phi, q.H * (.403 + .24 * out(u)), .16 * sin(s + j) + .26 * u));
+          spark(b, .116, bright, 1.24 * fade, phi + u);
+          glow(b, .188, C.honey, .86 * fade);
+        }
+        continue;
+      }
+      if (spray) {
+        // A lethal primary attack: sap flies out, or scales lift off to
+        // follow the swarm. These accents never create a gameplay zone.
+        const dust = kind === 'dust';
+        for (let j = 0; j < (level === 2 ? 10 : 5); j++) {
+          const a = s + j * 2.39996, v = sat(u * (1 + .55 * rand(a + 4))), r = .225 + .585 * rand(a + 6);
+          const p = add(P, radial(a + .61 * v, r * out(v), dust ? v * (.81 + .74 * rand(a)) : .41 * sin(v * PI) - .59 * v * v));
+          const k = 1 - ss(.43, 1, v);
+          spark(p, .063, bright, k * .96, a + v * 5);
+          if (dust) glow(p, .116, C.honey, k * .38);
+          else if (!(j % 2)) spin('leaf', p, a + 4 * v, a + 8 * v, v * 5, .17 * k, .71, a + 8 * v, kind === 'dry' ? .84 : .26, a);
+        }
+        continue;
+      }
+      const H = q.H, r = min(curse ? .91 : .57, max(.27, H * .41)), fold = ss(.08, .81, u);
+      const tracks = level === 2 ? 6 : 4;
+      for (let i = 0; i < tracks; i++) {
+        const a = s + i * tau / tracks;
+        const path = v => {
+          const w = v * (1 - fold) + fold;
+          const y = curse ? (H * .39 * (1 - 2 * w) + .223 * sin(PI * w)) * (1 - fold) : (.19 - .27 * w);
+          return add(P, radial(a + 4.91 * w + t * 2.25, r * (1 - .85 * fold), y));
+        };
+        const v = .06 + .73 * frac(i * .381966) + .173 * fold;
+        const p = path(v);
+        if (i === 0 || i === tracks / 2) filament(path, 13, .051, bright, 1.1 * (1 - u), -t * 3.6);
+        const size = .148 * (1 - fold) * (.63 + .65 * rand(s + i));
+        spin('leaf', p, a + 2 * u, s + 3 * u, s + 6 * u, size, .72, s + 4 * u, curse ? .83 : .12, s + i);
+        spark(p, .075, bright, .81 * (1 - u) * sin(PI * v), a + 3 * u);
+      }
+    }
+    pulses.length = live;
+  }
+  function crumble(o, t) {
+    if (bursts.length >= 12) return;
+    bursts.push({ at: G.time, t, P: [o.x, max(o.h, .29), o.z], s: tau * rand(o.x + o.z + G.time) });
+  }
+  function crumbles(now) {
+    if (!bursts.length) return;
+    const k = layer('briarfield', 'crumble'), V = sdV('briarfield', 'crumble');
+    let live = 0;
+    for (const q of bursts) {
+      const t = now - q.at;
+      if (t < 0 || t > 1.22) continue;
+      bursts[live++] = q;
+      // Damage and eligibility have already been resolved by the simulation.
+      // The secondary curse gets a smaller, dry orbit and no second staff cast.
+      if (!q.sent) {
+        q.sent = true;
+        for (const c of G.creeps) if (!c.dead && c.gvcWithBy === q.t && c.gvcWith0 === q.at && c.gvcWithT > now &&
+          !BRW.withers.some(w => w.c === c && w.end == null)) {
+          BRW.withers.push({ at: q.at, T: 0, c, t: q.t, echo: q.P, seed: q.s + tau * rand(c.x + 9 * c.y) });
+        }
+      }
+      if (!k) continue;
+      const power = exp(-t * 6), P = q.P;
+      spark(P, .28 * k, C.ivory, power * 1.28, q.s);
+      glow(P, .72 * k, C.rust, power * .8);
+      spill(P, 1.45, C.rust, 2.75 * power);
+      const n = Math.round(V.leaves * (level ? 2 : 1));
+      for (let i = 0; i < n; i++) {
+        const s = i * 2.39996 + q.s, f = rand(s), life = .71 + .49 * f, u = sat(t / life);
+        const a = s + .61 * u, r = V.reach * (.54 + .46 * rand(s + .4)) * out(u);
+        const y = max(.024, P[1] * (1 - u) + (.44 + .86 * f) * 4 * u * (1 - u) - u * u * .58);
+        const p = add(P, radial(a, r, y - P[1]));
+        const scale = k * (.105 + .134 * rand(s + 3)) * (1 - ss(.63, 1, u));
+        spin('leaf', p, s + u * 8, u * 11 + f, s + u * 7, scale, power + .24, s + t * 8, .57 + .43 * u, s);
+        if (level && i % 2 === 0 && u < .87) {
+          spark(p, .066 * k, C.honey, 1 - u * 1.14, s + u * 9);
+          glow(p, .111 * k, C.rust, (1 - u) * .46);
+        }
+      }
+      for (let i = 0; i < V.dust; i++) {
+        const s = q.s + tau * i / V.dust, u = sat(t / .93);
+        const p = add(P, radial(s, V.reach * .64 * out(u), u * .16));
+        const w = k * (.13 + .61 * sqrt(u));
+        if (accent()) vfxSprite(VX, ...p, w, w * .76, s + .61 * u, C.ash, .51 * (1 - u), VT.PUFF, 0, .05);
+      }
+    }
+    bursts.length = live;
+  }
+  function reset() {
+    bindings.clear(); pulses.length = hits.length = bursts.length = marks.length = winding.length = runners.length = waves.length = 0;
+    for (const key in batches) batches[key].n = 0;
+    if (typeof RD !== 'undefined' && RD && RD.spellSolids === solids) RD.spellSolids = null;
+  }
+  if (typeof HF_RESETS !== 'undefined') HF_RESETS.push(reset);
+  function frame(now) {
+    stats.instances = stats.calls = stats.triangles = stats.dropped = 0;
+    if (!pulses.length && !waves.length && !runners.length && !winding.length && !marks.length && !BRW.rooted.length && !bindings.size && !hits.length && !BRW.thickets.length && !BRW.moths.length && !BRW.withers.length && !bursts.length) return;
+    for (const key in batches) batches[key].n = 0;
+    level = sdLv();
+    accentBudget = [72, 166, 310][level];
+    contacts(now);
+    thickets(now);
+    grips(now);
+    strikes(now);
+    procs(now);
+    moths(now);
+    crumbles(now);
+    withers(now);
+    windups(now);
+    slowMarks(now);
+    if (!stats.instances) return;
+    try { prepare(RD); } catch (e) { fallback(e); }
+  }
+  function fallback(e) {
+    api.on = false; reset();
+    if (pending) {
+      pending.gl.deleteProgram(pending.solid);
+      pending.gl.deleteProgram(pending.shadow);
+      pending = null;
+    }
+    console.warn('Briarwarden geometry unavailable, using the plant kit', e);
+    if (typeof ELEMLAB !== 'undefined' && ELEMLAB && ELEMLAB.errs) ELEMLAB.errs.push('Briarwarden: ' + e.message);
+  }
+  return api;
+})();
+
 /* H3 video-authored Briarwarden spells. Full emergence/flight, seamless living hold,
    then the same film's withdrawal/decay. Gameplay alone owns every hit and root. */
-const BRIAR_VIDEO={on:!(typeof location!=='undefined'&&new URLSearchParams(location.search).get('briarVideo')==='0'),roots:new Map(),ends:[],counts:{}};
+const BRIAR_VIDEO={on:typeof location!=='undefined'&&new URLSearchParams(location.search).get('briarVideo')==='1',roots:new Map(),ends:[],counts:{}};
 // (its films arrive with the unit, not with the page: tools/splitassets.mjs GROUP, src/lazyassets.js assetGate)
-assetGate(BRIAR_VIDEO,'briarvideodata',()=>{if(typeof BRIAR_VIDEO_DATA!=='undefined')(()=>{
+if(BRIAR_VIDEO.on)assetGate(BRIAR_VIDEO,'briarvideodata',()=>{if(typeof BRIAR_VIDEO_DATA!=='undefined')(()=>{
   Object.assign(LAB_FX,BRIAR_VIDEO_DATA);
   const S=BRIAR_VIDEO,key=(n,k='full')=>'briarvideo_'+n+'_'+k,clamp=x=>Math.max(0,Math.min(1,x));
   const active=n=>S.on&&brwOn()&&!!LAB_FX[key(n)];
@@ -150223,6 +153525,10 @@ if (typeof document !== 'undefined' && typeof setTimeout === 'function') setTime
   }
   function clearStage() {
     for (const t of G.towers.slice()) { const k = idx(t.i, t.j); G.tAt[k] = null; }
+    // Replacing the stand-ins is not a kill. Drop the old view state
+    // before the next spell so its first frames are clear of ragdolls.
+    if (typeof VS !== 'undefined') VS.clear();
+    if (typeof corpses !== 'undefined') corpses.length = 0;
     G.towers.length = 0; for (const c of G.creeps) c.dead = true; G.creeps.length = 0; L.foes = []; L.t = null;
     G.parts.length = 0; if (G.ccP) G.ccP.length = 0; if (G.hazards) G.hazards.length = 0; G.delayed.length = 0; if (typeof SFX !== 'undefined') SFX.list.length = 0;
     if (typeof hfReset === 'function') hfReset(); if (typeof HFP !== 'undefined') HFP.length = 0;
@@ -166011,7 +169317,14 @@ const UNITREACT = (() => {
   function apply(o, R, t, s, now, kindOver) {
     const wd = s.wd, br = Math.sin(now * 2.2 + s.h * 6) * .022 * wd;
     const fT = now - s.fl, fl = fT >= 0 && fT < .6 ? s.flA * (fT / .07) * Math.exp(1 - fT / .07) : 0;
-    const cT = now - s.ch, ck = cT >= 0 && cT < 1.9 ? cT : -1, kind = kindOver || R.cheer;
+    // The mounted champion's secondary motion is already in the skin.
+    // A late cheer would turn the hand after the effects sampled the point.
+    if (t.def.unit === 'ch_morrow' && t.mrAt === now && t.mrClip !== 'idle') return;
+    // Aurelian's weapon trails belong to the live pose. A lingering cheer must
+    // not lift his arm after the renderer has sampled it for an attack.
+    const ford = t.def.unit === 'ch_aurelian' && typeof AU_FORD !== 'undefined';
+    if (ford && AU_FORD.current(t)) return;
+    const cT = now - s.ch, ck = cT >= 0 && cT < 1.9 && !(ford && G.phase === 'wave' && t.tg && !t.tg.dead) ? cT : -1, kind = kindOver || R.cheer;
     const ce = ck >= 0 ? sm(0, .32, ck) * (1 - sm(1.25, 1.75, ck)) : 0;
     /* the upper body about the waist: the twist toward the foe and the idle's sway, the flinch back, the slump, a proud lift */
     if (R.upSet) {
@@ -166444,7 +169757,10 @@ function twnRngFor(S) {
 function twnInSim(fn) { const s0 = twnSim; twnSim = true; try { return fn(); } finally { twnSim = s0; } }
 
 /* ---------- visuals keep the browser's randomness ---------- */
-const TWN_VISUAL = ['part', 'decal', 'addText', 'flashLight', 'rfx', 'relicGlint', 'spellFxCast', 'updateFx', 'empower', 'fxBlood', 'fxDeath'];
+const TWN_VISUAL = ['part', 'decal', 'addText', 'flashLight', 'rfx', 'relicGlint', 'spellFxCast', 'updateFx', 'empower', 'fxBlood', 'fxDeath',
+  // Grove debris can be hidden, drawn at a lower density, or used as a shader fallback.
+  // Keep its random calls off the combat stream on every client.
+  'abRootFx', 'gvRootFx', 'brRoll', 'brCrumble'];
 function twnVisualWrap() {
   const g = typeof globalThis !== 'undefined' ? globalThis : window;
   const names = new Set(TWN_VISUAL.concat(Object.keys(g).filter(k => /^fx[A-Z]/.test(k))));
@@ -169640,50 +172956,41 @@ function sevFxImpact(t, tg) { try { return !!(typeof SEV2 !== 'undefined' && SEV
 function sevFxSunder(t, c) { try { return SEVFX.sunder(t, c); } catch (e) { return false; } }
 function sevFxSunderHit(t, c) { try { return !!(typeof SEV2 !== 'undefined' && SEV2.anchors(t) && SEVFX.mark(t, c, 'sever', true)); } catch (e) { return false; } }
 
-/* Morrow, the Grey Justicar (ch_morrow, the Silver Order's mounted Champion) on the owner's sculpted model (25 Nov 2026:
-   "Morrow the Grey Justicar": a bare-headed old knight in a fur mantle and a long cream cloak on a dark horse in a steel
-   chamfron, and his lance). tools/make_mr.py -> src/model_mr2.js: the sculpt whole and the lance on one atlas; a 40-bone
-   rig made from scratch (the horse: spine, neck, four legs of four bones, a tail of two; the rider from the belt up, his
-   arms, his hair; the cloak on four bones: from his shoulders to the croup, and its fall down each flank and behind; the
-   lance on a bone of its own in his right fist), 9 clips at 30 frames a second. ON by default in place of the code-built
-   rider (forces_zx_champ_silver.js FORCE_BUILD.ch_morrow and its parts); ?mr=old (or the Model Lab's "Morrow" row set to
-   Old) draws that. This file is the Grail Knights' runtime (src/unitmodels_grailknight2.js) on his model: he rides at the
-   head of their charge, so the horse's work and the way a ride is drawn are theirs.
-   The lance is carried COUCHED under his right arm in every stance (the owner's rule for the Grail Knights).
-   The moves, by the game's own cues (nothing in the game is changed):
-     idle      no foe in reach: the horse breathes, rests a hind leg, looks down the road; Morrow easy, the lance's point up
-     ready     a foe in reach: head up, the horse paws the ground; the lance brought down
-     gallop    one stride in place, played over the horse's bones by the DISTANCE covered through a ride (phase =
-               distance / the stride's length): a foot on the ground goes back exactly as fast as the ground does, so no
-               hoof slides however the game eases the ride. The cloak and his hair stream with it
-     charge    his strike: over the wind-up the horse gathers and the lance comes level; on the charge (t.chg) the gallop
-               out, the lance driven home .26 s in (the game's hit), the check on the hocks, the wheel, the ride home
-     sentence  Sentence (ch_sentence): the lance raised to the sky, held, and brought down level at the field
-     summons   Debt Collection (ch_summons): the lance thrust out as the chains seize the foe, then hauled back
-     gavel     The Gavel (ch_verdict): the horse rears, the lance high; down on both forefeet as the lance falls
-     hit       a blow taken (its health drops): the horse shies
-     death     Wounded: the horse goes down on its side, Morrow with it; it lies there until he next rides or is healed
-   Where he stands is the game's own chargeAt (a rider is never drawn past a blocker: forces_zzzzzzzzzzzzzzzzzzz_lanes.js).
-   ANCHORS (world space, every frame he is drawn live): t.mrTip (the lance's point: t.tipW too), t.mrGrip (his fist);
-   MR2.anchors(t). Sized by the shared rule (unitmodels_size.js): his head joint at a hero's height (UM_EVEN_HEAD x 1.2;
-   the owner, 25 Nov 2026: "1.2x").
-   Checks: `python tools/make_mr.py --check`. Notes: docs/model_pilot/morrow2.md. */
+/* Morrow, the Grey Justicar. The ownerâ€™s 40-bone mounted mesh and lance.
+   tools/make_mr.py --motion bakes his casts, couched charge and return at
+   60 Hz. The guard, rest, lab gallop, hit and fall keep the 30 Hz loops.
+   Each approach has the same timing in three lengths. The lower body is
+   blended for range, with a separate upper-body pass for Long Arm of the Law.
+   chargeAt still checks the lane. Pose and root travel never steer a target.
+   ?mr=old and the lab override continue to use their own draw paths. */
 const MR2 = (() => {
-  const U = 'ch_morrow', NAMES = ['idle', 'ready', 'gallop', 'charge', 'sentence', 'summons', 'gavel', 'hit', 'death'];
+  const U = 'ch_morrow', NAMES = ['idle', 'ready', 'gallop', 'charge', 'sentence', 'summons', 'gavel', 'hit', 'death', 'chargeMid', 'chargeLong', 'reprisal'];
   const SPELL = { ch_sentence: 'sentence', ch_summons: 'summons', ch_verdict: 'gavel' };   // (a cast's clip, by the ability's id)
-  const RATE = { idle: 4, ready: 7, move: 30, down: 9 }, TRIM = .12, TURN = .3, BASE_H = .05, CENTRE = 0;
-  const SEAT_K = .7, TURN_R = .22, AIR_RATE = 2.4, EASE_OUT = 11;   // how much of the stride his seat takes; the feet's reach from the wheel's centre (model units); strides a second while stood in flight; how fast the stride lets go at home
+  const RATE = { idle: 4, ready: 9, move: 30, down: 9 }, TRIM = .12, BASE_H = .05;
   const S = { on: true, err: null, hold: null, wound: false, loop: null };
   try { S.on = !/[?&]mr=old\b/.test(location.search); } catch (e) {}
-  let D = null, R = null, MESH_ = null, img = null, NB = 0, NBH = 0, SOFT = [], H = null, PAR = null, HIPS = 0, HEADY = .895, MK = null, BI = null, STRIDE = 1.5, PH0 = .12, AIR = [.7, .99], FEET = [];
+  let D = null, R = null, MESH_ = null, img = null, NB = 0, H = null, PAR = null, HIPS = 0, HEADY = .895, MK = null, BI = null, FEET = [];
   const CL = {};
   const b64 = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u.buffer; };
   const newPose = () => ({ q: new Float32Array(NB * 4), t: new Float32Array(3) });
   function sample(c, sec, P) {
-    const n = c.n; let u = sec * 30, i0, i1, f;
+    const n = c.n; let u = sec * (c.fps || 30), i0, i1, f;
     if (c.loop) { u = ((u % n) + n) % n; i0 = Math.floor(u); f = u - i0; i0 %= n; i1 = (i0 + 1) % n; }
     else { u = Math.max(0, Math.min(n - 1, u)); i0 = Math.min(n - 2, Math.floor(u)); f = u - i0; i1 = i0 + 1; }
     const a = i0 * NB * 4, b = i1 * NB * 4, q = c.q, o = P.q;
+    // The bake makes adjacent quaternion signs consistent. Use a cubic
+    // tangent on the dense keys to remove velocity steps in slow motion.
+    const pre = Math.max(0, i0 - 1), post = Math.min(n - 1, i1 + 1);
+    const cubic = (a, b, c, d) => b + .5 * f * (c - a + f * (2*a - 5*b + 4*c - d + f * (3*(b-c) + d-a)));
+    if (c.fps) {
+      for (let k = 0; k < NB*4; k += 4) {
+        for (let j = k; j < k + 4; j++) o[j] = cubic(q[pre*NB*4+j], q[a+j], q[b+j], q[post*NB*4+j]);
+        const m = Math.hypot(o[k], o[k+1], o[k+2], o[k+3]) || 1;
+        for (let j = k; j < k+4; j++) o[j] /= m;
+      }
+      for (let j = 0; j < 3; j++) P.t[j] = cubic(c.t[3*pre+j], c.t[3*i0+j], c.t[3*i1+j], c.t[3*post+j]);
+      return P;
+    }
     for (let k = 0; k < NB * 4; k += 4) {
       const ax = q[a + k], ay = q[a + k + 1], az = q[a + k + 2], aw = q[a + k + 3]; let bx = q[b + k], by = q[b + k + 1], bz = q[b + k + 2], bw = q[b + k + 3];
       if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
@@ -169732,7 +173039,7 @@ const MR2 = (() => {
   function load(data) {
     const R_ = MOBRIG.decode(data, 'mr2', ['body']), nb = R_.bones.length;
     if (nb > (typeof SKIN_MAX !== 'undefined' ? SKIN_MAX : 40)) throw new Error('mr2: too many bones');
-    const bi = {}; for (const nm of ['hips', 'rHips', 'rHead', 'lance', 'handR']) { if (R_.bix[nm] == null) throw new Error('mr2: no ' + nm); bi[nm] = R_.bix[nm]; }
+    const bi = {}; for (const nm of ['hips', 'rHips', 'rHead', 'lance', 'handR', 'fArmL']) { if (R_.bix[nm] == null) throw new Error('mr2: no ' + nm); bi[nm] = R_.bix[nm]; }
     const mk = data.marks; for (const nm of ['tip', 'grip']) if (!mk || !mk[nm]) throw new Error('mr2: no mark ' + nm);
     const cl = {};
     for (const nm of NAMES) {
@@ -169740,10 +173047,10 @@ const MR2 = (() => {
       const q16 = new Int16Array(b64(c.q)), q = new Float32Array(q16.length), t = new Float32Array(b64(c.t));
       if (q16.length !== c.n * nb * 4 || t.length !== c.n * 3) throw new Error('mr2: bad clip ' + nm);
       for (let i = 0; i < q16.length; i++) q[i] = q16[i] / 32767;
-      cl[nm] = Object.assign({}, c, { q, t, len: (c.n - (c.loop ? 0 : 1)) / 30 });
+      cl[nm] = Object.assign({}, c, { q, t, len: (c.n - (c.loop ? 0 : 1)) / (c.fps || 30) });
     }
     D = data; R = R_; NB = nb; MK = mk; BI = bi; Object.assign(CL, cl);
-    H = new Float32Array(NB * 3); PAR = new Int8Array(NB); HIPS = R.bix.hips; HEADY = R.bones[bi.rHead].h[1]; NBH = bi.rHips; FEET = ['fHoofL', 'fHoofR', 'hHoofL', 'hHoofR'].map(n => R_.bix[n]); SOFT = ['hair', 'clkU', 'clkL', 'clkR', 'clkB'].map(n => R_.bix[n]).filter(b => b != null); STRIDE = cl.gallop.stride || 1.5; PH0 = cl.gallop.ph0 != null ? cl.gallop.ph0 : .12; AIR = cl.gallop.air || [.7, .99];   // (the horse's bones come before the rider's)
+    H = new Float32Array(NB * 3); PAR = new Int8Array(NB); HIPS = R.bix.hips; HEADY = R.bones[bi.rHead].h[1]; FEET = ['fHoofL', 'fHoofR', 'hHoofL', 'hHoofR'].map(n => R_.bix[n]);
     R.bones.forEach((b, i) => { H[i * 3] = b.h[0]; H[i * 3 + 1] = b.h[1]; H[i * 3 + 2] = b.h[2]; PAR[i] = b.p; });
     const idx = R.groups.body.idx, nc = idx.length;
     const uv = new Float32Array(nc * 2), bone = new Float32Array(nc * 2), bw = new Float32Array(nc), col = new Float32Array(nc * 3).fill(1), ext = new Float32Array(nc * 2);
@@ -169765,47 +173072,74 @@ const MR2 = (() => {
     if (S.hold && CL[S.hold.c]) return { c: S.hold.c, s: S.hold.s, rate: 0 };   // (the lab's and the tests': a clip held at a time)
     if (!live) return { c: 'idle', s: typeof UM_SHOW !== 'undefined' && UM_SHOW != null ? UM_SHOW : 0, rate: 0 };
     const now = G.time, ph = now + (t.anim || 0) * 3, A = t.ab, W = CL.charge.wind || .4;
-    if (t.chg && t.chg.at !== t._mrChgAt) { const c = t.chg, dx = c.x - t.x, dz = c.z - t.y; t._mrChgAt = c.at; t._mrChgT = c.T; t._mrDist = 0; t._mrYaw = Math.hypot(dx, dz) > .05 ? Math.atan2(dx, dz) : (t.ang || 0); }   // a ride begins: the stride starts afresh, and the way it runs is kept
+    if (t.chg && t.chg.at !== t._mrChgAt) { const c = t.chg, dx = c.x - t.x, dz = c.z - t.y; t._mrChgAt = c.at; t._mrChgT = c.T; t._mrReach = null; t._mrYaw = Math.hypot(dx, dz) > .05 ? Math.atan2(dx, dz) : (t.ang || 0); }   // a ride begins: the stride starts afresh, and the way it runs is kept
     if (t.hp != null) { if (t._mrHp != null && t.hp < t._mrHp - 1e-6 && !t.wounded) t._mrHitAt = now; t._mrHp = t.hp; }
+    if (t.wounded || S.wound) return { c: 'death', s: Math.max(0, t.woundAt != null ? now - t.woundAt : 9), rate: RATE.down };
     const sc = A && A.lastAt != null ? now - A.lastAt : 9, q = t._mrChgAt != null ? now - t._mrChgAt : 9;
     const fresh = A && A.lastAt != null && (t._mrChgAt == null || A.lastAt > t._mrChgAt + 1e-6);   // a spell cast since the last ride began: its move comes first
-    const sp = fresh && SPELL[A.last]; if (sp && sc >= 0 && sc < CL[sp].len && !t.chg) return { c: sp, s: sc, rate: RATE.move };
-    if (q >= 0 && q < CL.charge.len - W) return { c: 'charge', s: W + q, rate: RATE.move };
+    const sp = fresh && SPELL[A.last]; if (sp && sc >= 0 && sc < CL[sp].len && !(A.windLast && A.windLast.id === A.last && A.windLast.at > A.lastAt)) return { c: sp, s: sc, cast: A.lastAt };
+    if (!fresh && q >= 0 && q < CL.charge.len - W) return { c: 'charge', s: W + q, cast: t._mrChgAt };
     const wind = t.tg && t.windup > 0 ? t.windup : 0;
     if (wind > 0 && G.phase === 'wave') return { c: 'charge', s: W * Math.min(1, wind), rate: RATE.move };
-    if (t.wounded || S.wound) { const s = t.woundAt != null ? now - t.woundAt : 9; return { c: 'death', s: Math.max(0, s), rate: RATE.down }; }
     const h = t._mrHitAt != null ? now - t._mrHitAt : 9; if (h >= 0 && h < CL.hit.len) return { c: 'hit', s: h, rate: RATE.move };
     if ((G.phase === 'wave' && t.tg && !t.tg.dead) || (t.shotT != null && t.shotT < 1.5)) return { c: 'ready', s: ph, rate: RATE.ready };
     return { c: 'idle', s: ph, rate: RATE.idle };
   }
-  /* the unit's turn through a ride: about at the far end (as the game turns it), and round again on its hocks as it comes
-     home (the game snaps it back when the ride ends) */
-  function spin(t, live) {
-    if (!live || t._mrChgAt == null) return 0;
-    const q = G.time - t._mrChgAt, T = t._mrChgT || .75;
-    if (q < 0 || q > T + TURN + .1) return 0;
-    return Math.PI * sm(0, 1, (q / T - .40) / .17) + Math.PI * sm(0, 1, (q - T * .97) / TURN);
-  }
-  let PT = null, PG = null, PX = null, OUT = null;
+  let PT = null, PG = null, PF = null, OUT = null;
   const _a = new Float32Array(16), _b = new Float32Array(16), _c = new Float32Array(16);
   const mine = t => S.on && MESH_ && t && t.mrAt != null && typeof G !== 'undefined' && G && G.time - t.mrAt < .3 && G.time >= t.mrAt;
-  // the horse's bones (the first NBH, and the root's offset) of A taken w of the way to B's
-  function horse(A, B, w) {
-    const a = A.q, b = B.q;
-    for (let k = 0; k < (NBH + 2) * 4; k += 4) {   // (and his seat and back, most of the way: he rides the stride, upright as the horse pitches under him)
-      const ax = a[k], ay = a[k + 1], az = a[k + 2], aw = a[k + 3]; let bx = b[k], by = b[k + 1], bz = b[k + 2], bw = b[k + 3];
-      if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
-      const u = k < NBH * 4 ? w : w * SEAT_K;
-      const x = ax + (bx - ax) * u, y = ay + (by - ay) * u, z = az + (bz - az) * u, q = aw + (bw - aw) * u, l = 1 / (Math.hypot(x, y, z, q) || 1);
-      a[k] = x * l; a[k + 1] = y * l; a[k + 2] = z * l; a[k + 3] = q * l;
+  const mixAngle = (a, b, f) => a + Math.atan2(Math.sin(b-a), Math.cos(b-a)) * f;
+  // The path must agree with the world-space hoof marks in mr_anim.ride_feet.
+  function distanceAt(t) { return sm(0, .267, t) - sm(.507, 1.01, t); }
+  function mounted(P, dst, tmp, reach, second) {
+    if (P.c !== 'charge' || P.cast == null) return sample(CL[P.c], P.s, dst);
+    const f = Math.min(2, Math.max(0, 2 * reach / CL.chargeLong.reach));
+    // Interpolate across all three solved strides. The knee describes a
+    // curve as the stride length changes. Linear blending pulls a planted
+    // toe through the floor between the middle and long return steps.
+    sample(CL.charge, P.s, dst);
+    sample(CL.chargeMid, P.s, tmp);
+    sample(CL.chargeLong, P.s, PF);
+    const a=dst.q, b=tmp.q, c=PF.q;
+    const w0=.5*(1-f)*(2-f), w1=f*(2-f), w2=.5*f*(f-1);
+    for (let j=4*BI.fArmL; j<4*BI.rHips; j+=4) {
+      const dot = (l,r) => l[j]*r[j]+l[j+1]*r[j+1]+l[j+2]*r[j+2]+l[j+3]*r[j+3];
+      const l=dot(a,b)<0 ? -w0 : w0, r=dot(b,c)<0 ? -w2 : w2;
+      for(let k=j;k<j+4;k++) a[k]=l*a[k]+w1*b[k]+r*c[k];
+      const length=Math.sqrt(dot(a,a)) || 1;
+      for(let k=j;k<j+4;k++) a[k]/=length;
     }
-    for (const s of SOFT) {   // (his cloak and hair stream as the stride has them)
-      const k = s * 4, ax = a[k], ay = a[k + 1], az = a[k + 2], aw = a[k + 3]; let bx = b[k], by = b[k + 1], bz = b[k + 2], bw = b[k + 3];
-      if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
-      const x = ax + (bx - ax) * w, y = ay + (by - ay) * w, z = az + (bz - az) * w, q = aw + (bw - aw) * w, l = 1 / (Math.hypot(x, y, z, q) || 1);
-      a[k] = x * l; a[k + 1] = y * l; a[k + 2] = z * l; a[k + 3] = q * l;
+    if (second) {
+      sample(CL.reprisal, P.s, tmp);
+      const first = 4 * BI.rHips;
+      dst.q.set(tmp.q.subarray(first), first);
     }
-    for (let k = 0; k < 3; k++) A.t[k] += (B.t[k] - A.t[k]) * w;
+    return dst;
+  }
+  function apply(t, P, now, reach) {
+    const dt = t._mrT == null || now < t._mrT ? 1 : Math.min(.1, now - t._mrT);
+    mounted(P, PT, PG, reach, t._mrReprise === P.cast && P.cast != null);
+    const init = !t._mrP || t._mrP.q.length !== NB * 4 || dt === 1;
+    if (init) {
+      t._mrP = newPose(); t._mrP.q.set(PT.q); t._mrP.t.set(PT.t);
+      t._mrFrom = null; t._mrCast = null;
+    }
+    if (P.cast != null) {
+      if (P.cast !== t._mrCast) {
+        const handover = P.c === 'charge' ? (t.mrClip === 'charge' ? .033 : .063) : .093;
+        t._mrFrom = init ? null : { q: t._mrP.q.slice(), t: t._mrP.t.slice(), handover };
+        t._mrCast = P.cast;
+      }
+      // Blend just the handover. Following an already moving pose through
+      // a low-pass filter all the way to contact makes the mount skate.
+      if (t._mrFrom) follow(PT, t._mrFrom, 1 - sm(0, t._mrFrom.handover, now-P.cast));
+      t._mrP.q.set(PT.q); t._mrP.t.set(PT.t);
+    } else {
+      t._mrCast = null; t._mrFrom = null;
+      follow(t._mrP, PT, 1 - Math.exp(-dt * P.rate));
+    }
+    t._mrT = now;
+    return t._mrP;
   }
   function draw(t, tier, sx, sy, sz, wob, opts) {
     if (!ready()) return false;
@@ -169814,50 +173148,51 @@ const MR2 = (() => {
     const icon = typeof inIcon !== 'undefined' && inIcon, live = typeof G !== 'undefined' && G && G.time != null && !icon;
     const K = UNIT_K(U), tr = Math.min(5, tier | 0); let yaw = t.ang == null ? 0 : t.ang;
     const P = ctl(t, live);   // (first: it reads t.chg before chargeAt may end it)
-    // through a ride the horse faces the way it RUNS (the line the game set at the start), not the way the game turns the
-    // unit to its foe meanwhile (the foe walks on, or another is picked): a horse turned off its own line skated sideways
-    // (a real run: a quarter of the ground covered). Home, it comes round to the unit's facing over a quarter second
-    if (live && t._mrChgAt != null && t._mrYaw != null) { const rq = G.time - t._mrChgAt, T1 = (t._mrChgT || .75) + TURN; if (rq >= 0 && rq < T1 + .25) { const d = Math.atan2(Math.sin(yaw - t._mrYaw), Math.cos(yaw - t._mrYaw)); yaw = t._mrYaw + d * sm(T1, T1 + .25, rq); } }
-    const at0 = live && t.chg ? chargeAt(t) : [t.x, t.y], x = at0[0], z = at0[1];
+    // Let the board cut the charge against blockers before taking its length.
+    if (live && t.chg) chargeAt(t);
+    const q = live && t._mrChgAt != null ? G.time - t._mrChgAt : -1;
+    const riding = live && !S.hold && q >= 0 && q <= 1.18;
+    const trAge = live && !S.hold && t._mrTransit;
+    if (riding) yaw = mixAngle(t._mrYaw, yaw, sm(.983, 1.18, q));
+    if (trAge && trAge.at === P.cast && P.c !== 'charge') {
+      const u = G.time-P.cast;
+      yaw = mixAngle(mixAngle(trAge.from, trAge.yaw, sm(0, .183, u)), yaw, sm(.71, 1, u/CL[P.c].len));
+    }
     // the Order's flagstone at its post, as under every soldier of it; off it, the horse runs on the ground
     const bk = (typeof SO_SCALE !== 'undefined' ? (SO_SCALE[Math.min(2, tr)] || 1) : 1) * (typeof UM_BASE_R !== 'undefined' ? UM_BASE_R.hero : 1.18);   // (a hero's flagstone is a little wider)
     const bm = typeof soBase === 'function' && typeof soMats === 'function' ? dynMesh('mr_base' + tr, g => withPal(U, () => unitGeo(g).with(T(0, 0, 0, 0, 0, 0, K * bk), () => soMats(g, () => soBase(g, .36))))) : null;
     M4.trs(_a, t.x, 0, t.y, yaw + wob, 0, 0, sx, sy, sz); if (bm) item(bm, _a, opts);
-    const lift0 = bm ? BASE_H * K * bk : 0, away = Math.hypot(x - t.x, z - t.y), lift = lift0 * Math.max(0, 1 - away / .5);
+    const lift0 = bm ? BASE_H * K * bk : 0;
     const head = (typeof umHeadAt === 'function' ? umHeadAt(U) : 1.24) * (typeof UM_TIER !== 'undefined' ? UM_TIER[tr] : 1 + .056 * tr), s = Math.max(.2, head - lift0) / HEADY;
-    const sp = spin(t, live); M4.trs(_a, x, lift * sy, z, yaw + sp + wob, 0, 0, sx, sy, sz); M4.trs(_b, 0, 0, CENTRE * s, 0, 0, 0, s, s, s); M4.mul(_c, _a, _b);
-    if (!PT || PT.q.length !== NB * 4) { PT = newPose(); PG = newPose(); PX = newPose(); OUT = new Float32Array(NB * 12); }
-    sample(CL[P.c], P.s, PT);
-    let pose = PT;
-    if (live && !S.hold) {
-      const now = G.time, dt = t._mrT == null ? 1 : Math.max(0, Math.min(.1, now - t._mrT));
-      if (!t._mrP || t._mrP.q.length !== NB * 4) { t._mrP = newPose(); t._mrP.q.set(PT.q); t._mrP.t.set(PT.t); }
-      if (dt > 0 || t._mrT == null) {
-        follow(t._mrP, PT, P.rate ? 1 - Math.exp(-dt * P.rate) : 1);
-        // a ride (out, the wheel, home, the turn at the post): the gallop has the horse for all of it, its phase the ground
-        // covered since the ride began (the wheel's turn counts as ground under the feet). Stood still in the stride's
-        // flight (at the foe, before the wheel), the stride runs on by the clock until a foot is down: nothing slides
-        const q = t._mrChgAt != null ? now - t._mrChgAt : -1, riding = q >= 0 && q < (t._mrChgT || .75) + TURN, ok = t._mrX != null && dt > 0 && dt < .1;
-        const d = ok ? Math.hypot(x - t._mrX, z - t._mrZ) : 0, dA = ok && t._mrSp != null ? Math.abs(sp - t._mrSp) : 0, sw = STRIDE * s * Math.max(.2, sz);
-        let adv = d + TURN_R * s * dA;
-        if (riding) { const ph = (PH0 + (t._mrDist || 0) / sw) % 1; if (adv < sw * dt * .4 && ph > AIR[0] && ph < AIR[1]) adv = Math.min(sw * dt * AIR_RATE, (1.002 - ph) * sw); t._mrDist = (t._mrDist || 0) + adv; }
-        t._mrX = x; t._mrZ = z; t._mrSp = sp;
-        t._mrW = riding ? 1 : (t._mrW || 0) * Math.exp(-dt * EASE_OUT);   // (home: eased back to the stance over a few frames, standing still)
-        t._mrT = now;
-      }
-      pose = t._mrP;
-      if (t._mrW > .004) {
-        PX.q.set(t._mrP.q); PX.t.set(t._mrP.t);
-        sample(CL.gallop, (PH0 + (t._mrDist || 0) / (STRIDE * s * Math.max(.2, sz))) * CL.gallop.len, PG);
-        horse(PX, PG, t._mrW); pose = PX;
-      }
+    const scale = s * Math.max(.2, sz);
+    if (riding && t._mrReach == null) {
+      const c = t.chg;
+      const lane = c ? Math.hypot(c.x-t.x, c.z-t.y) : 0;
+      // Leave the front of the horse and the extended point room at the mark.
+      t._mrReach = Math.min(CL.chargeLong.reach, lane / scale, Math.max(0, (lane + .28) / scale - 1.045));
     }
+    const reach = riding ? t._mrReach : 0;
+    const away = riding ? reach * scale * distanceAt(q) : 0;
+    const x = t.x + Math.sin(t._mrYaw || 0)*away, z = t.y + Math.cos(t._mrYaw || 0)*away;
+    const lift = lift0 * (1-sm(0, .55, away));
+    M4.trs(_c, x, lift*sy, z, yaw + (P.cast == null && !riding ? wob : 0), 0, 0, sx*s, sy*s, sz*s);
+    if (!PT || PT.q.length !== NB*4) { PT = newPose(); PG = newPose(); PF = newPose(); OUT = new Float32Array(NB*12); }
+    const pose = live && !S.hold ? apply(t,P,G.time,reach) : sample(CL[P.c], P.s, PT);
     toBones(pose, OUT);
     const it = item(MESH_, _c, opts); it.sec = [0, TRIM]; it.bones = OUT.slice();
     if (typeof FX_PM !== 'undefined') { FX_PM.root = FX_PM.torso = _c; FX_PM.main = FX_PM.off = null; }   // (the code-built arms' cast glows have no place on him)
     S.scale = s; S.lift = lift; S.headY = HEADY * s + lift; S.clip = P.c; S.clipS = P.s;
     const w = (b, m) => { const q = at(OUT, b, m); return M4.xf(_c, q[0], q[1], q[2]); };
-    if (live) { const tip = w(BI.lance, MK.tip); t.mrTip = tip; t.mrGrip = w(BI.lance, MK.grip); t.mrClip = P.c; t.mrClipS = P.s; t.mrAt = G.time; t.mrGait = t._mrW || 0; t.tipW = tip; t.tipYaw = yaw; t.tipAt = G.time; if (S.dbg) { t.mrFeet = FEET.map(b => w(b, R.bones[b].t)); t.mrDbg = { sp, lift: lift * sy, s, x, z, yaw, ph: (PH0 + (t._mrDist || 0) / (STRIDE * s * Math.max(.2, sz))) % 1 }; } }
+    if (live) {
+      const tip = w(BI.lance, MK.tip);
+      t.mrTip = tip; t.mrGrip = w(BI.lance, MK.grip); t.mrClip = P.c; t.mrClipS = P.s; t.mrAt = G.time; t.mrGait = riding ? 1 : 0;
+      t.tipW = tip; t.tipYaw = yaw; t.tipAt = G.time;
+      if (S.dbg || P.cast != null) {
+        const feet = FEET.map(b => w(b,R.bones[b].t));
+        if (S.dbg) { t.mrFeet = feet; t.mrDbg = { lift: lift*sy, s, x, z, yaw, reach, ph: q }; }
+        if (P.cast != null && typeof MR_FX !== 'undefined') MR_FX.observe(t, P.cast, tip, t.mrGrip, feet);
+      }
+    }
     return [x, z, yaw, K];
   }
   const anchors = t => mine(t) ? { tip: t.mrTip, grip: t.mrGrip, clip: t.mrClip, s: t.mrClipS, gait: t.mrGait, at: t.mrAt } : null;
@@ -169911,6 +173246,407 @@ const MR2 = (() => {
     }
   });
   return { S, CL, load, hot, ctl, draw, ready, reg, anchors, get R() { return R; }, get mesh() { return MESH_; }, get marks() { return MK; } };
+})();
+
+/* Morrow, the Grey Justicar. Camera-facing highlights over world geometry.
+   The draw batch gets a short history of the actual skinned tip and grip.
+   Contacts are the simulation's own events. No renderer timers or randomness
+   feed back into the board, including when all spell visuals are switched off. */
+const MR_FX = (() => {
+  const { sin, cos, min, max, sqrt, hypot, floor, PI } = Math;
+  const { add, sub, lerp, sc, nrm, cross } = UMX;
+  const up = [0,1,0], sm = umSm, band = (t,a,b,c,d) => sm(a,b,t)*(1-sm(c,d,t));
+  const pearl = [1.39,1.52,1.62], frost = [.37,.74,1.18], indigo = [.105,.214,.58];
+  const bronze = [.48,.262,.106], gold = [1.2,.72,.24], pale = [1.46,1.25,.76];
+  const night = [.041,.059,.096], soil = [.213,.146,.087];
+  const noise = j => { const v = 24673.67*sin(16.839*j + 3.41); return v - floor(v); };
+  const plus = (p,d,u) => [p[0]+d[0]*u, p[1]+d[1]*u, p[2]+d[2]*u];
+  const lift = (p,h) => [p[0],p[1]+h,p[2]];
+  const pos = c => [c.x+(c.kbx || 0), hitH(c), c.y+(c.kbz || 0)];
+  const ground = p => [p[0],.048,p[2]];
+  const arc = (n, f) => Array.from({length:n+1},(_,i)=>f(i/n));
+  const lit = () => typeof sfxLive === 'function' && sfxLive() && !SFX_V2_OFF && vfxReady();
+  const live = t => t && t.def && t.def.unit === 'ch_morrow' && NEWMODELS && MR2.S.on && MR2.ready() && !MR2.S.hold;
+  const active = t => live(t) && lit();
+  const current = new WeakMap();
+  const star = (p,w,col,a,angle=0) => {
+    vfxSprite(VX,...p,w*1.22,w*.89,0,col,a*.53,VT.GLOW,1);
+    vfxSprite(VX,...p,w*1.09,w*.38,angle,pearl,a,VT.STAR,1);
+    vfxSprite(VX,...p,w*.52,w*.52,angle,col,a,VT.STAR,1);
+  };
+  function thread(points,w,c,a,L=VT.GLOWS,mode=1,end=.03,shift=0,repeats=1) {
+    if (points.length < 2 || a < .008) return;
+    vfxRb.begin(VX,L,mode,0);
+    for (let i=0; i<points.length; i++) {
+      const t = i/(points.length-1), s = sqrt(max(0,t*(1-t)*4));
+      vfxRb.pt(...points[i], w*(end+(1-end)*s), c, a*min(1,end+s*2.4), shift+t*repeats);
+    }
+    vfxRb.end();
+  }
+  function braid(lo,hi,a,t,layer=VT.CORONA) {
+    if (a < .01 || !VX.room(lo.length*2,6*(lo.length-1))) return;
+    for (let i=0; i<lo.length; i++) {
+      const u=i/(lo.length-1), f=a*sm(0,.52,u)*(1-sm(.8,1,u)), x=1.48*u-1.6*t;
+      const j=VX.vert(...lo[i],x,0,...indigo,f*.51,layer,1,0);
+      VX.vert(...hi[i],x,1,...frost,f,layer,1,0);
+      if (i) VX.tri2(j-2,j,j+1,j-1);
+    }
+  }
+  function flight(q,t,a,lite) {
+    const path=q.path, last=path[path.length-1];
+    if (!last || t-last.t>.09 || a<.01) return;
+    const px=vfxPx(), upper=[], lower=[];
+    const previous=path[max(0,path.length-2)];
+    const speed=hypot(...sub(last.tip,previous.tip))/max(.004,last.t-previous.t);
+    const sweep=a*sm(.65,8.36,speed);
+    for (let i=1; i<path.length; i++) {
+      const x=path[i-1], y=path[i], dt=y.t-x.t;
+      if (dt>.105 || t-y.t>.128) continue;
+      const l=path[max(0,i-2)], r=path[min(path.length-1,i+1)];
+      const count=min(6,Math.ceil(dt*(lite?68:130)));
+      for (let j=0; j<count; j++) {
+        const u=j/count, v=1-u, age=(t-x.t-dt*u)/.128;
+        if (age>1) continue;
+        const k=u*v*dt;
+        const tip=add(lerp(x.tip,y.tip,u*u*(1+2*v)),sub(sc(sub(y.tip,l.tip),k*v/(y.t-l.t)),sc(sub(r.tip,x.tip),k*u/(r.t-x.t))));
+        upper.push(tip); lower.push(lerp(tip,lerp(x.grip,y.grip,u),.74*sin(PI*age)));
+      }
+    }
+    upper.push(last.tip); lower.push(last.tip);
+    if (upper.length>2) {
+      braid(lower,upper,.79*sweep,t);
+      thread(upper,.117*px,indigo,sweep);
+      thread(upper,.022*px,pearl,sweep*.84);
+      if (!lite && sweep>.025) {
+        braid(lower,upper,.54*sweep,t*.54,VT.ENERGY);
+        for (let k=0; k<3; k++) {
+          const stream=upper.map((p,i)=>lerp(p,lower[i],.096+k*.228+.054*sin(17*i/upper.length+5*k-13*t)));
+          thread(stream,(k?.011:.017)*px,k?frost:pale,(k?.54:.85)*sweep);
+        }
+      }
+      // The fastest part of the swing sheds fine droplets off the outer
+      // edge. Sample past points on the shaft so a pause leaves no trail.
+      for(let k=2; k<path.length && !lite; k+=2) {
+        const e=path[k], b=path[k-1], age=t-e.t;
+        if (age<=0 || age>.154) continue;
+        const vel=sc(sub(e.tip,b.tip),1/max(.004,e.t-b.t));
+        const m=hypot(...vel);
+        if (m<4) continue;
+        const at=lerp(e.tip,e.grip,.37*noise(floor(e.t*90)));
+        const drop=lift(plus(at,vel,.117*age),-3.47*age*age);
+        vfxStreak(VX,...drop,...vel,min(.136,m*.006),.012*px,k%4?pearl:pale,a*(1-sm(.035,.146,age)),VT.GLOWS,1);
+      }
+    }
+    const d=sub(last.tip,last.grip);
+    const bright=a*(.61+.39*sm(1,9,speed));
+    vfxStreak(VX,...last.tip,...d,hypot(...d)*.48,.069*px,frost,bright*.84,VT.GLOWS,1);
+    const axis=nrm(d), side=nrm(cross(axis,up)), normal=cross(side,axis);
+    // Wind the charge along the actual moving haft. The paired strands
+    // leave the middle clear, revealing the metal below.
+    for (const dir of [-1,1]) {
+      const stream=arc(lite?9:18,u=>{
+        const angle=6.4*u-14*t, r=dir*(.023+.059*sweep)*sin(PI*u);
+        const c=lerp(last.grip,last.tip,.18+.83*u);
+        return plus(plus(c,side,r*cos(angle)),normal,r*sin(angle));
+      });
+      thread(stream,.028*px,dir<0?indigo:bronze,bright*.52);
+      thread(stream,.01*px,dir<0?pearl:pale,bright*.76);
+    }
+    star(last.tip,.146+.063*sweep,frost,bright,-.21);
+  }
+  // A small ballistic fan. Each sliver starts at contact and cools as it
+  // falls. All phases and trajectories stay fixed across fidelity changes.
+  function scatter(p,t,n,seed,az,spread,size) {
+    if (t<0 || t>.68) return;
+    for (let i=0;i<n;i++) {
+      const v=i+seed, u=t-noise(v+3)*.06, s=noise(v+1.2), life=.21+.35*s;
+      if (u<0 || u>life) continue;
+      const angle=az+(noise(v)-.5)*spread, r=(.7+noise(v+.37)*2.7)*size;
+      const dx=r*sin(angle), dz=r*cos(angle), y=(.32+2.1*noise(v+.1))*size;
+      const a=1-sm(.17,1,u/life), travel=u*(1-.69*u);
+      const h=p[1]+u*(y-4.37*u);
+      if (h<.026) continue;
+      const x=p[0]+travel*dx, z=p[2]+travel*dz, c=i%4===0?gold:i%3?frost:pearl;
+      vfxStreak(VX,x,h,z,dx*(1-u),y-8.74*u,dz*(1-u),(.034+.125*a*s)*size,.014*a+.003,c,.9*a,VT.GLOWS,1);
+      if (i%3===0) vfxSprite(VX,x,h,z,.045,.043,angle+u*9,pale,.73*a,VT.STAR,1);
+    }
+  }
+  function impact(p,t,facing,power,lite) {
+    if (t<0 || t>.62) return;
+    const u=1-sm(.021,.211,t);
+    if (u>0) {
+      star(p,.51*power,frost,u,.135);
+      vfxSprite(VX,...p,.32*power,.32*power,-t*1.1,pale,.93*u,VT.BURST+min(7,floor(37*t)),1);
+      vfxFlat(VX,p[0],p[2],.051,.7*power,.51*power,facing,indigo,u*.74,VT.GLOW,1);
+    }
+    scatter(p,t,lite?7:19,3.1,facing,4.2,power);
+  }
+  function hoof(p,t,yaw,k,lite) {
+    if (t<0 || t>.59) return;
+    const u=1-sm(.04,.59,t), d=[sin(yaw),0,cos(yaw)];
+    const drift=plus(p,d,t*k*.51);
+    vfxFlat(VX,p[0],p[2],.046,.177*k,.246*k,-yaw,night,.48*u,VT.GLOW,0);
+    const n=lite?2:4;
+    for(let i=0;i<n;i++){
+      const v=yaw+3.58*(noise(i+.47)-.5), a=u*min(1,t*24), r=t*k*(.4+noise(i));
+      const size=(.08+.43*sqrt(t))*k;
+      const x=drift[0]+r*sin(v),z=drift[2]+r*cos(v),y=.058+t*(.23+noise(i+.8)*.48);
+      vfxSprite(VX,x,y,z,size,size*.72,v+t*.8,soil,a*.48,VT.FORD_DUST,0,.07);
+      if(!lite) vfxSprite(VX,x,y+.05,z,size*.88,size*.82,v-t*.4,bronze,a*.19,VT.SMOKE,1,.09);
+    }
+    if (!lite) scatter(p,t,6,8.44,yaw,3.24,.75*k);
+  }
+  // The cast immediately strikes every eligible foe. The visible release
+  // follows the same lance down and breaks outward from the stamping hoof.
+  function decree(q,t,lite) {
+    if (q.names.length) {
+      const center=q.names.reduce((p,o)=>add(p,sc(o.p,1/q.names.length)),[0,0,0]);
+      surge(q,t-.461,center,lite,.73);
+    }
+    const n=q.names.length, last=q.path[q.path.length-1];
+    for(let i=0;i<n;i++){
+      const target=q.names[i], p=target.p, u=t-min(.094,.014*i), many=n>6;
+      if(u<0 || u>.83) continue;
+      const r=target.r, a=band(u,0,.033,.092,.342);
+      const foot=ground(p), top=lift(p,1.13+.32*noise(i)), v=sm(0,.077,u);
+      if(a>0) {
+        const end=lerp(top,foot,v), tail=lerp(top,end,sm(.095,.39,u));
+        const line=[tail,lerp(tail,end,.79),end];
+        thread(line,.185*r,indigo,a,VT.SHAFT,1,.5);
+        thread(line,.048*r,pearl,a*.95,VT.GLOWS,1,.62);
+        star(end,.33*r,frost,a);
+        if (!lite && !many) for(const j of [-1,1]) {
+          const f=arc(15,x=>{
+            const b=(i+u*13)+x*5.17, d=.182*r*j*sin(PI*x);
+            return add(lerp(tail,end,x),[cos(b)*d,0,sin(b)*d]);
+          });
+          thread(f,.017,pale,.88*a);
+        }
+      }
+      if (u>.063) {
+        const age=u-.063;
+        if (many && i%3 || lite) scatter(foot,age,5,11+i,0,6.28,.74);
+        else impact(lift(foot,.19),age,i*2.4,.6,false);
+        vfxFlat(VX,p[0],p[2],.052,.54*r,.54*r,0,frost,.32*(1-sm(.03,.55,age)),VT.GLOW,1);
+        // Pick the light back up with the rising point. As the lance
+        // reaches its apex these fine strands wind in and disappear.
+        if(last && i<(lite?2:5) && age<.302) {
+          const v=sm(.006,.246,age), w=sm(.057,.295,age), sign=i%2?-1:1;
+          const sweep=arc(lite?9:17,x=>{
+            const h=w+(v-w)*x, d=sin(PI*h), b=sign*d*(.19+.12*noise(i));
+            return add(lerp(p,last.tip,h),[b*.48,d*(.34+.23*noise(2*i)),b]);
+          });
+          const shine=band(age,.005,.065,.218,.291);
+          thread(sweep,.063,indigo,shine*.48);
+          thread(sweep,.017,i%2?pale:frost,shine*.89);
+          if(!lite) star(sweep[sweep.length-1],.11,pearl,.68*shine);
+        }
+      }
+    }
+  }
+  // Debt Collection. Each link has a dark core and a bevel which catches
+  // light as the plane of the link turns. Link count stays fixed per cast.
+  function chain(q,t,p,lite) {
+    const a = band(t,.008,.103,.448,.709), last = q.path[q.path.length-1];
+    if (!last || a<.01) return;
+    const src=last.tip, v=sm(.023,.188,t), pull=sm(.218,.382,t), loose=sm(.381,.719,t);
+    const bend=.31*(1-pull)+.029+.42*loose;
+    const span=u=>{
+      const sag=4*u*(1-u);
+      const wave=sin(12*u-t*17)*.112*(1-pull);
+      return add(lerp(src,p,u),[0,sag*(-bend+.38*(1-v)),sag*(wave+.48*(1-pull))]);
+    };
+    const path=arc(24,u=>span(u*v));
+    thread(path,.124,indigo,a*.38);
+    thread(path,.032,frost,a*.29);
+    const num=q.links;
+    for (let i=0; i<num; i++) {
+      const u=(i+.5)/num, vis=a*sm(u-.08,u+.04,v)*(1-sm(.433+.124*(1-u),.572+.125*(1-u),t));
+      if(vis<.02) continue;
+      const delta=sub(span(u+.49/num),span(u-.49/num)), d=nrm(delta);
+      const side0=Math.abs(d[1])<.95?nrm(cross(d,up)):RD.right, side1=cross(side0,d);
+      const tilt=i*PI*.5+.26*sin(t*12+u*4)+.362;
+      const side=add(sc(side0,cos(tilt)),sc(side1,sin(tilt)));
+      const center=span(u), radius=min(.097,max(.026,hypot(...delta)*.792));
+      const loop=arc(lite?8:12,s=>plus(plus(center,d,cos(s*2*PI)*radius),side,sin(s*2*PI)*min(.053,radius*.59)));
+      const shine=sm(.11,0,Math.abs(u-(t-.088)*3.39));
+      thread(loop,.02,night,vis,VT.SOLID,0,1);
+      thread(loop,.0126,i%4===0?gold:frost,vis,VT.SOLID,.43,1);
+      if(!lite) thread(loop.slice(1,6),.009,pearl,vis,VT.SOLID,.79,.29);
+      if(shine>.01) star(center,.107,frost,vis*shine);
+    }
+    star(path[path.length-1],.248,frost,a);
+    for (let i=0;i<q.names.length;i++) {
+      const o=q.names[i], source=o.p, sign=i%2?1:-1, count=min(lite?1:3,o.n);
+      for (let j=0;j<count;j++) {
+        const u=sm(.032+.044*j,.365+.027*j,t);
+        if(u<=0 || u>=1) continue;
+        const climb=x=>add(lerp(source,p,x),[.08*sin(x*PI),(.42+.19*j)*sin(x*PI),sign*.21*sin(2*x*PI)]);
+        const tail=arc(12,x=>climb(max(0,u-.46*(1-x))));
+        thread(tail,.064,gold,.49,VT.ENERGY);
+        thread(tail,.018,pale,.9);
+        star(climb(u),.163,gold,.97);
+      }
+    }
+  }
+
+  // The two forefeet land a beat apart. The splash follows the vector
+  // from the leading hoof, picking up the light from the descending point.
+  function surge(q,t,p,lite,size) {
+    if (t<0 || t>.65 || !q.hooves.length) return;
+    const first=q.hooves.find(h=>h.k>=1.1);
+    if (!first) return;
+    const from=ground(first.p), to=ground(p);
+    const along=nrm(sub(to,from)), side=cross(along,up);
+    const f=1-(1-min(1,t/.24))**2, r=lerp(from,to,f);
+    const a=(1-sm(.112,.359,t))*size, w=(.19+.57*f)*size;
+    if (a>.01) {
+      const crest=arc(lite?12:28,u=>{
+        const x=2*u-1, y=1-x*x;
+        const ripple=f*(.045*sin(11*x+12*t)+.016*cos(16*x-13*t));
+        return lift(plus(plus(r,side,w*x),along,(-.57*x*x+.146*x+ripple)*w),.041+.126*f*y+ripple*.48);
+      });
+      const foam=crest.map((b,i)=>lift(plus(b,along,-(.24+.26*f)*sin(PI*i/(crest.length-1))),-.047));
+      braid(foam,crest,a,t);
+      thread(crest,.16,indigo,a);
+      thread(crest,.022,pearl,a*.89);
+      if(!lite) {
+        for (const s of [-1,1]) {
+          const spur=arc(12,u=>{
+            const edge=crest[s<0?3:crest.length-5];
+            return lift(plus(plus(edge,side,s*w*u*.38),along,-u*u*w*.89),.02*u);
+          });
+          thread(spur,.015,s<0?pale:frost,.65*a);
+        }
+      }
+      if(!lite) thread(foam,.014,gold,a*.88);
+      vfxFlat(VX,r[0],r[2],.053,w,w,.2,frost,.44*a,VT.GLOW,1);
+    }
+    if(t>.178) scatter(to,t-.178,lite?4:15,4.91,Math.atan2(along[0],along[2]),2.56,size);
+  }
+  // Light curls into the expiring mark before the fragments fan out.
+  function sentenceEnd(p,t,lite,big) {
+    const a=band(t,0,.045,.201,.5), size=big?1.06:.76;
+    if (a>.01) {
+      const u=sm(0,.195,t);
+      for(let i=0;i<(lite?3:6);i++){
+        const az=i*2.401, h=(.74+noise(i)*.56)*size;
+        const line=arc(18,z=>{
+          const f=z*(1-u), b=az+.79*f+2.48*u;
+          return add(p,[f*.447*cos(b),h*f,f*.447*sin(b)]);
+        });
+        thread(line,.071,indigo,a,VT.ENERGY,1,.04,t*2);
+        thread(line,.013,i%2?frost:pale,a);
+      }
+    }
+    impact(p,t-.09,1.31,size,lite);
+    if(!lite) scatter(p,t-.126,14,4.7,-1.01,3.21,size);
+  }
+  const steps={
+    charge:[[.045,2,.86],[.201,0,1.13],[.256,1,1.18],[.298,2,.75],[.344,3,.73],[.627,3,.64],[.653,0,.57],[.739,2,.54],[.765,1,.64],[.914,0,.56],[1.039,2,.52]],
+    gavel:[[.641,0,1.39],[.674,1,1.45],[.877,2,.59],[1.089,0,.54]],
+    sentence:[[.461,0,1.14],[.971,0,.47]], summons:[[.203,1,.86],[.388,2,.83],[.854,1,.54]]
+  };
+  function observe(t,at,tip,grip,feet) {
+    const q=current.get(t);
+    if (!q || !q.fx || at!==q.at || !lit()) return;
+    const age=G.time-q.at, path=q.path;
+    if (path.length && age-path[path.length-1].t<.003) return;
+    while(path.length && (age-path[0].t>.167 || path.length>38)) path.shift();
+    path.push({tip,grip,t:age});
+    const list=steps[q.kind];
+    while(q.step<list.length && age>=list[q.step][0]) {
+      const [s,i,k]=list[q.step++];
+      if(age-s<.082) q.hooves.push({p:feet[i],t:s,k});
+    }
+  }
+  function draw(q,t,lite) {
+    if(t<0 || q.owner.wrecked || q.owner.wounded || !G.towers.includes(q.owner) || !lit()) return;
+    for(const d of q.hooves) if(!lite || d.k>.72) hoof(d.p,t-d.t,q.yaw+(d.t>.51?0:PI),d.k,lite);
+    if(q.kind==='charge') {
+      flight(q,t,max(band(t,0,.125,.247,.341),q.twice?band(t,.335,.399,.48,.569):0),lite);
+      for(const hit of q.hits) impact(hit.p,t-hit.age,q.yaw,hit.second?.77:1.03,lite);
+    } else if(q.kind==='sentence') {
+      flight(q,t,band(t,.034,.196,.47,.594),lite);
+      decree(q,t,lite);
+    } else {
+      const p=q.c.dead?q.end:pos(q.c);
+      if (!q.c.dead && q.contact == null) q.end=p;
+      if(q.kind==='summons') {
+        flight(q,t,band(t,.035,.12,.392,.526),lite);
+        if (!q.c.dead || q.contact != null) chain(q,t,p,lite);
+        if (q.contact != null) impact(q.end,t-q.contact,q.yaw,q.plain?.74:1.02,lite);
+      } else {
+        flight(q,t,band(t,.122,.311,.662,.785),lite);
+        surge(q,t-.641,p,lite,1.12);
+      }
+    }
+  }
+  let decreeAt = null;
+  function start(t,kind,c,plain=false) {
+    if(!live(t)) return null;
+    const at=G.time, from=t.tipYaw ?? t.ang ?? 0;
+    const yaw=c===t ? from : Math.atan2(c.x-t.x,c.y-t.y);
+    const q={owner:t,kind,at,c,plain,fx:lit(),step:0,path:[],hooves:[],names:[],hits:[],yaw};
+    current.set(t,q);
+    t._mrTransit={at,from,yaw};
+    if (kind==='charge') t._mrReprise=null;
+    if (q.fx) {
+      if(kind==='sentence') decreeAt=at;
+      if(c!==t) {
+        q.end=pos(c);
+        if (plain) q.contact=0;
+        q.links=max(6,min(15,Math.round(hypot(c.x-t.x,c.y-t.y)*2.91)));
+      }
+      sfxAdd({k:'mrWrit',q,life:1.59});
+    }
+    return q;
+  }
+  SFX_DRAW.mrWrit = o => draw(o.q,G.time-o.q.at,vfxLite());
+  SFX_DRAW.mrGavel = o => sentenceEnd(o.p,G.time-o.at,vfxLite(),o.big);
+  return {start,active,observe,
+    signed:()=>decreeAt===G.time,
+    // The two open crescents sit under the moving feet. Keep the stack pips.
+    mark(x,z,r,f,fresh,ledger) {
+      if (!lit() || !VX.room(88,240)) return false;
+      const radius=r*(1+.069*fresh), center=[x,.055,z];
+      const a=(ledger?.89:.54)+.12*fresh+.082*f, dir=ledger?.164:0;
+      const pt=(angle,d)=>add(center,[sin(angle+dir)*d*radius,0,cos(angle+dir)*d*radius]);
+      for(const sign of [0,PI]){
+        const edge=arc(12,u=>pt(sign+.266+u*2.52,1));
+        thread(edge,.027*vfxPx(),ledger?frost:gold,a,VT.GLOWS,1);
+        if (ledger) thread(arc(8,u=>pt(sign+.437+u*1.77,.852)),.013,pearl,.62,VT.GLOWS,1);
+      }
+      return true;
+    },
+    name(q,c,n=1) {
+      if(!q.fx) return false;
+      if(q.names.length<(q.kind==='sentence'?18:7)) {
+        q.names.push({p:pos(c),r:min(1.38,.783+.62*(c.def.r||.32)),n});
+      }
+      return true;
+    },
+    collect(q,c) {
+      if (!q.fx) return;
+      q.end=pos(c);
+      q.contact=G.time-q.at;
+    },
+    strike(q,c,again,second) {
+      if(again) {q.twice=true; q.owner._mrReprise=q.at;}
+      if(q.fx) {
+        const p=pos(c);
+        q.hits.push({age:G.time-q.at,p,second});
+        flashLight(p[0],p[2],p[1],[.46,.72,1],1.25,.153);
+      }
+    },
+    finish(t,c,x,z,big) {
+      if(!active(t)) return false;
+      const p=[x,c?hitH(c):.51,z];
+      sfxAdd({k:'mrGavel',at:G.time,p,big,life:1.02});
+      flashLight(x,z,p[1],[.43,.69,1.1],1.77,.29);
+      return true;
+    }
+  };
 })();
 
 /* The Glaive Wardens (wb_maskedwarden) on a rig and clips made from scratch (the owner, 26 Nov 2026: "Glaive Warden - 3D":
@@ -174260,7 +177996,8 @@ function lzhTick() {
     if (typeof G === 'undefined' || !G) return;
     for (const t of G.towers || []) {
       const u = t && t.def && (t.def.unit || t.def.id); if (!u) continue;
-      lzhWant('fx:' + u);
+      // The original 22 MiB of Briarwarden films are only used for the comparison mode.
+      if (u !== 'briarwarden' || (typeof BRIAR_BLOOM !== 'undefined' && BRIAR_BLOOM.films)) lzhWant('fx:' + u);
       const f = lzhForceOfUnit(u); if (f) lzhWant('force:' + f);   // (a battle begun without the picker: a save, Tower Wars, the labs)
     }
     if (G.state === 'play') {
