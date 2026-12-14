@@ -1,4 +1,4 @@
-const BUILD_TAG = '17cc02cb+@2026-12-14';   // the play log's build version (playlog.js)
+const BUILD_TAG = '7487e3d8+@2026-12-15';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -124764,16 +124764,44 @@ const TAL_FLAVOR = {
 // the emblem each school shows on its tab (a talent index into that tree)
 const TAL_EMBLEM = { arrow: 13, cannon: 0, frost: 12, flame: 13, storm: 1, venom: 1, earth: 9, arcane: 0, holy: 0, glaive: 4 };
 const talArt = {};
+const talBlobMap = typeof Map !== 'undefined' ? new Map() : null;
+// Convert large base64 data:image/* URIs once to lightweight blob: URLs so switching tabs injects ~4 KB of HTML instead of ~1 MB and keeps Chrome's decoded bitmap cache hot.
+function talBlobURL(uri) {
+  if (!uri || typeof uri !== 'string' || !uri.startsWith('data:image/') || !talBlobMap || typeof URL === 'undefined' || !URL.createObjectURL || typeof atob !== 'function') return uri;
+  const cached = talBlobMap.get(uri);
+  if (cached) return cached;
+  try {
+    const comma = uri.indexOf(',');
+    if (comma < 0 || uri.indexOf(';base64') < 0) return uri;
+    const mime = uri.slice(5, uri.indexOf(';'));
+    const bin = atob(uri.slice(comma + 1));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    talBlobMap.set(uri, url);
+    return url;
+  } catch (e) { return uri; }
+}
+function talPaintPending() {
+  if (typeof FORCE_NOW === 'undefined' || !FORCE_NOW || typeof LAZY === 'undefined' || !LAZY.groups) return false;
+  const g = 'talents:' + FORCE_NOW;
+  return !!(LAZY.groups[g] && LAZY.names(g).some(n => !assetHas(n)));
+}
+let _talPendingPlaceholder = '';
+function talPendingPlaceholder() {
+  if (_talPendingPlaceholder) return _talPendingPlaceholder;
+  return (_talPendingPlaceholder = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#141a1d"/><circle cx="32" cy="32" r="16" fill="none" stroke="#6c7b7e" stroke-opacity=".35" stroke-width="2"/></svg>'));
+}
 // a talent's painted icon (TALART, indexed by the talent's place in the old full tree, t.art); trees without paintings
 // use faction-specific paintings first, then existing paintings; unknown future entries retain a drawn fallback
 function talIconOf(type, t) {
   // Exact close-up art for all six factions take priority for every node of the force's own trees, spells included (not a
   // classic tree shown in a force run: the flame tower's keeps its classic paintings, whatever a force painted by that name)
   const gk = FORCE_NOW + ':' + type + ':' + (t.paintKey || t.name);
-  if ((typeof talForce !== 'function' || talForce(type)) && (FORCE_NOW === 'grove' || FORCE_NOW === 'conclave' || FORCE_NOW === 'ironhold' || FORCE_NOW === 'stormborn' || FORCE_NOW === 'wardbound' || FORCE_NOW === 'silver') && typeof TALENT_PAINT !== 'undefined' && (TALENT_PAINT.talents[gk] || (t.paintKey && TALENT_PAINT.talents[t.paintKey]))) return talArt[gk] = TALENT_PAINT.talents[gk] || TALENT_PAINT.talents[t.paintKey];
+  if ((typeof talForce !== 'function' || talForce(type)) && (FORCE_NOW === 'grove' || FORCE_NOW === 'conclave' || FORCE_NOW === 'ironhold' || FORCE_NOW === 'stormborn' || FORCE_NOW === 'wardbound' || FORCE_NOW === 'silver') && typeof TALENT_PAINT !== 'undefined' && (TALENT_PAINT.talents[gk] || (t.paintKey && TALENT_PAINT.talents[t.paintKey]))) return talArt[gk] = talBlobURL(TALENT_PAINT.talents[gk] || TALENT_PAINT.talents[t.paintKey]);
   if (t.spell && typeof ABIL !== 'undefined' && ABIL[t.spell]) {   // a spell talent shows its spell's painting (or its glyph)
     const ab = ABIL[t.spell], k = 'spell:' + ab.id;
-    if (typeof UI_ART !== 'undefined' && UI_ART[ab.art || ab.id]) return UI_ART[ab.art || ab.id];
+    if (typeof UI_ART !== 'undefined' && UI_ART[ab.art || ab.id]) return talBlobURL(UI_ART[ab.art || ab.id]);
     if (talArt[k]) return talArt[k];
     const c = document.createElement('canvas'); c.width = c.height = 112; iconPaint(c, abIconKey(ab, true));
     return talArt[k] = c.toDataURL();
@@ -124782,12 +124810,14 @@ function talIconOf(type, t) {
   const k = force + ':' + type + ':' + t.name;
   const alias = t.paintKey || (typeof TAL_ART_ALIAS !== 'undefined' && TAL_ART_ALIAS[t.name]);
   const painted = typeof TALENT_PAINT !== 'undefined' && (TALENT_PAINT.talents[k] || (alias && (TALENT_PAINT.talents[force + ':' + type + ':' + alias] || TALENT_PAINT.talents[alias])));   // (a renamed talent keeps its painting)
-  if (painted) return talArt[k] = painted;
+  if (painted) return talArt[k] = talBlobURL(painted);
   if (talArt[k]) return talArt[k];
   const X = typeof ARTX_TAL !== 'undefined' && ARTX_TAL[type + ':' + t.name];
-  if (X) return talArt[k] = X;   // a single icon made for this talent
+  if (X) return talArt[k] = talBlobURL(X);   // a single icon made for this talent
   const A = typeof TALART !== 'undefined' && TALART[type], ai = t.art != null ? t.art : t.id;
-  if (A && A.icons[ai] && !t.fresh) return talArt[k] = A.icons[ai];   // a talent redesigned since its painting gets a drawn icon
+  if (A && A.icons[ai] && !t.fresh) return talArt[k] = talBlobURL(A.icons[ai]);   // a talent redesigned since its painting gets a drawn icon
+  // While the force's painted talent icons are still downloading, avoid synchronously baking 20 throwaway 112px canvases on open.
+  if (force !== 'classic' && talPaintPending()) return talPendingPlaceholder();
   const c = document.createElement('canvas'); c.width = c.height = 112; TI.paint(c, type, t);
   return talArt[k] = c.toDataURL();
 }
@@ -124804,30 +124834,58 @@ function talArtURL(type, i) {
 // the force whose own tree stands in a slot now (the Grove's), or null: its trees have their own flavour, emblems and scenes
 function talForce(type) { const F = typeof FORCE_NOW !== 'undefined' && FORCE_NOW && typeof FORCES !== 'undefined' && FORCES[FORCE_NOW]; return F && F.talents && F.talents[type] && TALENTS[type] === F.talents[type] ? F : null; }
 const talFlavor = type => { const F = talForce(type); return (F && F.talFlavor && F.talFlavor[type]) || TAL_FLAVOR[type] || ['', '']; };
-function talEmblemURL(type) { const painted = unitArtURL(type); if (painted) return painted; const tl = TALENTS[type], F = talForce(type); if (F) return talIconOf(type, tl.list[(F.talEmblem && F.talEmblem[type]) || 0] || tl.list[0]); return talIconOf(type, (tl.art || tl.list)[TAL_EMBLEM[type] || 0] || tl.list[0]); }
+function talEmblemURL(type) { const painted = unitArtURL(type); if (painted) return talBlobURL(painted); const tl = TALENTS[type], F = talForce(type); if (F) return talIconOf(type, tl.list[(F.talEmblem && F.talEmblem[type]) || 0] || tl.list[0]); return talIconOf(type, (tl.art || tl.list)[TAL_EMBLEM[type] || 0] || tl.list[0]); }
 // the owner's painting for a force's tree (talentbg.js, from tools/make_talentbg.py), or '': keyed by force, slot and
 // the unit's name, so each Champion in the holy slot has its own
 function talBgURL(type) {
   const d = talForce(type) && typeof TALENT_BG !== 'undefined' && TOWERS[type];
-  return (d && TALENT_BG[FORCE_NOW + ':' + type + ':' + d.name]) || '';
+  const u = (d && TALENT_BG[FORCE_NOW + ':' + type + ':' + d.name]) || '';
+  return u ? talBlobURL(u) : '';
 }
 // tree: the scene behind a talent tree (a force's tree gets a painted scene of its own, not the tower school's painting)
 function talSceneURL(type, tree) {
   const F = tree && talForce(type);
   if (F) {
     const bg = talBgURL(type); if (bg) return bg;
+    // Avoid blocking the main thread for ~150-200 ms baking a throwaway procedural scene while talentbg_<force> is still downloading.
+    if (talPaintPending()) return '';
     const k = type + ':scene:' + FORCE_NOW; if (talArt[k]) return talArt[k];
     const tl = TALENTS[type], em = tl.list[(F.talEmblem && F.talEmblem[type]) || 0] || tl.list[0];
-    const c = document.createElement('canvas'); c.width = 520; c.height = 780; TI.paintScene(c, type, talIcon(type), { glyph: em.icon, mote: 'leaf' });
-    return talArt[k] = c.toDataURL('image/jpeg', .85);
+    const c = document.createElement('canvas'); c.width = 260; c.height = 390; TI.paintScene(c, type, talIcon(type), { glyph: em.icon, mote: 'leaf' });
+    return talArt[k] = c.toDataURL('image/jpeg', .82);
   }
   const k = type + ':scene';
   if (talArt[k]) return talArt[k];
   const A = typeof TALART !== 'undefined' && TALART[type];
-  if (A && A.scene) return talArt[k] = A.scene;
-  if (typeof ARTX_SCENE !== 'undefined' && ARTX_SCENE[type]) return talArt[k] = ARTX_SCENE[type];
-  const c = document.createElement('canvas'); c.width = 520; c.height = 780; TI.paintScene(c, type, talIcon(type));
-  return talArt[k] = c.toDataURL('image/jpeg', .85);
+  if (A && A.scene) return talArt[k] = talBlobURL(A.scene);
+  if (typeof ARTX_SCENE !== 'undefined' && ARTX_SCENE[type]) return talArt[k] = talBlobURL(ARTX_SCENE[type]);
+  const c = document.createElement('canvas'); c.width = 260; c.height = 390; TI.paintScene(c, type, talIcon(type));
+  return talArt[k] = c.toDataURL('image/jpeg', .82);
+}
+// Swap newly arrived lazy talent paintings & backgrounds onto the open modal in place without tearing down DOM or dropping hover/clicks.
+function talUpdateArtInPlace() {
+  if (!talOpen || typeof ovp === 'undefined' || !ovp) return;
+  const ty = talTab, tree = $('#tTree'), bgEl = $('#tBg');
+  if (ty === 'force') {
+    if (typeof ftTree === 'function' && typeof ftArtURL === 'function') {
+      const T = ftTree();
+      if (T) for (const btn of ovp.querySelectorAll('#tGrid .tn[data-i]')) {
+        const n = T.nodes[+btn.dataset.i], im = btn.querySelector('img:not(.ftb2)');
+        if (n && im && !n.pick) { const u = ftArtURL(n); if (u && im.src !== u) im.src = u; }
+      }
+    }
+    return;
+  }
+  if (ty === 'fusion' || ty === 'paths' || !TALENTS[ty]) return;
+  if (bgEl && tree) {
+    const bg = talSceneURL(ty, true);
+    tree.classList.toggle('art', !!talBgURL(ty));
+    bgEl.style.backgroundImage = bg ? `url(${bg})` : '';
+  }
+  for (const el of ovp.querySelectorAll('#tGrid .tn[data-i], .ft-card[data-i], .ft-capchip[data-i], .ft-pill[data-i]')) {
+    const i = +el.dataset.i, im = el.querySelector('img');
+    if (im && TALENTS[ty].list[i]) { const u = talIconURL(ty, i); if (u && im.src !== u) im.src = u; }
+  }
 }
 // tints of a school's colour as CSS variables (--hue-45t: 45% opacity, --hue-40k: toward black, --hue-55w: toward white)
 function hueVars(el, name, hex) {
@@ -124863,7 +124921,7 @@ function openTalents(type) {
   if (pathsOff() && (type === 'paths' || talTab === 'paths')) { if (type === 'paths') type = null; talTab = null; }   // (no Paths in a force run: meta.js pathsOff)
   talTab = (typeof type === 'string' && (TALENTS[type] || type === 'fusion' || type === 'paths') ? type : null) || (!(G.tp > 0) && G.pp > 0 ? 'paths' : null) || selT || (talTab === 'paths' && !(G.pp > 0) && G.tp > 0 ? null : talTab) || COMBAT_TYPES.find(t => talentRank(t) > 0) || 'arrow';
   talSel = null; talHover = null; talTome = null;
-  const tabs = COMBAT_TYPES.map(ty => `<button type="button" class="tc-tab" role="tab" data-t="${ty}" title="${TOWERS[ty].name}: ${TALENTS[ty].name}" aria-label="${TALENTS[ty].name}, ${TOWERS[ty].name}"><i><img alt="" draggable="false" src="${talEmblemURL(ty)}"></i><b>${TOWERS[ty].short}</b><em></em></button>`).join('')
+  const tabs = COMBAT_TYPES.map(ty => `<button type="button" class="tc-tab" role="tab" data-t="${ty}" title="${TOWERS[ty].name}: ${TALENTS[ty].name}" aria-label="${TALENTS[ty].name}, ${TOWERS[ty].name}"><i><img alt="" decoding="async" draggable="false" src="${talEmblemURL(ty)}"></i><b>${TOWERS[ty].short}</b><em></em></button>`).join('')
     + (G.force ? '' : `<button type="button" class="tc-tab fz" role="tab" data-t="fusion" title="Fusions and reactions" aria-label="Fusions and reactions"><i>${fusIc('frost', 'flame')}</i><b>Fusion</b><em></em></button>`)   // (the classic towers' fusions: not in a force run, owner 5 Nov 2026)
     + (pathsOff() ? '' : `<button type="button" class="tc-tab fz pt" role="tab" data-t="paths" title="Paths" aria-label="Paths"><i><img alt="" draggable="false" src="${RELICART.chrono}"></i><b>Paths</b><em></em></button>`);
   showOverlay(`<div class="tc" id="tCodex"><span class="tc-cn a"></span><span class="tc-cn b"></span><span class="tc-cn c"></span><span class="tc-cn d"></span>
@@ -124891,10 +124949,12 @@ function openTalents(type) {
   $('#tTip').onclick = e => { if (e.target.closest('#tLearn')) learnSel(); };
   $('#tFoot').onclick = e => { if (e.target.closest('#tTomeRead')) { tomeSlotTap(); return; } if (e.target.closest('#tTomeGo')) { tomeConfirm(); return; } if (e.target.closest('#tTomeNo')) { talTome = null; talSel = null; sfx('click'); refreshTalents(); return; }
     if (e.target.closest('#tOpenSch')) { if (openSchool(talTab)) { buildTree(); refreshTalents(); } return; } if (e.target.closest('#tGoPaths')) { talTab = 'paths'; talSel = null; talHover = null; sfx('select'); buildTree(); refreshTalents(); return; } if (e.target.closest('#tReset')) { if (talTab === 'paths' ? resetPaths() : talTab === 'fusion' ? resetFusions() : resetTree(talTab)) { talSel = null; talTome = null; talHover = null; if (TALENTS[talTab] && TALENTS[talTab].forgeTrack) { talTrackView[talTab] = 'pick'; buildTree(); } refreshTalents(); } else sfx('error'); } };
-  refreshTalents();   // header, card and footer first, so the tree is measured at its final size
-  buildTree();
-  refreshTalents();
-  const at = ovp.querySelector(`.tc-tab[data-t="${talTab}"]`); if (at && at.scrollIntoView) at.scrollIntoView({ block: 'nearest', inline: 'center' });
+  if (type !== '__defer_force__') {
+    refreshTalents();   // header, card and footer first, so the tree is measured at its final size
+    buildTree();
+    refreshTalents();
+    const at = ovp.querySelector(`.tc-tab[data-t="${talTab}"]`); if (at && at.scrollIntoView) at.scrollIntoView({ block: 'nearest', inline: 'center' });
+  }
 }
 /* A talent tree, laid out as World of Warcraft Classic's (owner, 10 Nov 2026: "not a fan of this layout, can you make it
    more like wows?"): a compact four-column grid of small square icons in thin bevelled frames, the rank ("0/5") in the
@@ -125052,13 +125112,13 @@ function buildForgeTrack(tree, grid, tl, viewSp) {
         altKeys = [...Object.keys(P).filter(k => k.startsWith(prefSlot)), ...Object.keys(P).filter(k => k.startsWith(prefForce) && !k.startsWith(prefSlot))];
       }
       for (const ak of altKeys) {
-        const u = TALENT_PAINT.talents[ak];
+        const u = talBlobURL(TALENT_PAINT.talents[ak]);
         if (u && !seenUrl.has(u)) { o.t.paintKey = ak; seenUrl.add(u); break; }
       }
     }
   }
   grid.style.cssText = '';
-  grid.innerHTML = nodes.map(o => `<button type="button" class="tn${o.big ? ' ' + o.big : ''}" data-i="${o.t.id}" style="left:${o.fx}%;top:${o.fy}%"><img alt="" draggable="false" src="${talIconURL(ty, o.t.id)}"><span class="pl"></span><span class="rk"></span><span class="tb" aria-hidden="true">${TOME_SVG}</span>${o.lbl ? `<span class="ft-lbl">${esc(o.lbl)}</span>` : ''}</button>`).join('');
+  grid.innerHTML = nodes.map(o => `<button type="button" class="tn${o.big ? ' ' + o.big : ''}" data-i="${o.t.id}" style="left:${o.fx}%;top:${o.fy}%"><img alt="" decoding="async" draggable="false" src="${talIconURL(ty, o.t.id)}"><span class="pl"></span><span class="rk"></span><span class="tb" aria-hidden="true">${TOME_SVG}</span>${o.lbl ? `<span class="ft-lbl">${esc(o.lbl)}</span>` : ''}</button>`).join('');
   // Size nodes responsively
   const stageH = Math.max(240, tree.clientHeight - 86), stageW = Math.max(360, tree.clientWidth - 20);
   const n = Math.floor(clamp(Math.min(stageH * (tl.forgeTrack.perSpell ? .15 : .135), stageW * .078), 28, 48));
@@ -125188,7 +125248,7 @@ function buildTree() {
   $('#tName').textContent = tl.name;
   const pc = $('#tPort'), ps = Math.round((pc.clientWidth || 56) * sc); pc.width = pc.height = ps; pc.getContext('2d').drawImage(talIcon(talTab), 0, 0, ps, ps);
   tree.classList.toggle('art', !!talBgURL(talTab));   // (the owner's painting: quiet in the middle, so it is dimmed evenly)
-  $('#tBg').style.backgroundImage = `url(${talSceneURL(talTab, true)})`;
+  { const bg = talSceneURL(talTab, true); $('#tBg').style.backgroundImage = bg ? `url(${bg})` : ''; }
   const fmode = talForgeMode(talTab);
   if (fmode === 'pick') { buildForgePicker(tree, grid, tl); return; }
   if (fmode) { buildForgeTrack(tree, grid, tl, fmode); return; }
@@ -125196,7 +125256,7 @@ function buildTree() {
   const cols0 = tl.list.some(t => t.spell) ? TAL_COLS : Math.max(TAL_COLS, ...tl.list.map(t => t.c + 1));
   const cols = cols0;
   grid.style.cssText = '';
-  grid.innerHTML = tl.list.map(t => `<button type="button" class="tn" data-i="${t.id}" style="grid-row:${t.r + 1};grid-column:${t.c + 1}"><img alt="" draggable="false" src="${talIconURL(talTab, t.id)}"><span class="pl"></span><span class="rk"></span><span class="tb" aria-hidden="true">${TOME_SVG}</span></button>`).join('');
+  grid.innerHTML = tl.list.map(t => `<button type="button" class="tn" data-i="${t.id}" style="grid-row:${t.r + 1};grid-column:${t.c + 1}"><img alt="" decoding="async" draggable="false" src="${talIconURL(talTab, t.id)}"><span class="pl"></span><span class="rk"></span><span class="tb" aria-hidden="true">${TOME_SVG}</span></button>`).join('');
   grid.style.gridTemplateColumns = `repeat(${cols}, var(--n))`; grid.style.gridTemplateRows = `repeat(${rows}, var(--n))`;
   // one size for every icon, as big as the room allows up to TW_MAX; the same space across and down, so arrows read alike
   const availH = tree.clientHeight - (tree.clientHeight < 300 ? 14 : 30), availW = tree.clientWidth - 24;   // (a phone on its side: every pixel of height goes to the icons)
@@ -125632,6 +125692,8 @@ function frame(now) {
   } else if (G.parts) updateFx(raw * .5);
   empowerTick(raw);
   const vraw = typeof hwHold === 'function' && hwHold() ? raw * .1 : raw;   // (a hit-stop: the view's own motion near still too)
+  // While paused inside the fullscreen Talents modal (outside Tower Wars), skip 60-144 Hz battlefield/HUD/portrait redraws so UI stays instant.
+  if (talOpen && G.paused && !TW && !dirty) { requestAnimationFrame(frame); return; }
   twRender(() => { renderView(vraw); drawTexts(); });   // Tower Wars: the enemy's keep while you watch it
   if (TW) twFrame(raw);
   bossCard();
@@ -129598,8 +129660,14 @@ function pfFrame() {
         CONCLAVE_WGPU.registerPyroclast(t, { t, prW, plW: t._pyPL || null, gl: t._pyGl || 0, clip: t._p2Clip || 'idle', scale: 1 });
       }
     }
+    // Both passes see the current rig and flight transforms before RD.render.
+    if (CONCLAVE_WGPU.stagePyro) CONCLAVE_WGPU.stagePyro();
     return;
   }
+  // The comet's rock, wake and crater are native WebGL objects. They can
+  // still be drawn on hardware without the volumetric overlay.
+  if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.stagePyroFallback)
+    CONCLAVE_WGPU.stagePyroFallback();
   const now = G.time;
   if (PF.hasT !== now) { PF.hasT = now; PF.has = G.towers.some(pfIsPyro) || PF.shots.length > 0 || PF.grounds.length > 0 || G.parts.some(p => p.k === 'pfe'); }
   if (!PF.has && !(typeof ELEMLAB !== 'undefined')) return;
@@ -129683,18 +129751,27 @@ if (typeof CCX_FX !== 'undefined') {
     if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled()) CONCLAVE_WGPU.onPyroBreath(t, B);
     if (!pfWgpu() && PF.breath.length < 12) PF.breath.push({ t, B, seed: (Math.random() * 97) | 0 });
   };
+  // Match the splash selected at cast time, including Firewalk. The hot
+  // lip lies at 86 percent of the surrounding debris footprint.
+  const cometRadius = t => {
+    const caps = t && t.st && t.st.caps;
+    return ((typeof CCX !== 'undefined' && CCX.PHX_BOOM || 1.1) + .15 * (caps && caps.ccFirewalk || 0)) / .86;
+  };
   CCX_FX.comet = function (C, t, F) {
-    if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled()) CONCLAVE_WGPU.onPyroComet(t, F.x, F.z, F.lift, F.dur);
+    if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.onPyroComet) CONCLAVE_WGPU.onPyroComet(t, F.x, F.z, F.lift, F.dur, cometRadius(t));
   };
   CCX_FX.cometImpact = function (C, x, z, bm) {
-    if (pfWgpu()) { CONCLAVE_WGPU.onPyroCometImpact(x, z, Math.max(1.24, Math.min(1.52, (bm || 3.2) * 0.42))); return; }
-    CCX_FX.phoenixBoom(C, x, z, bm);
+    if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.onPyroCometImpact) {
+      CONCLAVE_WGPU.onPyroCometImpact(x, z, cometRadius(C.t), C.t);
+    }
+    if (!pfWgpu()) cometBurst(C, x, z, bm);
   };
   CCX_FX.phoenix = function (C, t, F) {
     if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled()) CONCLAVE_WGPU.onPyroPhoenix(t, F);
     if (!pfWgpu() && PF.phx.length < 8) PF.phx.push(Object.assign({ seed: (Math.random() * 97) | 0 }, F));
   };
-  CCX_FX.phoenixBoom = function (C, x, z, bm) {
+  // Retain the WebGL burst when the optional Phoenix film replaces its hook.
+  const cometBurst = CCX_FX.phoenixBoom = function (C, x, z, bm) {
     if (pfWgpu()) { CONCLAVE_WGPU.onPyroCometImpact(x, z, Math.max(1.24, Math.min(1.52, (bm || 3.2) * 0.42))); return; }
     const s = 'cc_flamewave', lv = pfLv(), B = efx(s, 'burst'), Rg = efx(s, 'ring'), E = efx(s, 'embers'), S = efx(s, 'smoke'), Gd = efx(s, 'ground'), L = efx(s, 'light'), k = Math.sqrt(Math.max(1, bm || 2.5) / 2.5);
     pfBoom(x, z, B.w * k, CCX.PHX_BOOM * k, [1, 3, 4][lv], .7 * k, B, Rg, s, { k: B.k });
@@ -129706,14 +129783,14 @@ if (typeof CCX_FX !== 'undefined') {
     if (L.on) pfLight(x, z, .4, 1.1, L.rad * k * 1.3, .3, s);
   };
   CCX_FX.skipHop = function (C, x0, h0, z0, foe, x, z, T, j) {
-    if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled()) CONCLAVE_WGPU.onPyroSkipHop(x0, h0, z0, x, z, T, j);
+    if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled()) CONCLAVE_WGPU.onPyroSkipHop(x0, h0, z0, x, z, T, j, foe, C.t);
     if (pfWgpu()) return;
     const c = efx('cc_kindle', 'core');
     if (PF.hops.length < 24) PF.hops.push({ x0, h0, z0, x, z, T, at: G.time, arc: j ? c.arc : c.arc0, s: Math.pow(c.shrink, j), seed: (Math.random() * 97) | 0 });
   };
   CCX_FX.skipLand = function (C, x, z, j, n) {
     if (pfWgpu()) {
-      if (CONCLAVE_WGPU.onPyroSkipImpact) CONCLAVE_WGPU.onPyroSkipImpact(x, z, j || 0, j === n - 1);
+      if (CONCLAVE_WGPU.onPyroSkipImpact) CONCLAVE_WGPU.onPyroSkipImpact(x, z, j || 0, j === n - 1, C.t);
       else CONCLAVE_WGPU.onPyroBurst(x, z, .78 * Math.pow(.86, j || 0) * (j === n - 1 ? 1.35 : 1), false);
       return;
     }
@@ -129750,6 +129827,10 @@ if (typeof UI_ART !== 'undefined' && typeof MISSING_ART !== 'undefined') for (co
  * ?pyrofx=legacy is a comparison switch for local regression captures.
  */
 const PYRO_H3 = { on: typeof location === 'undefined' || !/[?&]pyrofx=legacy\b/.test(location.search), counts: {}, version: 7 };
+// The WebGL film shader maps luminance to these three stops. Share the
+// same ramp across hand, jet, impact and skip. Lab overrides take priority.
+PYRO_H3.heat = { id: 'pyro', c: [.91,.726,.049,1, 1,.277,.025,1, .58,.164,.076,1] };
+PYRO_H3.core = { c0: '#ffdf1a', c1: '#ff780d', c2: '#a01e04' };
 // (its films arrive with the unit, not with the page: tools/splitassets.mjs GROUP, src/lazyassets.js assetGate)
 assetReady('pyroh3data', () => { if (PYRO_H3.on && typeof PYRO_H3_DATA !== 'undefined' && typeof LAB_FX !== 'undefined') {
   Object.assign(LAB_FX, PYRO_H3_DATA);
@@ -129757,7 +129838,8 @@ assetReady('pyroh3data', () => { if (PYRO_H3.on && typeof PYRO_H3_DATA !== 'unde
   const queue = labQueue, pin = labPin;
   const key = name => 'pyroh3_' + name;
   const tint = (list, o) => {
-    if (!o.tg || !list.length) return;
+    if (!list.length) return;
+    if (!o.tg) { list[list.length - 1].tg = PYRO_H3.heat; return; }
     const t = o.tg, c = [];
     for (const h of [t.c0, t.c1, t.c2]) c.push(...pyfHex(h), 1);
     list[list.length - 1].tg = { id: t.c0 + t.c1 + t.c2, c };
@@ -129862,7 +129944,7 @@ assetReady('pyroh3data', () => { if (PYRO_H3.on && typeof PYRO_H3_DATA !== 'unde
   // intact, but do not spawn a new burst, plume or trail cloud at every bounce.
   const skipChains = new WeakMap();
   CCX_FX.skipHop = function (C, x0, h0, z0, foe, x, z, T, j) {
-    if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled()) CONCLAVE_WGPU.onPyroSkipHop(x0, h0, z0, x, z, T, j);
+    if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled()) CONCLAVE_WGPU.onPyroSkipHop(x0, h0, z0, x, z, T, j, foe, C.t);
     if (typeof pfWgpu === 'function' && pfWgpu()) return;
     const core = efx('cc_kindle', 'core');
     let h = skipChains.get(C.t);
@@ -129875,7 +129957,7 @@ assetReady('pyroh3data', () => { if (PYRO_H3.on && typeof PYRO_H3_DATA !== 'unde
   };
   CCX_FX.skipLand = function (C,x,z,j,n) {
     if (typeof pfWgpu === 'function' && pfWgpu()) {
-      if (CONCLAVE_WGPU.onPyroSkipImpact) CONCLAVE_WGPU.onPyroSkipImpact(x, z, j || 0, j === n - 1);
+      if (CONCLAVE_WGPU.onPyroSkipImpact) CONCLAVE_WGPU.onPyroSkipImpact(x, z, j || 0, j === n - 1, C.t);
       else CONCLAVE_WGPU.onPyroBurst(x, z, .78 * Math.pow(.86, j || 0) * (j === n - 1 ? 1.35 : 1), false);
       return;
     }
@@ -130016,12 +130098,12 @@ assetGate(PYRO_SEQ,'pyrosequencedata',()=>assetReady('pyroh3data',()=>{if(PYRO_S
       // rise and the bird flies the right way up)
       const vf=U[0]*RD.right[0]+U[1]*RD.right[1]+U[2]*RD.right[2]<0;
       const center=P.map((v,j)=>v-U[j]*(a[0]-.5)*width-V[j]*(a[1]-.5)*h*(vf?-1:1));
-      if(labQueue(key(n),center,dir,width/Math.max(.35,al),{a:alpha,k:1,pull:.025,fr:f,vflip:vf}))count(n);
+      if(labQueue(key(n),center,dir,width/Math.max(.35,al),{a:alpha,k:1,pull:.025,fr:f,vflip:vf})){LABF.q.at(-1).tg=PYRO_H3.heat;count(n);}
       return vf;
     }
     const r=RD.right,u=RD.up;
     const center=P.map((v,j)=>v-r[j]*(a[0]-.5)*width*(flip?-1:1)-u[j]*(a[1]-.5)*h);
-    if(labPin(key(n),f,center,width,{a:alpha,k:1,pull:.025,mir:flip}))count(n);
+    if(labPin(key(n),f,center,width,{a:alpha,k:1,pull:.025,mir:flip})){LABF.list.at(-1).tg=PYRO_H3.heat;count(n);}
     return flip;
   }
   // Two growing spheres of fire: the rolling rim belongs to the ball, with no vertical flame sheet.
@@ -130037,7 +130119,7 @@ assetGate(PYRO_SEQ,'pyrosequencedata',()=>assetReady('pyroh3data',()=>{if(PYRO_S
       const o={k:H.k*.95,seed:sd+19,pull:.065,sp:1.5,heat:1.15,p0:1.7,p1:1.1,soft:.025};
       const z=pfTune('cc_fireball','hand',w,o);
       // pfBall is replaced by H3's upright hand-flame movie; keep this gather spherical.
-      if(z!=null)pyfBill(PYF_SH.BALL,P,z,z,PF_SQ,o);
+      if(z!=null){if(!o.tg)o.tg=PYRO_H3.core;pyfBill(PYF_SH.BALL,P,z,z,PF_SQ,o);}
     }
     draw(A?A.palmR:palm(t),1,seed);
     if(A)draw(A.palmL,1,seed+31);
@@ -130112,14 +130194,14 @@ assetGate(PYRO_SEQ,'pyrosequencedata',()=>assetReady('pyroh3data',()=>{if(PYRO_S
     // (its first moment grows out of the hand's charge, so no ball pops in at the palm)
     const g=Math.min(1,.45+L.t/.12),k=C.k||1;
     pyfBill(PYF_SH.GLOW,[x,y,z],core*2.4*g,core*2.4*g,PF_SQ,{k:.55*k,pull:.1,soft:.1});
-    pyfBill(PYF_SH.BALL,[x,y,z],core*g,core*g,PF_SQ,{k:1.15*k,seed,sp:1.2,p1:.6,pull:.14,soft:.05});
+    pyfBill(PYF_SH.BALL,[x,y,z],core*g,core*g,PF_SQ,{k:.92*k,seed,sp:1.2,p1:.6,pull:.14,soft:.05,tg:PYRO_H3.core});
     const Lt=efx(s,'light');if(Lt.on)pfFlyLight(p,x,y,z,Lt.fly,Lt.rad,s);
     return true;
   };
   const impact=pfImpact;
   pfImpact=function(x,z,sp,o,s){if(pyWgpu())return;if(s==='cc_fireball'&&impactNow)return;return impact.apply(this,arguments);};
   CCX_FX.skipHop=function(C,x0,h0,z0,foe,x,z,T,j) {
-    if(typeof CONCLAVE_WGPU!=='undefined'&&CONCLAVE_WGPU&&CONCLAVE_WGPU.enabled())CONCLAVE_WGPU.onPyroSkipHop(x0,h0,z0,x,z,T,j);
+    if(typeof CONCLAVE_WGPU!=='undefined'&&CONCLAVE_WGPU&&CONCLAVE_WGPU.enabled())CONCLAVE_WGPU.onPyroSkipHop(x0, h0, z0, x, z, T, j, foe, C.t);
     if(pyWgpu())return;
     let q=skip.get(C.t);
     if(!j||!q){const n=Math.max(1,Math.round(byT(ABIL.cc_kindle.by.n,C.t)));q={name:n>4?'skip5':'skip',owner:C.t,points:[],times:[],at:G.time,n};skip.set(C.t,q);S.states.push(q);}
@@ -130127,7 +130209,7 @@ assetGate(PYRO_SEQ,'pyrosequencedata',()=>assetReady('pyroh3data',()=>{if(PYRO_S
     labLoad(key(q.name));
   };
   CCX_FX.skipLand=function(C,x,z,j,n){
-    if(pyWgpu()){CONCLAVE_WGPU.onPyroBurst(x,z,.78*Math.pow(.86,j||0)*(j===n-1?1.35:1),j===n-1);return;}
+    if(pyWgpu()){CONCLAVE_WGPU.onPyroSkipImpact(x,z,j||0,j===n-1,C.t);return;}
     const q=skip.get(C.t);if(!q)return;q.points[j]=[x,.025,z];q.times[j]=G.time;pfLight(x,z,.25,j===n-1?.95:.7,1.3,.18,'cc_kindle');if(j===n-1)q.hit=G.time;
   };
   pfPhoenixes=function(){};
@@ -130137,7 +130219,7 @@ assetGate(PYRO_SEQ,'pyrosequencedata',()=>assetReady('pyroh3data',()=>{if(PYRO_S
     const q={name:'phoenix',owner:t,...F,width:5.3};q.precharged=charges.has(t)&&G.time-charges.get(t).at<.2;birds.set(t,q);S.states.push(q);labLoad(key('phoenix'));
   };
   CCX_FX.phoenixBoom=function(C,x,z,bm){
-    if(pyWgpu()){CONCLAVE_WGPU.onPyroBurst(x,z,Math.max(1.8,(bm||2.5)*.85),true);return;}
+    if(pyWgpu()){CONCLAVE_WGPU.onPyroCometImpact(x,z,Math.max(1.24,Math.min(1.52,(bm||3.2)*.42)));return;}
     const q=birds.get(C.t);if(q){q.hit=G.time;q.P=[x,.5,z];}
   };
   const oldPatch=pfPatch;
@@ -130188,7 +130270,7 @@ const SEQ_MESH={queue:[],n:1,P:null,draw(bloom){
   if(bloom||!this.queue.length||(typeof CONCLAVE_WGPU!=='undefined'&&CONCLAVE_WGPU&&CONCLAVE_WGPU.active())){this.queue.length=0;return;}
   const gl=RD.vfx.gl,X=RD.vfx;
   if(!this.P){this.P=X.prog(LAB_VS,LAB_FS);this.vao=gl.createVertexArray();this.vb=gl.createBuffer();gl.bindVertexArray(this.vao);gl.bindBuffer(gl.ARRAY_BUFFER,this.vb);for(const [i,n,off] of [[0,3,0],[1,4,12],[2,4,28]]){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,n,gl.FLOAT,false,44,off);}gl.bindVertexArray(null);}
-  gl.useProgram(this.P.p);const u=this.P.u;gl.uniformMatrix4fv(u.uVP,false,X.R.vp);if(u.uBend)gl.uniform3fv(u.uBend,X.R.bend);if(u.uTgOn)gl.uniform1f(u.uTgOn,0);
+  gl.useProgram(this.P.p);const u=this.P.u;gl.uniformMatrix4fv(u.uVP,false,X.R.vp);if(u.uBend)gl.uniform3fv(u.uBend,X.R.bend);if(u.uTgOn&&u.uTg){gl.uniform1f(u.uTgOn,1);gl.uniform4fv(u.uTg,PYRO_H3.heat.c);}
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.enable(gl.DEPTH_TEST);gl.depthMask(false);gl.bindVertexArray(this.vao);
   for(const q of this.queue){const B=LAB_FX[q.name],tex=LAB_EXT.texOf(q.name);if(!tex)continue;const f=Math.min(122.999,Math.max(0,q.frame)),f0=Math.floor(f),f1=f0+1,bl=f-f0,verts=[];
     const point=x=>{let j=0;while(j<q.x.length-2&&x>q.x[j+1])j++;const t=(x-q.x[j])/(q.x[j+1]-q.x[j]);return q.points[j].map((v,i)=>v+(q.points[j+1][i]-v)*t);};
@@ -178270,7 +178352,7 @@ function lzhTick() {
     }
     const f = G.force || (typeof FORCE_NOW !== 'undefined' && FORCE_NOW);
     if (f && G.state === 'play') lzhWant('force:' + f);
-    if (f && G.state === 'play' && Date.now() - LZH.inBattle > 30000) lzhWant('talents:' + f);   // (in reach before the first talent point)
+    if (f && G.state === 'play' && Date.now() - LZH.inBattle > 3000) lzhWant('talents:' + f);   // (prefetch early so paintings are already ready before Talents opens)
     if (G.state !== 'play') LZH.inBattle = 0;
   } catch (e) {}
 }
@@ -178287,7 +178369,7 @@ if (typeof rgOpen === 'function') {
     needAssets('maps', { show: 'Loading the homeland' }).then(() => _lzhRg.apply(self, a));
   };
 }
-// the talent panel: its paintings first, then the panel once more with them
+// the talent panel: its paintings in place once loaded, without tearing down the open modal or dropping clicks
 if (typeof openTalents === 'function') {
   const _lzhOpenTal = openTalents;
   openTalents = function () {
@@ -178295,7 +178377,11 @@ if (typeof openTalents === 'function') {
     const f = typeof FORCE_NOW !== 'undefined' && FORCE_NOW, g = 'talents:' + f;
     if (f && lzhHas(g) && LAZY.names(g).some(n => !assetHas(n))) {
       LZH.seen[g] = 1;
-      needAssets(g, { show: 'Loading the talent paintings' }).then(() => { if (talOpen && G.state === 'play') _lzhOpenTal(talTab); });
+      needAssets(g, { show: 'Loading the talent paintings' }).then(() => {
+        if (!talOpen || G.state !== 'play') return;
+        if (typeof talUpdateArtInPlace === 'function') talUpdateArtInPlace();
+        else _lzhOpenTal(talTab);
+      });
     }
     return r;
   };
@@ -178453,7 +178539,7 @@ const FT_ART = {};
 function ftArtURL(n) {
   const k = (typeof FORCE_NOW !== 'undefined' && FORCE_NOW) + ':' + n.art;
   const P = typeof TALENT_PAINT !== 'undefined' && TALENT_PAINT.talents && TALENT_PAINT.talents[k];
-  if (P) return P;
+  if (P) return typeof talBlobURL === 'function' ? talBlobURL(P) : P;
   if (FT_ART[n.id]) return FT_ART[n.id];
   const c = document.createElement('canvas'); c.width = c.height = 112; const g = c.getContext('2d'), T = ftTree();
   const gr = g.createRadialGradient(56, 46, 6, 56, 56, 70); gr.addColorStop(0, '#3a2a5a'); gr.addColorStop(1, '#0c0814'); g.fillStyle = gr; g.fillRect(0, 0, 112, 112);
@@ -178578,7 +178664,7 @@ function ftBuild() {
   grid.innerHTML = `<div class="ftk-in"><svg class="ftk-sky" aria-hidden="true"></svg>${T.nodes.map((n, i) => {
     const b = ftkSecOf(T, n), R = ftkRole(T, n, b);
     const bp = n.pick && typeof ftbPair === 'function' ? ftbPair() : null, bs = bp && [ftbSlotOf(G.force, bp.a), ftbSlotOf(G.force, bp.b)];
-    const img = bs && bs[0] && bs[1] ? `<img alt="" draggable="false" src="${talEmblemURL(bs[0])}"><img class="ftb2" alt="" draggable="false" src="${talEmblemURL(bs[1])}">` : `<img alt="" draggable="false" src="${ftArtURL(n)}">${n.pick && ftHas(n.id) > 0 ? '<span class="ftbq">?</span>' : ''}`;
+    const img = bs && bs[0] && bs[1] ? `<img alt="" decoding="async" draggable="false" src="${talEmblemURL(bs[0])}"><img class="ftb2" alt="" decoding="async" draggable="false" src="${talEmblemURL(bs[1])}">` : `<img alt="" decoding="async" draggable="false" src="${ftArtURL(n)}">${n.pick && ftHas(n.id) > 0 ? '<span class="ftbq">?</span>' : ''}`;
     return `<button type="button" class="tn" data-i="${i}" data-k="${R.k}">${img}${R.k === 'cap' ? '<span class="ray"></span>' : ''}<span class="pl"></span><span class="rk"></span><span class="nm">${esc(n.name)}</span></button>`;
   }).join('')}</div>`;
   if (svg) grid.firstChild.insertBefore(svg, grid.firstChild.children[1]);
@@ -178596,9 +178682,9 @@ function ftkClip(ax, ay, bx, by, R) {
 }
 // a node's box on the sky: its icon, its rank, its name (when shown), a little room round them
 function ftkBox(el, inR) {
-  const pad = 3; let R = null;
-  for (const e of [el, el.querySelector('.rk'), el.querySelector('.nm')]) {
-    if (!e || getComputedStyle(e).display === 'none') continue;
+  const pad = 3, nolab = el.classList.contains('nolab'); let R = null;
+  for (const e of nolab ? [el, el.querySelector('.rk')] : [el, el.querySelector('.rk'), el.querySelector('.nm')]) {
+    if (!e) continue;
     const r = e.getBoundingClientRect(); if (!r.width) continue;
     const q = [r.left - inR.left, r.top - inR.top, r.right - inR.left, r.bottom - inR.top];
     R = R ? [Math.min(R[0], q[0]), Math.min(R[1], q[1]), Math.max(R[2], q[2]), Math.max(R[3], q[3])] : q;
@@ -178786,10 +178872,13 @@ if (typeof openTalents === 'function' && !openTalents._ft) {
   const o0 = openTalents;
   openTalents = function (type) {
     if (talTab === 'force') talTab = null;   // (the panel works out its own tab first; the Force tab is chosen below)
-    const want = type === 'force' || (type == null && ftPending() > 0);   // (a waiting force point comes first)
-    const r = o0.call(this, type === 'force' ? null : type);
-    if (!ftEnsureTab()) return r;
-    if (want) { talTab = 'force'; talSel = null; talHover = null; buildTree(); refreshTalents(); }
+    const want = (type === 'force' || (type == null && ftPending() > 0)) && !!ftTree();   // (a waiting force point comes first)
+    const r = o0.call(this, want ? '__defer_force__' : (type === 'force' ? null : type));
+    if (!ftEnsureTab()) {
+      if (want && talOpen) { buildTree(); refreshTalents(); }
+      return r;
+    }
+    if (want) { talTab = 'force'; talSel = null; talHover = null; refreshTalents(); buildTree(); refreshTalents(); }
     else ftTabSync();
     return r;
   };

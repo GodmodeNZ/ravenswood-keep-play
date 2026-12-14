@@ -97,7 +97,12 @@ const FROST_STRUCT = `struct CcScene {
   pyPhxDir: array<vec4<f32>, 2>, // 1040: fwd xyz, w = inten
   pyBurnPos: array<vec4<f32>, 6>,// 1048: burning foe base xyz, w = radSim
   pyBurnCfg: array<vec4<f32>, 6>,// 1072: inten, hSim, seed, 0
-  impDir: array<vec4<f32>, 6>,   // 1096: impact flight dir xyz, w = fanStrength (1.0 = Fireball directional fan-out!)
+  impDir: array<vec4<f32>, 6>,   // 1096: flight dir, w = 1 fireball, 2 comet, 3 skip (x radius, y age)
+  pyInfo: vec4<f32>,             // 1120: tile size, time, fire-only volume, reserved
+  pyImpact: array<vec4<f32>, 6>, // 1124: age fraction, stable phase, blast radius, reserved
+  pyBallCfg: array<vec4<f32>, 12>, // 1148: travel direction, signed flight progress (negative on skips)
+  gridMap: vec4<f32>,           // 1196: new to old grid translation & scale
+
 };
 `;
 const FROST_GROWTH = "";
@@ -451,7 +456,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
 
-  var palTag = select(0.0, clamp(soot / max(fuel, 1e-4), 0.0, 3.0), fuel > 0.002);
+  // Keep faint transported fire warm rather than relabelling it blue the
+  // instant the remaining fuel falls below the arcane cutoff.
+  let ember = soot > .000004 && soot > 2.40*fuel;
+  var palTag = select(0.0, clamp(soot / max(fuel, 1e-5), 0.0, 3.0), fuel > .002 || ember);
   var buoyMask = select(0.18, 0.92, palTag > 2.35);
   let wGain = cc.extraCounts.y;
 
@@ -849,129 +857,139 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // =========================================================================
-  // D. CONCLAVE PYROCLAST (Volumetric Blackbody Fire: Hands, Fireballs/Skips,
-  //    Burning Ground Patches, Furnace Breath Cones, Phoenix, Burning Foes!)
-  //    palTag = 3.0 tags Pyroclast Volumetric Blackbody Fire palette!
-  // =========================================================================
-  if (cc.extraCounts.w > 0.5) {
-    // D1. Pyroclast right-hand casting Fireball (compact, crisp golden-yellow orb in palmR — zero foggy cloud over his face!)
-    let nPH = min(6u, u32(cc.pyCounts.x));
-    for (var hi = 0u; hi < nPH; hi = hi + 1u) {
-      let hI = cc.pyHand[hi].w;
-      if (hI > 0.01) {
-        let rel = pos - cc.pyHand[hi].xyz;
-        let dH = length(rel);
-        let hR = 0.013 + 0.009 * clamp(hI, 0.0, 1.25);
-        if (dH < hR * 3.2) {
-          if (dH < hR * 1.48) {
-            let qH = detailRotation(pos * 64.0) + vec3<f32>(f32(hi) * 2.7, -p.time * 13.0, p.time * 5.0);
-            let hn1 = vnoise(qH);
-            let hn2 = vnoise(qH * 2.1 + vec3<f32>(2.3, -p.time * 15.0, 1.4));
-            let boil = hn1 * 0.56 + hn2 * 0.54;
-            let nuc = 1.0 - smoothstep(hR * 0.44, hR * (0.86 + 0.10 * hn1), dH);
-            let cor = (1.0 - smoothstep(hR * 0.70, hR * (1.28 + 0.20 * hn2), dH)) * pow(smoothstep(0.32, 0.82, boil), 1.30);
-            let emH = clamp(nuc * 1.60 + cor * 0.80, 0.0, 1.70) * max(hI, 0.95);
-            if (emH > 0.01) {
-              fuel = max(fuel, min(1.55, emH * 1.22));
-              T = max(T, min(1.92, (nuc * 1.92 + cor * 0.95) * max(hI, 0.95)));
-              palTag = mix(palTag, 3.0, clamp(emH * 3.8, 0.0, 1.0));
-              buoyMask = min(buoyMask, 0.02);
-              let outH = rel / max(dH, 1e-4);
-              let swH = cross(vec3<f32>(0.2, 1.0, 0.3), outH) * 1.05;
-              v = mix(v, swH, clamp(emH, 0.0, 1.0) * min(p.dt * 28.0, 0.84));
-            }
-          } else {
-            // Tight outer quench ring around Pyroclast's hand so the charging Fireball stays crisp & contained (matches Preview Lab!)
-            let qZone = smoothstep(hR * 1.32, hR * 1.72, dH) * (1.0 - smoothstep(hR * 2.6, hR * 3.2, dH));
-            let qk = exp(-p.dt * 26.0 * qZone);
-            fuel *= qk;
-            T *= mix(1.0, qk, 0.92);
-            v *= mix(1.0, exp(-p.dt * 12.0 * qZone), 0.78);
-          }
-        }
+  // D. Pyroclast. Distances are in sim units. Convert physical dimensions
+  // from tiles here so adding another caster never inflates an existing fire.
+  let tile = max(cc.pyInfo.x, .04);
+  let pyT = cc.pyInfo.y;
+  if (cc.extraCounts.w > .5) {
+    // Draw the gathering fire inwards at the equator and vent the crown.
+    // The noise rotates in palm space, even through a fast release.
+    for (var i = 0u; i < min(6u, u32(cc.pyCounts.x)); i++) {
+      let hand = cc.pyHand[i];
+      let rel = pos - hand.xyz;
+      let radius = max(tile * (.085 + .104 * hand.w), p.cellSize * 1.18);
+      let q = rel / radius;
+      let d2 = dot(q,q);
+      if (d2 > 6.25 || hand.w <= .01) { continue; }
+      let spin = pyT * 5.2 - q.y * 1.2;
+      let cs = cos(spin); let sn = sin(spin);
+      let rot = vec3<f32>(q.x*cs + q.z*sn, q.y - pyT*2.7, q.z*cs - q.x*sn);
+      let fold = vnoise3(detailRotation(rot * vec3<f32>(1.45, .83, 1.45)));
+      let d = sqrt(d2);
+      let nucleus = 1.0 - smoothstep(.22, .91 + .18 * fold.x, d);
+      let tongue = length(q.xz + fold.xz*.62) + abs(q.y-.48)*.49;
+      let mantle = (1.0 - smoothstep(.53, 1.22, tongue)) * (.58 + fold.y);
+      let src = (nucleus * 1.36 + mantle * .94) * hand.w;
+      if (src > .006) {
+        fuel = max(fuel, min(.94,src * .78));
+        T = max(T, min(1.5,src * 1.42));
+        palTag = 3.0;
+        buoyMask = .22;
+        let wind = vec3<f32>(q.z - .48*q.x, .20 + .60*mantle, -q.x - .48*q.z);
+        v = mix(v, wind * tile * 2.5, 1.0 - exp(-p.dt * (18.0*nucleus + 11.0*mantle)));
+      } else if (palTag > 2.5 && d > 1.35) {
+        let k = exp(-p.dt * 11.0 * (1.0-smoothstep(1.6, 2.5, d)));
+        fuel *= k; T *= k;
       }
     }
 
-    // D2. Weighty Molten Fireballs & Skipping Flame (dense round spinning molten ball, ZERO wind-gust cone!)
-    let nPB = min(12u, u32(cc.pyCounts.y));
-    for (var bi = 0u; bi < nPB; bi = bi + 1u) {
-      let bp = cc.pyBall[bi];
-      let bpr = cc.pyBallPrev[bi];
-      let bR = bp.w;
-      let bI = bpr.w;
-      if (bI > 0.01 && bR > 0.002) {
-        let seg = bp.xyz - bpr.xyz;
-        let segL = sqrt(max(dot(seg, seg), 1e-8));
-        let dirB = select(vec3<f32>(1.0, 0.0, 0.0), seg / segL, segL > 1e-4);
-        let rel = pos - bp.xyz;
-        let dist = length(rel);
-        if (dist < bR * 3.8) {
-          let rn = dist / max(bR, 0.008);
-          let dirC = rel / max(dist, 1e-4);
-          if (rn < 1.48) {
-            let qB = rel / max(bR, 0.008);
-            let angS = p.time * 7.8 + f32(bi) * 2.1;
-            let cs = cos(angS); let sn = sin(angS);
-            let qS = vec3<f32>(qB.x * cs - qB.z * sn, qB.y, qB.x * sn + qB.z * cs);
-            let bn1 = vnoise(detailRotation(qS * 4.0) + vec3<f32>(-p.time * 9.5, -p.time * 5.6, p.time * 4.8));
-            let bn2 = vnoise(detailRotation(qS * 8.2) + vec3<f32>(p.time * 13.0, -p.time * 9.2, -p.time * 6.0));
-            let boil = bn1 * 0.58 + bn2 * 0.52;
-            let nuc = 1.0 - smoothstep(0.50, 0.92 + 0.08 * bn1, rn);
-            let corM = pow(smoothstep(0.30, 0.80, boil), 1.25);
-            let cor = (1.0 - smoothstep(0.74, 1.28 + 0.24 * bn1, rn)) * corM;
-            let emB = clamp(nuc * 1.72 + cor * 0.88, 0.0, 1.85) * bI;
-            if (emB > 0.01) {
-              fuel = max(fuel, min(1.68, emB * 1.28));
-              T = max(T, min(2.48, (nuc * 2.55 + cor * 1.24) * bI));
-              palTag = mix(palTag, 3.0, clamp(emB * 3.8, 0.0, 1.0));
-              buoyMask = min(buoyMask, 0.04);
-              let swV = cross(normalize(vec3<f32>(0.25, 1.0, 0.35)), dirC) * 2.2 * (0.7 + 0.6 * bn2);
-              let lockR = 1.0 - exp(-p.dt * (34.0 * nuc + 16.0 * cor));
-              v = mix(v, dirB * 0.45 + swV, lockR);
-              v -= dirC * 9.5 * smoothstep(bR * 0.55, bR * 1.35, dist) * p.dt;
-            }
-          } else {
-            // Hard-quench trailing wake behind the Fireball so it reads as a dense HEAVY BALL OF FIRE, never a wind gust!
-            let wake = smoothstep(1.04, 1.52, rn) * (1.0 - smoothstep(3.0, 3.8, rn));
-            let qk = exp(-p.dt * 24.0 * wake);
-            fuel *= qk;
-            T *= mix(1.0, qk, 0.92);
-          }
-        }
+    // A compact rotating head. The trailing sheet peels off the sides
+    // and folds inwards. A swept source bridges ticks at high game speeds.
+    for (var i = 0u; i < min(12u, u32(cc.pyCounts.y)); i++) {
+      let head = cc.pyBall[i]; let prev = cc.pyBallPrev[i];
+      let cfg = cc.pyBallCfg[i];
+      let radius = max(head.w, 1.48*p.cellSize);
+      let q = (pos - head.xyz) / radius;
+      let dist2 = dot(q,q);
+      if (prev.w < .01 || dist2 > 25.0) { continue; }
+      let fwd = normalize(cfg.xyz+vec3<f32>(.0001, 0, .0001));
+      let isSkip = cfg.w < 0.0;
+      let axis = normalize(cross(fwd,vec3<f32>(.01,1,.02)) + vec3<f32>(.0001,0,0));
+      let up = cross(axis,fwd);
+      let back = -dot(q,fwd);
+      let lat = vec2<f32>(dot(q,axis), dot(q,up));
+      let d = sqrt(dist2);
+      let wakeLen = select(4.28,2.45,isSkip) * (.42 + .58*smoothstep(0.0,.34,abs(cfg.w)));
+      let seg = (prev.xyz-head.xyz) / radius;
+      let sweep = clamp(dot(q,seg) / max(.0001,dot(seg,seg)), 0.0, 1.0);
+      let dSeg = length(q - sweep*seg);
+      if (d > 1.65 && (back < .15 || back > wakeLen || length(lat) > 1.76) && dSeg > .68) { continue; }
+      let a = back*1.65 - pyT*7.2;
+      let cs = cos(a); let sn = sin(a);
+      let ring = vec2<f32>(lat.x*cs-lat.y*sn,lat.x*sn+lat.y*cs);
+      let q1 = vec3<f32>(ring*1.28,back*.72 - pyT*6.8);
+      let n = vnoise3(q1 + vec3<f32>(1.8, 4.6, 2.2));
+      let fold = vnoise(detailRotation(q1 * 2.43) + 2.9 * n);
+      let eddy = .55 + .64*n.y + .35*(fold-.5);
+      let body = 1.0-smoothstep(.44,1.135+.218*n.x,d);
+      let peel = (1.0 - smoothstep(.68,1.29+.28*n.z,d)) * eddy;
+      let s = clamp(back / wakeLen,0.0,1.0);
+      let qTail = ring + n.xz*(.26+s*.63);
+      let tw = mix(.59,.14,s);
+      let wall = abs(length(qTail)-tw*.76);
+      let stream = (1.0-smoothstep(.05,tw*.74+.19,wall))*smoothstep(-.08,.82,back)
+        * (1.0-smoothstep(.34,1.0,s)) * (.29+.86*smoothstep(.20,.88,eddy));
+      let bridge = (1.0-smoothstep(.08,.7,dSeg)) * (1.0-sweep) * smoothstep(.85,1.65,d);
+      // The front rolls forward, leaving slower detached wisps. Cool the
+      // wake behind the shoulder so the leading ball retains its silhouette.
+      // Two small fingers of burning gas wrap off the flanks. Their
+      // rotation follows travel down the wake and the local curl field.
+      let licks = vec2<f32>(abs(qTail.x)-tw*.82, qTail.y+n.y*.25);
+      let flank = (1.0-smoothstep(.035,.31+.11*(1.0-s),length(licks)))
+        * smoothstep(.18,1.06,back)*(1.0-smoothstep(.42,.96,s));
+      let hot = (1.38*body+.47*peel+.51*stream+flank*(.49+.34*eddy)+.33*bridge)*prev.w;
+      if (!isSkip && palTag > 2.4 && back > .42) {
+        // Air joins the wake behind the shoulder, faster at the edges.
+        // Leave tendrils where a vortex has rolled a thin stream of fuel.
+        let band = smoothstep(.47,1.63,back)*(1.0-smoothstep(2.8,3.84,back));
+        let side = smoothstep(.05,.65,length(lat));
+        let loss = p.dt*band*(1.0-.54*stream)*(1.0-smoothstep(1.16,1.55,length(lat)));
+        fuel *= exp(-loss*(7.8+16.8*side));
+        T *= exp(-loss*(2.7+5.7*side));
+      }
+      if (hot > .008) {
+        fuel = max(fuel, min(1.32,hot*.84));
+        T = max(T, min(1.5, hot*1.26));
+        palTag = 3.0;
+        buoyMask = .16 + .54*s;
+        let orbit = cross(fwd, q) * (4.2 - 2.8*s);
+        let slip = fwd*(4.38*body-1.12*stream) + up*(.24+1.24*s) - (q+back*fwd)*(1.44+1.54*s);
+        v = mix(v, (orbit+slip)*tile, 1.0-exp(-p.dt*(26.0*body+10.0*peel+14.0*stream)));
       }
     }
 
-    // D3. Burning Ground Glyphs / Patches (delicate licking fire tongues, never obscures foes!)
-    let nGP = min(6u, u32(cc.pyCounts.z));
-    for (var gi = 0u; gi < nGP; gi = gi + 1u) {
-      let gp = cc.pyPatch[gi];
-      let gR = gp.y;
-      let gI = gp.w;
-      if (gI > 0.02 && gR > 0.005) {
-        let dXZ = pos.xz - gp.xz;
-        let rXZ = length(dXZ);
-        let hY = pos.y - 0.006;
-        let maxH = gR * 0.78 + 0.025;
-        if (rXZ < gR * 1.15 && hY > -0.008 && hY < maxH) {
-          let qG = detailRotation(pos * 58.0) + vec3<f32>(f32(gi) * 4.3, -p.time * 9.5, p.time * 3.1);
-          let gn1 = vnoise(qG);
-          let gn2 = vnoise(qG * 2.3 + vec3<f32>(1.9, -p.time * 13.0, -2.4));
-          let radM = 1.0 - smoothstep(gR * 0.22, gR * (0.88 + 0.26 * gn1), rXZ);
-          let hM = smoothstep(-0.006, 0.008, hY) * (1.0 - smoothstep(maxH * 0.16, maxH * (0.60 + 0.42 * gn2), hY));
-          let tongues = pow(smoothstep(0.26, 0.84, gn1 * 0.55 + gn2 * 0.55), 1.45);
-          let emG = radM * hM * (0.16 + 0.88 * tongues) * gI;
-          if (emG > 0.01) {
-            fuel = max(fuel, min(0.72, emG * 0.68));
-            T = max(T, min(1.02, emG * 0.96));
-            palTag = mix(palTag, 3.0, clamp(emG * 3.0, 0.0, 1.0));
-            buoyMask = max(buoyMask, 0.92);
-            v = mix(v, vec3<f32>((gn1 - 0.5) * 0.28, 0.52 + 0.50 * tongues, (gn2 - 0.5) * 0.28), clamp(emG, 0.0, 1.0) * min(p.dt * 12.0, 0.68));
-          }
-        }
+    // Ground fire: feed from a thin fuel bed, with separate rising roots.
+    // A negative strength denotes hot ejecta round a comet crater.
+    for (var i = 0u; i < min(6u, u32(cc.pyCounts.z)); i++) {
+      let g = cc.pyPatch[i];
+      let rG = max(.008, g.y);
+      let u = (pos.xz - g.xz) / rG;
+      let height = pos.y - tile*.045;
+      let rim = g.w < 0.0;
+      let hMax = min(.76*tile, rG*1.25);
+      if (dot(u,u) > 1.32 || height < -.006 || height > hMax || abs(g.w) < .01) { continue; }
+      let h = max(0.0, height/hMax);
+      let a = vec3<f32>(u*2.23 + fract(g.xz*17.1)*6.0, h*1.6 - pyT*3.8);
+      let n = vnoise3(a);
+      let roll = vnoise(a*2.1 + n*1.35 + vec3<f32>(0.0,2.2,-pyT));
+      let radial = length(u + n.xy * (.12+.45*h));
+      let base = select(1.0-smoothstep(.23,1.0,radial),
+        1.0-smoothstep(.065,.35,abs(radial-.65)),rim);
+      let hot = smoothstep(-.20,.32,n.z+.55*(roll-.5));
+      let root = (1.0-smoothstep(.08,.32,h)) * (.43+.68*hot);
+      let lick = (1.0-smoothstep(.05,.24+.76*hot,h))*hot;
+      let src = base*(root*.61 + lick*.68)*abs(g.w);
+      if (src > .008) {
+        T = max(T, min(1.32,src*1.15));
+        fuel = max(fuel, min(.83,src*.69));
+        palTag = 3.0;
+        buoyMask = .96;
+        let flow = vec3<f32>(n.x*1.9-u.x*.46,1.1+hot*2.75,n.y*1.9-u.y*.46);
+        v = mix(v, flow*tile, 1.0-exp(-p.dt*14.0*src));
       }
     }
 
-    // D4. Furnace Breath Streaming Flame Cones (sleek, contained cone that stops cleanly at its true reach!)
+    // D4. Furnace Breath. Keep the original narrow stream, taper and tip fade.
     let nPC = min(2u, u32(cc.pyCounts.w));
     for (var ci = 0u; ci < nPC; ci = ci + 1u) {
       let cI = cc.pyConePos[ci].w;
@@ -986,23 +1004,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           let perp = rel - cDir * along;
           let radial = length(perp);
           let uCl = clamp(u, 0.0, 1.0);
-          let qC = detailRotation(pos * 48.0) - cDir * (p.time * 18.0) + vec3<f32>(f32(ci) * 5.1, -p.time * 6.0, 0.0);
+          // Move the eddies along the stream before rotating the noise
+          // basis. A grid translation leaves their phase unchanged.
+          let qC = detailRotation((rel - cDir * (pyT * 5.4 * tile)) * (5.25 / tile))
+                 + vec3<f32>(f32(ci) * 5.1, -pyT * 2.2, 0.0);
           let cn1 = vnoise(qC);
-          let cn2 = vnoise(qC * 2.4 + vec3<f32>(2.7, -p.time * 11.0, 1.4));
-          let coneR = mix(0.008, cLen * 0.135, pow(uCl, 0.85)) * (0.70 + 0.44 * cn1);
+          let cn2 = vnoise(qC * 2.4 + vec3<f32>(2.7, -pyT * 4.0, 1.4));
+          let inlet = max(.082*tile,1.45*p.cellSize);
+          let coneR = mix(inlet, cLen * .135, pow(uCl, .85)) * (.70 + .44*cn1);
           if (u < 1.02 && radial < coneR * 1.24) {
-            let core = (1.0 - smoothstep(coneR * 0.12, coneR * 0.56, radial)) * (0.55 + 0.45 * cn2);
+            let halfCell = p.cellSize*.48;
+            let core = (1.-smoothstep(coneR*.12, max(coneR*.56+halfCell,1.32*p.cellSize), radial)) * (.59+.41*cn2);
             let sheath = (1.0 - smoothstep(coneR * 0.34, coneR * 1.15, radial)) * pow(smoothstep(0.20, 0.86, cn1 * 0.5 + cn2 * 0.55), 1.35);
-            let endFade = smoothstep(-0.008, 0.016, along) * (1.0 - smoothstep(0.62, 1.00, u));
-            let feed = endFade * cI * (core * 0.86 + sheath * 0.58);
+            let endFade = smoothstep(-.070*tile,.055*tile,along) * (1.0 - smoothstep(.62,1.,u));
+            let feed = endFade * cI * (core * .66 + sheath * .29);
             if (feed > 0.01) {
-              fuel = max(fuel, min(0.92, feed * 0.82));
-              T = max(T, min(1.24, endFade * cI * (core * 1.26 * (1.0 - 0.42 * uCl) + sheath * 0.72)));
-              palTag = mix(palTag, 3.0, clamp(feed * 3.2, 0.0, 1.0));
+              fuel = max(fuel, min(.68, feed * .59));
+              T = max(T, min(1.31, endFade * cI * (core * 1.32 * (1.0 - .33*uCl) + sheath*.55)));
+              palTag = 3.0;
               buoyMask = max(buoyMask, 0.28 + 0.52 * uCl);
               let outP = perp / max(radial, 1e-4);
-              let helix = cross(cDir, outP) * (0.56 + 0.46 * cn2);
-              v = mix(v, cDir * 1.12 * (1.10 - 0.50 * uCl) + helix + vec3<f32>(0.0, 0.24 * uCl, 0.0), (core + sheath) * endFade * min(p.dt * 14.0, 0.72));
+              let helix = cross(cDir, outP) * (2.24 + 3.66*cn2) * tile;
+              let wind = cDir * (8.52 * tile) * (1.10-.50*uCl) + helix + vec3<f32>(0., 1.68*tile*uCl, 0.);
+              v = mix(v,wind,1.-exp(-14.*p.dt*(core+sheath)*endFade));
             }
           } else if (u >= 0.96 && radial < cLen * 0.34) {
             let tipQ = smoothstep(0.96, 1.24, u) * (1.0 - smoothstep(1.54, 1.75, u));
@@ -1014,43 +1038,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
 
-    // D5. Sky-Falling Molten Comet (roaring continuous 3D Navier-Stokes fire wake STRICTLY BEHIND the craggy volcanic boulder!)
-    let nPX = min(2u, u32(cc.pyCounts2.x));
-    for (var xi = 0u; xi < nPX; xi = xi + 1u) {
-      let xI = cc.pyPhxDir[xi].w;
-      let cRad = max(cc.pyPhxPos[xi].w, 0.025);
-      if (xI > 0.02) {
-        let cPos = cc.pyPhxPos[xi].xyz;
-        let cFwd = normalize(cc.pyPhxDir[xi].xyz + vec3<f32>(0.0, -0.001, 0.0));
-        let rel = pos - cPos;
-        let along = dot(rel, cFwd);
-        let tailL = cRad * 11.0;
-        if (along > -tailL && along < -cRad * 0.35) {
-          let perp = rel - cFwd * along;
-          let rP = length(perp);
-          if (rP < cRad * 1.85) {
-            let qC = detailRotation(pos * 26.0) - cFwd * (p.time * 30.0) + vec3<f32>(f32(xi) * 3.7, 0.0, 0.0);
-            let cn1 = vnoise(qC);
-            let cn2 = vnoise(qC * 2.3 + vec3<f32>(3.1, -p.time * 16.0, 1.7));
-            let boil = cn1 * 0.56 + cn2 * 0.54;
-            let tTail = clamp((-along - cRad * 0.45) / max(tailL - cRad * 0.45, 0.04), 0.0, 1.0);
-            let startEnv = smoothstep(-cRad * 0.35, -cRad * 0.95, along);
-            let tRad = cRad * mix(0.92, 0.22, pow(tTail, 0.78)) * (0.78 + 0.36 * cn1);
-            let tailM = startEnv * (1.0 - smoothstep(tRad * 0.20, tRad * 1.12, rP)) * (1.0 - smoothstep(0.08, 1.0, tTail)) * (0.55 + 0.65 * boil);
-            let emX = tailM * 1.18 * xI;
-            if (emX > 0.01) {
-              fuel = max(fuel, min(1.55, emX * 1.25));
-              T = max(T, min(1.80, tailM * (1.58 * (1.0 - 0.55 * tTail)) * xI));
-              palTag = mix(palTag, 3.0, clamp(emX * 3.6, 0.0, 1.0));
-              let outP = perp / max(rP, 1e-4);
-              let swC = cross(cFwd, outP) * (1.35 + 0.65 * cn2) + outP * (0.22 * boil) - cFwd * (1.05 + 0.55 * tTail);
-              v = mix(v, swC, 1.0 - exp(-p.dt * (18.0 * tailM)));
-              buoyMask = min(buoyMask, 0.15 + 0.85 * tTail);
-            }
-          }
-        }
+    // Comet: the leading face is solid. Hot gas spills round the shoulders,
+    // rolls into two trailing vortices and breaks into a turbulent wake.
+    for (var i = 0u; i < min(2u,u32(cc.pyCounts2.x)); i++) {
+      let rock = cc.pyPhxPos[i]; let dir = cc.pyPhxDir[i];
+      let radius = max(rock.w,.015);
+      let q = (pos - rock.xyz)/radius;
+      let back = -dot(q,dir.xyz);
+      if (dir.w < .02 || back < -.65 || back > 10.0) { continue; }
+      let delta = q + back*dir.xyz;
+      let r2 = dot(delta,delta);
+      if (r2 > 4.0) { continue; }
+      let r = sqrt(r2);
+      let t = max(0.0,back*.1);
+      let n = vnoise3(detailRotation(delta*1.37 + dir.xyz*(pyT*7.0-back*.79)));
+      let detail = vnoise(detailRotation(q*2.45+n*2.1)+dir.xyz*pyT*12.5);
+      let fold = length(delta + n*(.53+.69*t));
+      let shell = 1.0 - smoothstep(.055,.39,abs(fold-(1.02-.65*t)));
+      let head = smoothstep(-.55,.74,back);
+      let shroud = (1.0-smoothstep(.7,1.25,fold)) * smoothstep(.18,.94,back);
+      let flame = (.45+smoothstep(-.34,.29,n.y+.52*(detail-.5))) * (1.0-smoothstep(.15,.96,t));
+      let curl = smoothstep(-.30,.32,n.x + (detail-.5)*.89);
+      let layer = (shroud*.41+shell*.57)*(1.0-smoothstep(.06,.83,t));
+      let hot = layer*head*flame*dir.w*(.21+1.02*curl);
+      if (hot > .01) {
+        fuel = max(fuel,min(1.15,hot*.83)); T = max(T,min(1.50,hot*1.17));
+        palTag = 3.0;
+        let outward = delta/max(.04,r);
+        let shear = cross(dir.xyz,outward)*(1.52+2.69*n.y);
+        let drag = outward*(.76-1.38*t) - dir.xyz*(2.4+1.8*t);
+        v = mix(v, (drag+shear)*tile, 1.0-exp(-p.dt*16.0*hot));
+        buoyMask = .26 + t;
       }
     }
+
 
     // D6. Burning Enemies (delicate licking 3D flames trailing off ignited foes!)
     let nBU = min(6u, u32(cc.pyCounts2.y));
@@ -1065,16 +1086,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           let dist = length(rel);
           if (dist < shellMax) {
             let hFrac = clamp((pos.y - pr.y) / max(bc.y, 0.015), 0.0, 1.15);
-            let skinBand = exp(-pow(max(0.0, dist - pr.w * 0.80) / max(pr.w * 0.30, 0.005), 2.0));
-            let tn = vnoise(detailRotation(pos * 54.0) + vec3<f32>(bc.z * 3.1, -p.time * 8.0, bc.z * 1.7));
-            let tn2 = vnoise(detailRotation(pos * 92.0) + vec3<f32>(-bc.z * 2.3, -p.time * 12.0, p.time * 2.1));
-            let tongues = pow(smoothstep(0.28, 0.82, tn * 0.56 + tn2 * 0.54), 1.40);
-            let emit = skinBand * (0.48 + 0.52 * smoothstep(0.25, 0.88, hFrac)) * (0.10 + 0.82 * tongues) * bc.x;
-            if (emit > 0.01) {
-              fuel = max(fuel, min(0.64, emit * 0.58));
-              T = max(T, min(0.92, emit * 0.86));
-              palTag = mix(palTag, 3.0, clamp(emit * 3.0, 0.0, 1.0));
-              buoyMask = max(buoyMask, 0.88);
+            let skinBand = smoothstep(.12,.58,dist/pr.w) * (1.0-smoothstep(.8,1.25,dist/pr.w));
+            let q = vec3<f32>(rel.xz/pr.w*1.4,hFrac*2.0-pyT*3.5);
+            let tn = vnoise3(q + vec3<f32>(bc.z%29.0,2.14,.8));
+            let tongues = smoothstep(-.23,.30,tn.x+.46*tn.z);
+            let emit = skinBand * (1.0-smoothstep(.38,1.08,hFrac)) * (.055 + .77*tongues) * bc.x;
+            let contact = select(1., .68, cc.pyCounts.w > .5);
+            if (emit > .01) {
+              fuel = max(fuel, min(.52,emit*.54)*contact);
+              T = max(T, min(1.05,emit*1.16)*sqrt(contact));
+              palTag = 3.0;
+              buoyMask = .88;
               let outDir = rel / max(dist, 1e-4);
               v.y += emit * 0.90 * p.dt * 4.2;
               v += (outDir * 0.24 + cross(vec3<f32>(0.0, 1.0, 0.0), outDir) * 0.42) * emit * p.dt * 3.0;
@@ -1098,77 +1120,89 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let isFire = impPal > 2.5;
         let isBlade = impPal > 0.5 && impPal < 2.5;
         let isMag = impPal < 0.5;
-        let isSkipHit = isFire && cc.impDir[ii].w > 2.5;
-        let isCometHit = isFire && cc.impDir[ii].w > 1.5 && cc.impDir[ii].w < 2.5;
-        let hasFan = isFire && cc.impDir[ii].w > 0.5 && cc.impDir[ii].w < 2.5;
-        let rB = select(select(0.025, 0.028, isBlade), select(select(0.036, 0.056, hasFan), 0.072, isCometHit), isFire) * (0.68 + 0.36 * impI);
-        if (isSkipHit) {
-          // 1:1 Skipping Flame Lab: stationary ground-slam molten crown + outward radial blast pinned to the bounce crater!
-          let impR = max(cc.impDir[ii].x, 0.045);
-          let impP = clamp(cc.impDir[ii].y, 0.0, 1.0);
-          let rXZ = length(rel.xz);
-          let hY = pos.y - 0.006;
-          let maxR = impR * 1.45;
-          let maxH = impR * 0.95 + 0.045;
-          if (rXZ < maxR && hY > -0.01 && hY < maxH) {
-            let qI = detailRotation(pos * 40.0) + vec3<f32>(f32(ii) * 3.1, -p.time * 16.0, p.time * 4.5);
-            let in1 = vnoise(qI);
-            let in2 = vnoise(qI * 2.2 + vec3<f32>(3.1, -p.time * 22.0, -1.7));
-            let jets = smoothstep(0.18, 0.84, in1 * 0.56 + in2 * 0.54);
-            let rn = rXZ / max(impR, 0.03);
-            let hn = clamp(hY / max(maxH, 0.03), 0.0, 1.0);
-            let coreSplash = (1.0 - smoothstep(0.0, 0.58 + 0.14 * in1, rn)) * (1.0 - smoothstep(0.06, 0.62, hn)) * (1.0 - impP * 0.65);
-            let ringRad = 0.24 + 0.86 * pow(impP, 0.62);
-            let crownW = 0.22 + 0.08 * in1;
-            let crownH = (1.0 - smoothstep(0.08, 0.68 + 0.25 * jets, hn)) * smoothstep(-0.008, 0.010, hY);
-            let crownRing = exp(-pow((rn - ringRad) / crownW, 2.0)) * crownH * (0.52 + 0.82 * jets);
-            let emI = (coreSplash * 1.45 + crownRing * 1.32) * impI;
-            if (emI > 0.01) {
-              fuel = max(fuel, min(1.58, emI * 1.24));
-              T = max(T, min(1.88, (coreSplash * 1.88 + crownRing * 1.56) * impI));
-              palTag = mix(palTag, 3.0, clamp(emI * 3.6, 0.0, 1.0));
-              let outXZ = rel.xz / max(rXZ, 1e-4);
-              let blastV = vec3<f32>(outXZ.x * (2.6 + 1.8 * jets), 1.65 + 1.85 * jets * (1.0 - rn * 0.4), outXZ.y * (2.6 + 1.8 * jets));
-              v += blastV * clamp(emI, 0.0, 1.4) * p.dt * 7.2;
-              buoyMask = max(buoyMask, 0.65);
+        // Pyro has three different contact profiles. Radius grows with age;
+        // losing heat must not make a detonation shrink back to its centre.
+        let kind = cc.impDir[ii].w;
+        if (isFire && kind > .5) {
+          let skip = kind > 2.5;
+          let comet = !skip && kind > 1.5;
+          let age = cc.pyImpact[ii].x;
+          let phase = cc.pyImpact[ii].y;
+          let life = 1.0-age;
+          let expansion = 1.0-life*life;
+          let baseRadius = select(select(tile*.59,tile*1.21,comet),cc.impDir[ii].x,skip);
+          let radius = select(baseRadius,cc.pyImpact[ii].z,cc.pyImpact[ii].z > .0);
+          let h = pos.y - tile*.04;
+          if (d < radius*1.62 && h > -.015) {
+            let xz = rel.xz / radius;
+            let rn = length(xz);
+            let outXZ = xz / max(.001,rn);
+            let dir = rel/max(.0001,d);
+            let noiseDir = select(dir, vec3<f32>(outXZ.x,0,outXZ.y), skip || comet);
+            let n = vnoise3(detailRotation(noiseDir*2.25 + rel*1.15/radius)
+              + vec3<f32>(phase, -age*1.65, 2.9));
+            let sharp = vnoise(dir*5.5 + n*1.43 + vec3<f32>(phase,age*2.5,-3));
+            let jets = smoothstep(-.34,.33,n.x+.46*(sharp-.5));
+            let kick = 1.0-smoothstep(.0,.36,age);
+            var src = 0.0;
+            var push = vec3<f32>(0);
+            if (skip || comet) {
+              // Contact spreads first, then the lip lifts, overturns and
+              // breaks. The comet sends a taller central geyser through it.
+              let y = max(0.0,h)/radius;
+              let front = .17 + expansion*.74 + .19*n.y + y*(.33-.54*age);
+              let width = mix(.30,.14,age)+.065*jets;
+              let shoulder = (rn-front)/width;
+              let lift = (.16 + .8*jets)*(.46+.68*expansion)*select(.94,1.34,comet);
+              let rim = exp(-shoulder*shoulder) * (1.0-smoothstep(.08,lift+.08,y)) * (.34+.94*jets);
+              let flash = (1.0-smoothstep(.09,.63,rn)) * (1.0-smoothstep(.06,.52,y)) * kick;
+              let plume = 1.0 - smoothstep(.08,.47+.2*n.z,length(xz+n.yz*y*.50));
+              let stem = plume * (1.0-smoothstep(.0, .45+1.02*jets,y)) * (1.0-smoothstep(.16,.76,age));
+              src = (1.72*flash + 1.24*rim + select(.21,1.48,comet)*stem)*impI;
+              let speed = (5.6*life + 2.1*jets)*(1.0-.84*smoothstep(.19,.95,y));
+              let vy = (1.72+3.9*jets+select(.0,2.9*plume,comet))*(1.0-.48*age);
+              push = vec3<f32>(outXZ.x*speed,vy,outXZ.y*speed);
+            } else {
+              // A contact flash at body height, followed by a rolling,
+              // asymmetric shell carrying a little of the incoming momentum.
+              let fwd = cc.impDir[ii].xyz;
+              let q = rel/radius - fwd*(.13*expansion) - vec3<f32>(0,.21*expansion,0);
+              let local = length(q);
+              let leading = dot(fwd,dir);
+              let front = .20 + expansion*(.59+.25*jets) + .10*n.y;
+              let shell = (local-front) / (.29-.08*age);
+              let tongue = exp(-shell*shell)*(.37+.87*jets);
+              let flash = (1.0-smoothstep(.04,.57,local))*(.15+1.45*kick);
+              src = (flash+1.25*tongue)*impI;
+              push = dir*(2.9+3.6*jets+leading*1.22)+fwd*1.54+vec3<f32>(0,1.3+age*1.6,0);
+            }
+            if (src > .006) {
+              fuel = max(fuel,min(1.26,src*.8));
+              T = max(T,min(1.5,src*1.27));
+              palTag = 3.0;
+              buoyMask = .56 + .44*age;
+              v = mix(v,push*tile,1.0-exp(-p.dt*src*(12.0+26.0*kick)));
             }
           }
-        } else if (d < rB * select(1.0, 1.14, isFire)) {
+          continue;
+        }
+        let rB = select(select(.025,.028,isBlade),.036,isFire) * (.68+.36*impI);
+        if (d < rB * select(1.0, 1.14, isFire)) {
           let outB = rel / max(d, 1e-4);
-          if (hasFan) {
-            // Exact Fireball Lab compact weighty 360° spherical detonation (no wind-gust fan!)
-            let rn = d / max(rB, 0.010);
-            let qDir = outB * 4.2 + rel / max(rB, 0.016) * 2.6;
-            let lobe1 = vnoise(detailRotation(qDir) + vec3<f32>(p.time * 2.8, -p.time * 2.2, 1.3 + f32(ii) * 3.1));
-            let lobe2 = vnoise(detailRotation(qDir * 2.4) - vec3<f32>(p.time * 4.2, p.time * 2.8, 4.7));
-            let jets = smoothstep(0.16, 0.84, lobe1 * 0.60 + lobe2 * 0.50);
-            let coreFlash = (1.0 - smoothstep(0.0, 0.52, rn)) * (0.86 + 0.32 * lobe1);
-            let shockShell = exp(-pow((rn - 0.58) / 0.22, 2.0)) * (0.44 + 0.82 * jets);
-            let inj = (coreFlash * 1.48 + shockShell * 1.22) * impI;
-            if (inj > 0.01) {
-              fuel = max(fuel, min(1.62, inj * 1.38));
-              T = max(T, min(1.98, (coreFlash * 1.98 + shockShell * 1.58) * impI));
-              palTag = mix(palTag, 3.0, clamp(inj * 3.6, 0.0, 1.0));
-              buoyMask = max(buoyMask, 0.52);
-              let blastDir = normalize(outB * 0.88 + vec3<f32>(0.0, 0.34, 0.0));
-              let blastSpd = impI * 4.4 * (1.0 - rn * 0.64) * (0.60 + 0.70 * jets);
-              v += blastDir * blastSpd * p.dt * 5.2;
-            }
-          } else {
-            let qI = detailRotation(pos * select(92.0, 68.0, isFire)) + vec3<f32>(f32(ii) * 4.1, -p.time * 14.0, p.time * 4.2);
-            let bn = vnoise(qI);
-            let bn2 = vnoise(qI * 2.4 + vec3<f32>(2.3, -p.time * 17.0, -1.7));
-            let tongues = pow(smoothstep(0.26, 0.86, bn * 0.50 + bn2 * 0.58), 1.58);
-            let innerHot = 1.0 - smoothstep(rB * 0.06, rB * 0.56, d);
-            let k = (1.0 - smoothstep(rB * 0.10, rB * select(1.0, 0.76 + 0.46 * tongues, isFire), d)) * impI * select(select(0.68, 0.64, isBlade), 1.22, isFire);
-            let fVal = min(select(select(0.56, 0.65, isBlade), 1.28, isFire), k * (select(0.88, 0.64, isMag) + select(0.36 * bn, 0.64 * tongues, isFire)));
-            fuel = max(fuel, fVal);
-            T = max(T, min(select(select(1.18, 0.60, isBlade), 1.98, isFire), k * (select(select(1.08, 0.60, isBlade), 1.42, isFire) + select(0.24 * bn, 0.62 * tongues + 0.54 * innerHot, isFire))));
-            palTag = mix(palTag, impPal, clamp(k * 3.0, 0.0, 1.0));
-            if (isFire) { buoyMask = max(buoyMask, 1.0); }
-            let fireUp = select(vec3<f32>(0.0), vec3<f32>(0.0, 0.95 + 0.75 * tongues, 0.0), isFire);
-            v += (outB * select(0.85, 1.08, isFire) + fireUp) * k * p.dt * 11.5;
-          }
+
+          let qI = detailRotation(pos * select(92.0, 68.0, isFire)) + vec3<f32>(f32(ii) * 4.1, -p.time * 14.0, p.time * 4.2);
+          let bn = vnoise(qI);
+          let bn2 = vnoise(qI * 2.4 + vec3<f32>(2.3, -p.time * 17.0, -1.7));
+          let tongues = pow(smoothstep(0.26, 0.86, bn * 0.50 + bn2 * 0.58), 1.58);
+          let innerHot = 1.0 - smoothstep(rB * 0.06, rB * 0.56, d);
+          let k = (1.0 - smoothstep(rB * 0.10, rB * select(1.0, 0.76 + 0.46 * tongues, isFire), d)) * impI * select(select(0.68, 0.64, isBlade), 1.22, isFire);
+          let fVal = min(select(select(0.56, 0.65, isBlade), 1.28, isFire), k * (select(0.88, 0.64, isMag) + select(0.36 * bn, 0.64 * tongues, isFire)));
+          fuel = max(fuel, fVal);
+          T = max(T, min(select(select(1.18, 0.60, isBlade), 1.98, isFire), k * (select(select(1.08, 0.60, isBlade), 1.42, isFire) + select(0.24 * bn, 0.62 * tongues + 0.54 * innerHot, isFire))));
+          palTag = mix(palTag, impPal, clamp(k * 3.0, 0.0, 1.0));
+          if (isFire) { buoyMask = max(buoyMask, 1.0); }
+          let fireUp = select(vec3<f32>(0.0), vec3<f32>(0.0, 0.95 + 0.75 * tongues, 0.0), isFire);
+          v += (outB * select(0.85, 1.08, isFire) + fireUp) * k * p.dt * 11.5;
         }
       }
     }
@@ -1407,7 +1441,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // radiative + convective cooling
   let spent = (1.0 - smoothstep(0.015, 0.13, fuel)) * smoothstep(0.0, 0.4, pos.y);
   let coolT = min(T, 1.50);
-  let effCool = select(p.cooling, 1.72, palTag > 2.35);
+  let effCool = select(p.cooling, 1.46, palTag > 2.35);
   T -= p.dt * effCool * (0.5 * coolT + coolT * coolT * coolT * coolT) * (1.0 + p.flameBreakup * spent * 0.7);
   T = clamp(T, 0.0, p.tempMax);
   // the expansion source in the pressure solve stretches the gas; dilute what it carries to match
@@ -1420,9 +1454,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ex = min(f32(id.x), f32(d.x - 1 - id.x)) / edge;
   let ez = min(f32(id.z), f32(d.z - 1 - id.z)) / edge;
   let ey = f32(d.y - 1 - id.y) / (0.12 * p.dimY);
-  if (palTag > 2.35) { T *= exp(-p.dt * 1.55); fuel *= exp(-p.dt * 2.25); }
+  if (palTag > 2.35) { T *= exp(-p.dt * 2.40); fuel = max(fuel * exp(-p.dt * 2.25), .0026*smoothstep(.035,.40,T)); soot = fuel * palTag; }
   let hiQuench = smoothstep(0.28, 0.48, pos.y);
-  if (hiQuench > 0.0) { let qk = exp(-p.dt * 8.5 * hiQuench); T *= qk; fuel *= exp(-p.dt * 12.5 * hiQuench); }
+  if (hiQuench > 0.0) { let qk = exp(-p.dt * 8.5 * hiQuench); T *= qk; fuel *= exp(-p.dt * 12.5 * hiQuench); if (palTag > 2.35) { soot = fuel * palTag; } }
   let sponge = 1.0 - smoothstep(0.0, 1.0, min(min(ex, ez), ey));
   if (sponge > 0.0) {
     let k = exp(-p.dt * 4.0 * sponge);
@@ -1538,6 +1572,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var a=textureSampleLevel(flowA,linSamp,uv,0.0).xyz;
   var b=textureSampleLevel(flowB,linSamp,uv,0.0).xyz;
   if(fresh || resetA) { a=pos; } if(fresh || resetB) { b=pos; }
+  if (cc.pyInfo.z > .5) {
+    let retained = exp(-p.dt*2.06)*smoothstep(2.5,4.5,pos.y/p.cellSize);
+    a = mix(pos,a,retained);
+    b = mix(pos,b,retained);
+  }
   textureStore(outA,id,vec4<f32>(a,0.0)); textureStore(outB,id,vec4<f32>(b,0.0));
 }`;
 
@@ -1566,7 +1605,6 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
   if(any(id>=sd)) { return; }
   let dir=normalize(vec3<f32>(p.keyX,p.keyY,p.keyZ));
   let pos=(vec3<f32>(id)+0.5)*2.0*p.cellSize;
-  textureStore(shadowOut, id, vec4<f32>(0.0)); return;
   let stepLen=2.0*p.cellSize;
   var od=0.0;
   for(var i=0;i<160;i++) {
@@ -1658,10 +1696,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let dom = domain();
   let fi = f32(i);
   if (q.vel.w <= 0.0) {
-    let r = hash3(vec3<f32>(fi * 0.37 + 1.3, p.frame * 0.113 + 0.7, fi * 0.011 + 2.9));
-    let r2 = hash3(vec3<f32>(fi * 0.53 + 7.1, p.frame * 0.071 + 3.3, fi * 0.017 + 5.1));
-    let hasPyFan = cc.arcCounts.w > 0.5 && (cc.impDir[0].w > 0.5 || cc.impDir[1].w > 0.5 || cc.impDir[2].w > 0.5 || cc.impDir[3].w > 0.5 || cc.impDir[4].w > 0.5 || cc.impDir[5].w > 0.5);
-    let rateMul = select(1.0, 3.2, hasPyFan);
+    // hash3 truncates to integers. A fresh seed per particle and step lets
+    // a sparse stream of sparks leave the wake between impact pulses.
+    let fireOnly = cc.pyInfo.z > .5;
+    let r = hash3(select(vec3<f32>(fi * .37 + 1.3, p.frame * .113 + .7, fi * .011 + 2.9),
+                         vec3<f32>(fi, p.frame, 71), fireOnly));
+    let r2 = hash3(select(vec3<f32>(fi * .53 + 7.1, p.frame * .071 + 3.3, fi * .017 + 5.1),
+                          vec3<f32>(fi, p.frame, 103), fireOnly));
+    let hasPyFan = cc.arcCounts.w > .5 && any(vec3<f32>(cc.impDir[0].w,cc.impDir[1].w,cc.impDir[2].w)
+      + vec3<f32>(cc.impDir[3].w,cc.impDir[4].w,cc.impDir[5].w) > vec3<f32>(.5));
+    let rateMul = select(select(1.0,3.2,hasPyFan),select(.215,1.16,hasPyFan),fireOnly);
     if (r.x < p.emberRate * p.dt * 2.0 * rateMul) {
       var pos: vec3<f32>;
       let handSpark=p.lavaMode>0.5 && r.y<0.035;
@@ -1690,7 +1734,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       var spawnCode = 0.72 + r2.y * 0.22; // palId*4 + temp (0=ML, 1=SB, 2=Maren, 3=Pyro)
       let bkt = r2.z;
 
-      // 1) Shared 4-unit impacts (including Fireball Lab directional V-fan golden spark shower!)
+      // 1) Shared impacts. Pyro bursts eject material from a growing shell.
       let nImp = min(6u, u32(cc.arcCounts.w));
       if (nImp > 0u && bkt < 0.46) {
         let ii = u32(r.y * f32(nImp)) % nImp;
@@ -1702,17 +1746,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let isF = iPal > 2.5;
             let hasFan = isF && cc.impDir[ii].w > 0.5;
             if (hasFan) {
-              let fwd = normalize(cc.impDir[ii].xyz + vec3<f32>(1e-5, 0.0, 0.0));
-              let side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), fwd) + vec3<f32>(0.0, 0.0, 1e-4));
-              let up = cross(fwd, side);
-              let spreadAng = (r.y - 0.5) * 1.85;
-              let elev = (r2.x - 0.18) * 0.78;
-              let jDir = normalize(fwd * cos(spreadAng) + side * sin(spreadAng) * 1.05 + up * elev);
-              pos = cc.impPos[ii].xyz + jDir * (0.004 + r.z * 0.018);
-              spawnVel = jDir * (0.78 + 0.92 * r2.y);
-              spawnLife = 0.11 + r2.x * 0.10;
-              spawnCode = 12.0 + 1.15 + r2.y * 0.26;
-              spawned = true;
+              let cfg = cc.impDir[ii];
+              let a = cc.pyImpact[ii].x;
+              let tile = cc.pyInfo.x;
+              let comet = cfg.w > 1.5 && cfg.w < 2.5;
+              let ground = cfg.w > 1.5;
+              // Spread the release through the flight of the particle.
+              // A fresh burst need not form a perfect dotted circle.
+              let spray = hash3(vec3<f32>(fi,p.frame,151));
+              let amount = select(select(.68,.85,comet),.47,cfg.w > 2.5);
+              let pulse = 1.0 - smoothstep(.055,.81,a);
+              if (spray.z < amount*pulse) {
+                let phase = 6.2831853 * spray.x + cc.pyImpact[ii].y;
+                let radial = vec3<f32>(cos(phase),0.0,sin(phase));
+                let along = select(cfg.xyz,vec3<f32>(0),ground);
+                let lift = vec3<f32>(0, .16 + r2.x * select(.79,1.56,comet),0);
+                let dir = normalize(radial*(.56+.6*r2.y) + lift + along*.67);
+                let radius = select(select(.31,.94,comet),cfg.x/tile,cfg.w>2.5);
+                let rim = (.12+.79*a)*(.42+.72*sqrt(spray.y));
+                let scatter = vec3<f32>(0, select((r.z-.5)*.89,.04+.28*r.z,ground),0);
+                let speed = mix(3.6,12.0,r2.y)*(1.0-.52*a)*select(1.0,1.32,comet);
+                pos = cc.impPos[ii].xyz + tile*(radius*(radial*rim+scatter) + dir*(.016+speed*p.dt*spray.y));
+                spawnVel = dir * tile * speed;
+                spawnLife = .15 + .26*r2.x + select(0.0,.18,comet);
+                spawnCode = 13.03 + r2.y*.39;
+                spawned = true;
+              }
             } else if (bkt < 0.18) {
               let dir = normalize(vec3<f32>(r.y - 0.5, r2.x - select(0.32, 0.10, isF), r.z - 0.5) + vec3<f32>(1e-4));
               pos = cc.impPos[ii].xyz + dir * (0.005 + 0.020 * r2.y);
@@ -1809,45 +1868,65 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           spawnLife = 0.15 + r2.y * 0.16; spawnCode = 8.0 + 0.74 + r2.y * 0.20; spawned = true;
         }
       }
-      // 6) Pyroclast: Fireball, Furnace Breath, Phoenix & Ground Fire embers (palId = 3)
-      if (!spawned && cc.extraCounts.w > 0.5) {
+      // 6) Pyroclast: shed cinders from the moving sources (palId = 3).
+      let trailSample = !fireOnly || !hasPyFan || r.x < p.emberRate*p.dt*.43;
+      if (!spawned && cc.extraCounts.w > 0.5 && trailSample) {
         let nPB = min(12u, u32(cc.pyCounts.y));
-        if (nPB > 0u && bkt < 0.72 && r2.x < 0.55) {
-          let bi = u32(r.z * f32(nPB)) % nPB;
-          if (cc.pyBallPrev[bi].w > 0.12) {
-            pos = cc.pyBall[bi].xyz + (r2 - vec3<f32>(0.5)) * cc.pyBall[bi].w * 1.6;
-            spawnVel = (r - vec3<f32>(0.5)) * 0.32 + vec3<f32>(0.0, 0.22 + 0.28 * r2.y, 0.0);
-            spawnLife = 0.13 + r2.y * 0.14; spawnCode = 12.0 + 1.05 + r2.y * 0.25; spawned = true;
+        if (nPB > 0u && bkt < .44 && r2.x < .52) {
+          let bi = u32(r.z*f32(nPB)) % nPB;
+          if (cc.pyBallPrev[bi].w > .12) {
+            let axis = cc.pyBallCfg[bi].xyz;
+            let tangent = normalize(cross(axis,vec3<f32>(.04,1,.01))+vec3<f32>(0,0,.001));
+            let angle = r.y*6.283185;
+            let normal = cos(angle)*tangent + sin(angle)*cross(tangent,axis);
+            pos = cc.pyBall[bi].xyz + (normal*(.60+r2.y*.52)-axis*r2.x)*cc.pyBall[bi].w;
+            spawnVel = cc.pyInfo.x*(axis*(2.5+3.2*r2.x) + normal*(.74+1.49*r2.y) + vec3<f32>(0,.87,0));
+            spawnLife = .12 + r2.y*.21; spawnCode = 13.05 + r2.y*.33; spawned = true;
           }
         }
         let nPC = min(2u, u32(cc.pyCounts.w));
-        if (!spawned && nPC > 0u && bkt < 0.82) {
-          let ci = u32(r.x * f32(nPC)) % nPC;
+        if (!spawned && nPC > 0u && bkt < .14) {
+          let ci = u32(r.y * f32(nPC)) % nPC;
           if (cc.pyConePos[ci].w > 0.12) {
             let cDir = normalize(cc.pyConeDir[ci].xyz + vec3<f32>(1e-5, 0.0, 0.0));
             let cLen = max(cc.pyConeDir[ci].w, 0.04);
-            pos = cc.pyConePos[ci].xyz + cDir * (r.z * cLen * 0.85) + (r2 - vec3<f32>(0.5)) * cLen * 0.22;
-            spawnVel = cDir * (0.55 + 0.60 * r2.y) + vec3<f32>((r.y - 0.5) * 0.35, 0.16 + 0.32 * r2.x, (r2.z - 0.5) * 0.35);
-            spawnLife = 0.24 + r2.y * 0.26; spawnCode = 12.0 + 1.08 + r2.y * 0.22; spawned = true;
+            let u = r.z * .85;
+            pos = cc.pyConePos[ci].xyz + cDir*(u*cLen) + (r2-.5)*cLen*(.08+.23*u);
+            spawnVel = cDir*(.55+.60*r2.y) + vec3<f32>((r.y-.5)*.35,.16+.32*r2.x,(r2.z-.5)*.35);
+            spawnLife = .18 + r2.y*.23; spawnCode = 13.03+r2.y*.23; spawned = r.x < cc.pyConePos[ci].w;
           }
         }
         let nPX = min(2u, u32(cc.pyCounts2.x));
         if (!spawned && nPX > 0u && bkt < 0.89) {
-          let xi = u32(r.x * f32(nPX)) % nPX;
+          let xi = u32(r.z * f32(nPX)) % nPX;
           if (cc.pyPhxDir[xi].w > 0.12) {
-            pos = cc.pyPhxPos[xi].xyz + (r2 - vec3<f32>(0.5)) * cc.pyPhxPos[xi].w * 1.4;
-            spawnVel = -cc.pyPhxDir[xi].xyz * 0.45 + vec3<f32>((r.y - 0.5) * 0.35, 0.22 + 0.30 * r2.y, (r.z - 0.5) * 0.35);
-            spawnLife = 0.28 + r2.y * 0.28; spawnCode = 12.0 + 1.12 + r2.y * 0.22; spawned = true;
+            let axis = cc.pyPhxDir[xi].xyz;
+            let t = normalize(cross(axis,vec3<f32>(1,0,0))+vec3<f32>(0,.001,0));
+            let angle = r.y*6.283185;
+            let radial = cos(angle)*t + sin(angle)*cross(axis,t);
+            pos = cc.pyPhxPos[xi].xyz + (radial*(.77+r2.y*.34)-axis*r2.x)*cc.pyPhxPos[xi].w;
+            spawnVel = cc.pyInfo.x*(radial*(.73+1.69*r2.y) - axis*(1.8+4.1*r2.x));
+            spawnLife = .20+.21*r2.y; spawnCode = 13.13+r2.x*.24; spawned = true;
+          }
+        }
+        let nHand = min(6u,u32(cc.pyCounts.x));
+        if (!spawned && nHand > 0u && bkt > .94) {
+          let hand = cc.pyHand[u32(r.z*f32(nHand))%nHand];
+          if (hand.w > .64) {
+            let axis = vec3<f32>(cos(6.283185*r.y),0,sin(6.283185*r.y));
+            pos = hand.xyz+cc.pyInfo.x*(axis*.156 + vec3<f32>(0,.14*r2.x,0));
+            spawnVel = cc.pyInfo.x*(cross(axis,vec3<f32>(0,1,0)) + vec3<f32>(0,.76+1.4*r2.x,0));
+            spawnLife = .085+.125*r2.y; spawnCode = 13.07+r2.x*.21; spawned = true;
           }
         }
         let nGP = min(6u, u32(cc.pyCounts.z));
         if (!spawned && nGP > 0u && bkt < 0.94 && r2.x < 0.45) {
           let gi = u32(r.y * f32(nGP)) % nGP;
           let gp = cc.pyPatch[gi];
-          if (gp.w > 0.12) {
-            let ang = r.z * 6.2831853; let rad = gp.y * sqrt(r2.y);
+          if (abs(gp.w) > .12) {
+            let ang = r.z * 6.2831853; let rad = gp.y * select(sqrt(r2.y), .57+.24*r2.y, gp.w < 0.0);
             pos = vec3<f32>(gp.x + cos(ang) * rad, 0.015 + r2.x * 0.025, gp.z + sin(ang) * rad);
-            spawnVel = vec3<f32>((r.y - 0.5) * 0.18, 0.32 + 0.44 * r2.y, (r.z - 0.5) * 0.18);
+            spawnVel = vec3<f32>((r.y - .5)*2.1, 2.1 + 2.9*r2.y, (r.z - .5)*1.8)*cc.pyInfo.x;
             spawnLife = 0.28 + r2.y * 0.28; spawnCode = 12.0 + 1.02 + r2.y * 0.24; spawned = true;
           }
         }
@@ -1883,6 +1962,69 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }`;
 
 // ---------- render shaders ----------
+// Reuse the advection scratch volumes only on frames when the shared grid
+// changes. Map new cell centres into the previous grid in world space.
+const SH_REGRID = SIM_COMMON + /* wgsl */`
+struct Particle { pos: vec4<f32>, vel: vec4<f32> };
+@group(1) @binding(0) var velocities: texture_3d<f32>;
+@group(1) @binding(1) var scalar: texture_3d<f32>;
+@group(1) @binding(2) var velDest: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(3) var sclDest: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(4) var pressure: texture_storage_3d<r32float, write>;
+@group(1) @binding(5) var<storage,read_write> parts: array<Particle>;
+${WG}
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let id = vec3<i32>(gid);
+  if (any(id >= velDims())) { return; }
+  let m = cc.gridMap;
+  let centre = cellPos(id)*m.w + m.xyz;
+  let uv = toUVW(centre);
+  let inside = all(uv >= vec3<f32>(0)) && all(uv <= vec3<f32>(1));
+  var velocity = vec3<f32>(0);
+  if (inside) {
+    // Staggered velocity components live on the lower face of each cell.
+    let offset = vec3<f32>(.5*m.w*p.cellSize,0,0);
+    velocity = vec3<f32>(velAtPos(velocities,centre-offset.xyz).x,
+      velAtPos(velocities,centre-offset.yxz).y,velAtPos(velocities,centre-offset.yzx).z)/m.w;
+  }
+  textureStore(velDest,id,vec4<f32>(velocity,0.0));
+  if (!inBounds(id)) { return; }
+  var s = vec4<f32>(0.0);
+  if (inside) { s = textureSampleLevel(scalar,linSamp,uv,0.0); }
+  textureStore(sclDest,id,s);
+  textureStore(pressure,id,vec4<f32>(0.0));
+  let i = gid.x + u32(p.dimX)*(gid.y+gid.z*u32(p.dimY));
+  if (i < u32(p.emberCount)) {
+    let old = parts[i];
+    let pos = (old.pos.xyz-m.xyz)/m.w;
+    let alive = all(pos>vec3<f32>(0)) && all(pos<domain());
+    parts[i] = Particle(vec4<f32>(pos,old.pos.w),vec4<f32>(old.vel.xyz/m.w,select(0.0,old.vel.w,alive)));
+  }
+}`;
+
+// Separate pass to stay within WebGPU's four storage textures per stage.
+const SH_REGRID_FLOW = SIM_COMMON + /* wgsl */`
+@group(1) @binding(0) var flowA: texture_3d<f32>;
+@group(1) @binding(1) var flowB: texture_3d<f32>;
+@group(1) @binding(2) var outA: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(3) var outB: texture_storage_3d<rgba16float, write>;
+${WG}
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let id = vec3<i32>(gid);
+  if (!inBounds(id)) { return; }
+  let m = cc.gridMap;
+  let pos = cellPos(id);
+  let uv = toUVW(pos*m.w + m.xyz);
+  var a = pos;
+  var b = pos;
+  if (all(uv>=vec3<f32>(0)) && all(uv<=vec3<f32>(1))) {
+    a = (textureSampleLevel(flowA,linSamp,uv,0.0).xyz - m.xyz)/m.w;
+    b = (textureSampleLevel(flowB,linSamp,uv,0.0).xyz - m.xyz)/m.w;
+  }
+  textureStore(outA,id,vec4<f32>(a,0));
+  textureStore(outB,id,vec4<f32>(b,0));
+}`;
+
 // ---------- blackbody LUT (Planck × CIE 1931 fit → linear sRGB) ----------
 function buildBlackbodyLUT(n) {
   const g = (l, mu, s1, s2) => { const s = l < mu ? s1 : s2; const t = (l - mu) / s; return Math.exp(-0.5 * t * t); };
@@ -2003,28 +2145,20 @@ fn sampleLutRow(T: f32, vRow: f32) -> vec4<f32> {
 fn sigmaOfArcane(s: vec4<f32>) -> f32 {
   return s.y * p.fuelDens + p.flameOpac * smoothstep(0.3, 0.9, s.x);
 }
-fn firePalette(t: f32) -> vec3<f32> {
-  // Bright, luminous, vibrant living-fire ramp (ZERO dull/muddy rust edges!):
-  // vivid fiery red-orange -> blazing bright orange -> radiant solar gold -> incandescent white-gold heart!
-  let cCrimson = vec3<f32>(3.40, 0.080, 0.0000);
-  let cRedOrg  = vec3<f32>(5.40, 0.340, 0.0000);
-  let cOrange  = vec3<f32>(7.00, 1.180, 0.0010);
-  let cYellow  = vec3<f32>(8.60, 3.600, 0.0200);
-  let cCore    = vec3<f32>(11.5, 9.200, 1.8500);
-  var c = mix(cCrimson, cRedOrg, smoothstep(0.24, 0.58, t));
-  c = mix(c, cOrange,  smoothstep(0.54, 0.98, t));
-  c = mix(c, cYellow,  smoothstep(0.94, 1.42, t));
-  c = mix(c, cCore,    smoothstep(1.38, 1.94, t));
-  return c;
-}
-fn emissionFire(s: vec4<f32>, tCarved: f32, flDetail: f32) -> vec3<f32> {
-  // Exact Fireball Lab physical blackbody emission (Row 3 = authentic Kelvin blackbody LUT!)
-  let bb = sampleLutRow(s.x, 0.875);
-  let hot = smoothstep(0.32, 1.35, s.x);
-  let richTint = mix(vec3<f32>(1.32, 0.32, 0.03), vec3<f32>(1.10, 0.95, 0.74), hot);
-  let col = mix(bb.rgb, bb.rgb * richTint, 0.74);
-  let sig = s.y * p.fuelDens + p.flameOpac * smoothstep(0.30, 0.90, s.x);
-  return col * bb.a * (sig * (p.emisSoot * 1.24) + s.w * (p.emisBurn * 1.38));
+fn emissionFire(s: vec4<f32>, temperature: f32, fold: f32) -> vec3<f32> {
+  let t = clamp(.63*temperature+.37*s.x,0.,1.5);
+  let bb = sampleLutRow(t,.875);
+  let burn = smoothstep(.15,4.24,s.w);
+  let centre = smoothstep(1.16,1.52,t)*(.23+.77*burn);
+  let tint = mix(vec3<f32>(1.33,.204,.007),vec3<f32>(1.13,.94,.096),smoothstep(.98,1.46,t));
+  let spectrum = mix(bb.rgb*tint,vec3<f32>(1.44,1.21,.059),centre*.78);
+  let edge = smoothstep(.48,.96,t)*(.31+.69*burn);
+  let thickness = .54+.61*smoothstep(-.36,.51,fold);
+  let strength = smoothstep(.42,1.10,t)*thickness;
+  let radiance = (bb.a*.71+.18*edge)*strength*(.87+.32*max(0.,fold));
+  let density = s.y*p.fuelDens+p.flameOpac*smoothstep(.43,1.07,t);
+  return spectrum * radiance * (density*p.emisSoot + s.w*p.emisBurn)
+    + vec3<f32>(1.,.053,.002)*edge*strength*1.84;
 }
 fn emissionConclave(s: vec4<f32>, pal: f32) -> vec3<f32> {
   // Quad-Row LUT: 0=Mageling(0.125), 1=Spellblade(0.375), 2=Maren(0.625), 3=Pyro Fire(0.875)
@@ -2536,11 +2670,8 @@ fn pyroDepthHit(ro: vec3<f32>, rd: vec3<f32>) -> f32 {
       best = min(best, raySphereHit(ro, rd, cc.pyPhxPos[xi].xyz, mRad));
     }
   }
-  // Only occlude solid rocky Molten Comet boulders; let live 3D WebGPU fire wrap completely over Fireball cores!
+  // Only the falling rock is solid. Fire can wrap over a fireball core.
   return best;
-}
-fn evalPyroVFX(ro: vec3<f32>, rd: vec3<f32>, enter: f32, maxT: f32) -> vec3<f32> {
-  return vec3<f32>(0.0);
 }
 fn ihash(v: u32) -> u32 {
   var h = v; h = (h ^ (h >> 16u)) * 0x7feb352du; h = (h ^ (h >> 15u)) * 0x846ca68bu; return h ^ (h >> 16u);
@@ -2590,6 +2721,23 @@ const SH_VOLUME = RENDER_COMMON + /* wgsl */`
 @group(1) @binding(2) var shadowVol: texture_3d<f32>;
 @group(1) @binding(3) var flowA: texture_3d<f32>;
 @group(1) @binding(4) var flowB: texture_3d<f32>;
+@group(1) @binding(5) var fireVelocity: texture_3d<f32>;
+
+// Reconstruct the staggered velocity at the ray sample. The small kernel
+// collapses in still gas, and stretches carbon filaments in a fast jet.
+fn streakAxis(pos: vec3<f32>, scale: f32) -> vec3<f32> {
+  let c = pos / p.cellSize;
+  let inv = 1.0 / vec3<f32>(textureDimensions(fireVelocity));
+  let v = vec3<f32>(
+    textureSampleLevel(fireVelocity,linSamp,(c+vec3<f32>(.5,0,0))*inv,0.0).x,
+    textureSampleLevel(fireVelocity,linSamp,(c+vec3<f32>(0,.5,0))*inv,0.0).y,
+    textureSampleLevel(fireVelocity,linSamp,(c+vec3<f32>(0,0,.5))*inv,0.0).z)*scale;
+  return detailRotation(v)*(.86*inverseSqrt(.116+dot(v,v)));
+}
+fn streak(q: vec3<f32>, axis: vec3<f32>) -> vec3<f32> {
+  return (.31*vnoise3(q-axis)+.45*vnoise3(q)+.24*vnoise3(q+axis))
+    * (1.0+.57*dot(axis,axis));
+}
 struct FOut { @location(0) col: vec4<f32>, @location(1) heat: vec4<f32> };
 @fragment fn fsMain(@builtin(position) fc: vec4<f32>) -> FOut {
   var o: FOut;
@@ -2606,72 +2754,126 @@ struct FOut { @location(0) col: vec4<f32>, @location(1) heat: vec4<f32> };
   let jitter = 0.35 + 0.3 * ign(fc.xy);
   let dim = vec3<f32>(p.dimX, p.dimY, p.dimZ);
   let wa = pow(sin(3.14159265 * fract(r.d.x / 4.6)), 2.0);
-  var t = enter; var tr = 1.0; var col = vec3<f32>(0.0); var heat = 0.0; var reactive = 0.0; var fireCov = 0.0;
+  let pyScale = clamp(r.wMap.w*.104, .68, 1.95);
+  var t = enter; var tr = 1.0; var col = vec3<f32>(0.0); var heat = 0.0; var reactive = 0.0; var fireCov = 0.0; var smoke = 0.0;
   for (var it = 0; it < 240; it++) {
     if (t >= hit.y || tr < 0.004) { break; }
     let probe = textureSampleLevel(scl, linSamp, (ro + rd * (t + baseStep * 0.5)) / r.dom.xyz, 0.0);
-    if (probe.x + probe.y + probe.z < 0.0022) { t += baseStep * 3.4; continue; }
-    let ds = min(baseStep * mix(1.0, 0.60, smoothstep(0.10, 0.40, probe.x)), hit.y - t);
-    let pos = ro + rd * (t + jitter * ds);
+    if (probe.x+probe.y+probe.z < .0022) { t += baseStep*select(3.4,2.32,cc.pyInfo.z>.5); continue; }
+    let isFlame = cc.pyInfo.z > .5 || (probe.z > probe.y*2.25 && probe.y > .00001);
+    let inFire = select(.47,.304,r.h.w>.5);
+    let ds = min(baseStep * mix(1.0,select(.60,inFire,isFlame),smoothstep(.09,.44,probe.x)),hit.y-t);
+    let offset = select(jitter,.34+.32*fract(jitter*3.3333+f32(it)*.618034),isFlame);
+    let pos = ro + rd * (t + offset*ds);
     let uv = pos / r.dom.xyz;
     var q = uv; var n = vec3<f32>(0.0); var nHi = vec3<f32>(0.0); var flDetail = 0.0;
     if (probe.x + probe.z > 0.010 && (r.g.x + r.i.x) > 0.0) {
       let ca = detailRotation(textureSampleLevel(flowA, linSamp, uv, 0.0).xyz);
-      let cb = detailRotation(textureSampleLevel(flowB, linSamp, uv, 0.0).xyz) + vec3<f32>(7.3, 11.7, -3.1);
-      n = mix(vnoise3(cb * 11.0), vnoise3(ca * 11.0), wa);
-      nHi = mix(vnoise3(cb * 24.0 + vec3<f32>(1.7, -2.3, 4.1)), vnoise3(ca * 24.0 + vec3<f32>(-3.1, 1.9, 2.7)), wa);
-      var amp = mix(r.i.x * 0.9, r.g.x * 0.72, smoothstep(0.15, 0.5, probe.x)) * r.dom.w;
-      var nWarp = n;
-      if (probe.z > probe.y * 2.1 && probe.y > 0.002) {
-        // Exact Fireball Lab smooth living-fire detail warp (no hard cutout carving!)
-        amp = mix(0.22, 0.42, smoothstep(0.15, 0.50, probe.x)) * r.dom.w;
+      let cb = detailRotation(textureSampleLevel(flowB,linSamp,uv,0.0).xyz);
+      let seed = vec3<f32>(7.3,11.7,-3.1);
+      var amp = mix(r.i.x*.9,r.g.x*.72,smoothstep(.15,.5,probe.x))*r.dom.w;
+      var nWarp = vec3<f32>(0);
+      if (isFlame) {
+        // Curl the fine ridges around slower folds. A small fresh component
+        // preserves detail when the advected coordinates bunch up in a vortex.
+        // Express the noise in world coordinates before mixing the two
+        // advected fields. Neither the phase nor wavelength moves on a regrid.
+        let origin = detailRotation(r.wMap.xyz*.104);
+        let fresh = origin + detailRotation(pos*pyScale - vec3<f32>(0.0,r.d.x*.118,0.0));
+        let base = origin*.66 + fresh*.34;
+        let here = detailRotation(pos);
+        let da = (ca-here)*pyScale;
+        let db = (cb-here)*pyScale;
+        let at = base + here*(pyScale*.66);
+        let fa = at + da * (.66*inverseSqrt(1.0+dot(da,da)*66.0));
+        let fb = at + db * (.66*inverseSqrt(1.0+dot(db,db)*66.0));
+        n = mix(vnoise3(fb*49.0+seed),vnoise3(fa*49.0),wa);
+        let curl = n.yzx*vec3<f32>(1.38,-1.06,1.23);
+        let caHi = fa*105.0 + curl;
+        let cbHi = fb*105.0 + curl + seed;
+        var axis = vec3<f32>(0.0);
+        if (r.h.w > .5 && probe.x > .28) {
+          axis = streakAxis(pos,pyScale);
+          nHi = mix(streak(cbHi,axis),streak(caHi,axis),wa);
+        } else {
+          nHi = mix(vnoise3(cbHi),vnoise3(caHi),wa);
+        }
+        let detail = vnoise3((fresh*.38 + mix(fb,fa,wa)*.62)*198.0 + nHi*1.16 - axis);
+        let lip = 1.0 - smoothstep(1.04,1.47,probe.x);
+        nWarp = n*1.28 + nHi*.73 + detail*.23;
+        amp = (.69 + .88*lip)*r.dom.w*min(1.18,r.g.x*2.65)/pyScale;
+        let ridge = 1.0-smoothstep(.009,.187,abs(n.y+.62*nHi.x+detail.z*.19));
+        flDetail = (1.61*n.x + 1.16*nHi.z + .43*detail.y + 1.28*ridge - .60) * min(1.26,r.g.x*2.7);
+      } else {
+        n = mix(vnoise3((cb+seed)*11.0),vnoise3(ca*11.0),wa);
+        nHi = mix(vnoise3((cb+seed)*24.0 + vec3<f32>(1.7,-2.3,4.1)), vnoise3(ca*24.0 + vec3<f32>(-3.1,1.9,2.7)),wa);
+        nWarp = n;
       }
       q = (pos + nWarp * amp) / r.dom.xyz;
     }
-    let wantCubic = (r.h.w > 0.5) && (probe.x > 0.08);
-    var s = select(textureSampleLevel(scl, linSamp, q, 0.0), sampleVolume(scl, q, dim), wantCubic);
+    let wantCubic = r.h.w > .5 && probe.x > .08 && !isFlame;
+    var s = textureSampleLevel(scl,linSamp,q,0.0);
+    if (isFlame) {
+      let rich = smoothstep(1.03,1.44,probe.x)*smoothstep(.28,.78,probe.y);
+      s = mix(s,probe,rich*.52);
+      flDetail = mix(flDetail,max(-.29,flDetail),rich);
+    }
+    if (wantCubic) {
+      s = sampleVolume(scl,q,dim);
+    }
     let fade = smoothstep(0.0, 0.06, min(uv.x, 1.0 - uv.x)) * smoothstep(0.0, 0.06, min(uv.z, 1.0 - uv.z)) * smoothstep(0.0, 0.08, 1.0 - uv.y);
     s *= fade;
     if (s.x + s.y + s.z > 0.002) {
-      let pal = clamp(s.z / max(s.y, 1e-4), 0.0, 3.0);
+      let pal = select(clamp(s.z / max(s.y, 1e-5), 0.0, 3.0),3.0,cc.pyInfo.z > .5);
       let fireMix = smoothstep(2.25, 2.75, pal);
       let isMageling = 1.0 - smoothstep(0.15, 0.65, pal);
       let edgeCarve = smoothstep(0.18, 0.56, s.x) * (1.0 - smoothstep(0.76, 1.24, s.x));
-      let tCarved = max(0.0, s.x + flDetail * (0.42 * edgeCarve + 0.20 * smoothstep(0.42, 1.05, s.x)) * 0.88);
+      let shape = .18 + .42*edgeCarve + .25*smoothstep(.60,1.35,s.x);
+      let tCarved = max(0.0, s.x + flDetail * shape * smoothstep(.06,.49,s.x));
       let sigmaBase = sigmaOfArcane(s);
-      // Exact Fireball Lab extinction & blackbody emission for Pyroclast fire (scaled for live game exposure/opacity parity!)
-      let sigmaFire = s.y * p.fuelDens * 1.22 + p.flameOpac * 1.48 * smoothstep(0.24, 0.88, s.x);
+      // Keep optical thickness constant in world space across domain changes.
+      let freshFire = smoothstep(.29,1.10,tCarved);
+      let spent = (1.0-smoothstep(.15,.62,s.y)) * smoothstep(.08,.38,s.x) * (1.0-smoothstep(.42,.84,tCarved));
+      let sootDens = spent*pyScale*(.98 + smoothstep(-.35,.28,n.y)*2.48);
+      let lip = smoothstep(.15,.80,s.y)*(1.0-smoothstep(.29,1.10,tCarved));
+      let sigmaFire = (s.y*p.fuelDens*2.28 + p.flameOpac*(2.57*freshFire+2.03*lip))*pyScale + sootDens;
       let sigma = mix(sigmaBase * 0.24 * mix(1.0, 0.46, isMageling), sigmaFire, fireMix);
-      let thread1 = pow(clamp(1.0 - abs(n.x * 2.6 + nHi.y * 0.9), 0.0, 1.0), 4.2);
-      let thread2 = pow(clamp(1.0 - abs(nHi.x * 2.4 - n.z * 1.1), 0.0, 1.0), 5.0);
-      let silkThreads = max(thread1, thread2 * 0.92);
-      let wispMod = 0.24 + 0.45 * smoothstep(-0.28, 0.32, n.y) + 1.45 * silkThreads;
-      let magCol   = mix(vec3<f32>(0.24, 0.46, 1.45), vec3<f32>(0.98, 0.34, 1.38), smoothstep(-0.18, 0.26, n.z));
-      let riftCol  = mix(vec3<f32>(0.32, 0.12, 1.52), vec3<f32>(0.68, 0.22, 1.48), smoothstep(-0.18, 0.26, n.z));
-      let marenCol = mix(vec3<f32>(1.52, 0.08, 0.42), vec3<f32>(1.46, 0.26, 1.24), smoothstep(-0.18, 0.26, n.z));
-      let fireCol  = vec3<f32>(1.0, 1.0, 1.0);
-      var unitCol = magCol;
-      if (pal < 1.0) { unitCol = mix(magCol, riftCol, pal); }
-      else if (pal < 2.0) { unitCol = mix(riftCol, marenCol, pal - 1.0); }
-      else { unitCol = mix(marenCol, fireCol, min(1.0, pal - 2.0)); }
-      let hiArc = select(select(vec3<f32>(0.92, 0.95, 1.18), vec3<f32>(0.90, 0.72, 1.32), pal > 0.5), vec3<f32>(1.36, 0.76, 1.24), pal > 1.5);
-      let threadCol = mix(unitCol, hiArc, pow(silkThreads, 1.8) * smoothstep(0.42, 1.05, s.x));
-      let magFade = mix(1.0, smoothstep(0.18, 0.56, s.x), isMageling);
-      let rawEm = emissionConclave(s, pal) * mix(1.0, smoothstep(0.12, 0.48, s.x), r.i.y) * magFade;
-      let emArc = rawEm * 0.48 * wispMod * threadCol;
-      let emFire = emissionFire(s, tCarved, flDetail) * 1.55;
-      let em = mix(emArc, emFire, fireMix);
-      var scat = vec3<f32>(0.0);
-      if (s.x > 0.025 && fireMix < 0.95) {
-        let auraW = smoothstep(mix(0.02, 0.18, isMageling), mix(0.45, 0.68, isMageling), s.x) * (0.35 + 0.85 * smoothstep(-0.25, 0.30, n.y));
-        scat = unitCol * auraW * mix(0.95, 0.22, isMageling) * (1.0 - fireMix);
+      var light = vec3<f32>(0.0);
+      if (fireMix < 1.0) {
+        let thread1 = pow(clamp(1.0 - abs(n.x * 2.6 + nHi.y * 0.9), 0.0, 1.0), 4.2);
+        let thread2 = pow(clamp(1.0 - abs(nHi.x * 2.4 - n.z * 1.1), 0.0, 1.0), 5.0);
+        let silkThreads = max(thread1, thread2 * 0.92);
+        let wispMod = 0.24 + 0.45 * smoothstep(-0.28, 0.32, n.y) + 1.45 * silkThreads;
+        let magCol   = mix(vec3<f32>(0.24, 0.46, 1.45), vec3<f32>(0.98, 0.34, 1.38), smoothstep(-0.18, 0.26, n.z));
+        let riftCol  = mix(vec3<f32>(0.32, 0.12, 1.52), vec3<f32>(0.68, 0.22, 1.48), smoothstep(-0.18, 0.26, n.z));
+        let marenCol = mix(vec3<f32>(1.52, 0.08, 0.42), vec3<f32>(1.46, 0.26, 1.24), smoothstep(-0.18, 0.26, n.z));
+        let fireCol  = vec3<f32>(1.0, 1.0, 1.0);
+        var unitCol = magCol;
+        if (pal < 1.0) { unitCol = mix(magCol, riftCol, pal); }
+        else if (pal < 2.0) { unitCol = mix(riftCol, marenCol, pal - 1.0); }
+        else { unitCol = mix(marenCol, fireCol, min(1.0, pal - 2.0)); }
+        let hiArc = select(select(vec3<f32>(0.92, 0.95, 1.18), vec3<f32>(0.90, 0.72, 1.32), pal > 0.5), vec3<f32>(1.36, 0.76, 1.24), pal > 1.5);
+        let threadCol = mix(unitCol, hiArc, pow(silkThreads, 1.8) * smoothstep(0.42, 1.05, s.x));
+        let magFade = mix(1.0, smoothstep(0.18, 0.56, s.x), isMageling);
+        let rawEm = emissionConclave(s, pal) * mix(1.0, smoothstep(0.12, 0.48, s.x), r.i.y) * magFade;
+        let emArc = rawEm * 0.48 * wispMod * threadCol;
+        var scat = vec3<f32>(0.0);
+        if (s.x > 0.025 && fireMix < 0.95) {
+          let auraW = smoothstep(mix(0.02, 0.18, isMageling), mix(0.45, 0.68, isMageling), s.x) * (0.35 + 0.85 * smoothstep(-0.25, 0.30, n.y));
+          scat = unitCol * auraW * mix(0.95, 0.22, isMageling) * (1.0 - fireMix);
+        }
+        light = emArc * (1.0 - fireMix) + scat;
+      }
+      if (fireMix > 0.0) {
+        light += emissionFire(s,tCarved,flDetail) * (1.75*pyScale*fireMix);
       }
       let att = exp(-sigma * ds); let seg = (1.0 - att) / max(sigma, 1e-5);
-      col += tr * (em + scat) * seg;
+      col += tr * light * seg;
       reactive = max(reactive, tr * smoothstep(0.12, 0.45, s.x));
       fireCov += fireMix * (1.0 - att) * tr;
+      smoke += fireMix * sootDens * seg * tr;
       tr *= att;
-      heat += (s.x + s.y * 0.45) * ds;
+      heat += (s.x + s.y*.45)*ds*mix(1.0,pyScale,fireMix);
     }
     t += ds;
   }
@@ -2684,11 +2886,8 @@ struct FOut { @location(0) col: vec4<f32>, @location(1) heat: vec4<f32> };
   if (cc.extraCounts.z > 0.5) {
     col += evalMarenVFX(ro, rd, enter, hit.y);
   }
-  if (cc.extraCounts.w > 0.5) {
-    col += evalPyroVFX(ro, rd, enter, hit.y);
-  }
   o.col = vec4<f32>(col, tr);
-  o.heat = vec4<f32>(heat, reactive, clamp(fireCov * 1.45, 0.0, 0.96), 0.0);
+  o.heat = vec4<f32>(heat, reactive, clamp(fireCov * 1.45, 0.0, 0.96), min(.31,smoke));
   return o;
 }`;
 
@@ -2735,14 +2934,19 @@ fn projSim(pw: vec3<f32>) -> vec3<f32> {
   let palId = floor(max(q.pos.w, 0.0) / 4.0);
   let magT = max(q.pos.w, 0.0) - palId * 4.0;
   let vRow = clamp((palId + 0.5) * 0.25, 0.125, 0.875);
-  let sizePx = r.d.y * select(0.88, 0.92, palId > 2.5);
-  let stretch = min(speed * select(0.45, 0.36, palId > 2.5), select(3.6, 5.2, palId > 2.5));
+  let variation = fract(f32(ii)*.618033989);
+  let sizePx = r.d.y * select(.88, mix(1.18,2.84,variation*variation), palId > 2.5);
+  let stretch = min(speed * select(.45,.27,palId>2.5),select(3.6,8.2,palId>2.5));
   let offPx = cn.x * axis * (sizePx + stretch) + cn.y * vec2<f32>(-axis.y, axis.x) * sizePx;
   o.pos = vec4<f32>(pr.xy + offPx * 2.0 * r.res.zw, 0.0, 1.0);
   o.uv = cn;
   let bb = sampleLutRow(magT, vRow);
   let fadeLife = smoothstep(0.0, 0.08, q.vel.w);
-  o.col = bb.rgb * bb.a * r.d.z * select(2.4, 3.6, palId > 2.5) * fadeLife;
+  o.col = bb.rgb * bb.a * r.d.z * 2.4 * fadeLife;
+  if (palId > 2.5) {
+    let fire = mix(vec3<f32>(1,.054,.002),vec3<f32>(1,.67,.036),smoothstep(.72,1.41,magT));
+    o.col = fire * (.13 + bb.a*2.34) * (.42 + 1.08*variation) * r.d.z * fadeLife;
+  }
   return o;
 }
 @fragment fn fsMain(i: EOut) -> @location(0) vec4<f32> {
@@ -2786,11 +2990,14 @@ const SH_FINAL = RENDER_COMMON + /* wgsl */`
 @group(1) @binding(3) var heatTex: texture_2d<f32>;
 @group(1) @binding(4) var bgTex: texture_2d<f32>;
 fn hotFilmic(x: vec3<f32>) -> vec3<f32> {
-  // Exact Fireball Lab tonemapper (webgpu_firelab_engine.js): silky luminous blackbody fire!
-  let l = dot(x, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let mapped = x / (vec3<f32>(1.0) + x * 0.52);
-  let satBoost = mix(vec3<f32>(dot(mapped, vec3<f32>(0.299, 0.587, 0.114))), mapped, 1.24);
-  return clamp(mix(mapped, satBoost, smoothstep(0.05, 0.65, l) * (1.0 - smoothstep(1.8, 5.5, l))), vec3<f32>(0.0), vec3<f32>(1.0));
+  // Let the red shoulder saturate first, then green. Limit blue on the
+  // hottest rays so overlapping impacts keep a yellow heart.
+  let hot = max(vec3<f32>(0),x);
+  let red = 1.0-exp(-hot.r*1.86);
+  let gold = smoothstep(.093,.66,hot.g/max(.0001,hot.r));
+  let green = min(red*mix(.39,.95,gold),1.0-exp(-hot.g*1.67-.075*max(hot.r-.23,0.)));
+  let blue = .139*(1.0-exp(-hot.b*2.8)) + .034*smoothstep(.76,1.0,green);
+  return vec3<f32>(red,green,blue);
 }
 fn fromSrgb(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
 fn toSrgb(c: vec3<f32>) -> vec3<f32> {
@@ -2812,7 +3019,9 @@ fn toSrgb(c: vec3<f32>) -> vec3<f32> {
   let waveY = cos(uv.x * 110.0 - tSh * 0.85 + sin(uv.y * 95.0 + tSh * 0.75) * 2.0);
   let plumeEnv = smoothstep(0.015, 0.14, hPlume);
   let shimOff = (hGrad * 30.0 + vec2<f32>(waveX, waveY * 0.65) * plumeEnv * 2.2) * r.a.w * px;
-  let fireCover = clamp(textureSampleLevel(heatTex, linSamp, uv, 0.0).z, 0.0, 0.96);
+  let fireSample = textureSampleLevel(heatTex,linSamp,uv,0.0);
+  let fireCover = clamp(fireSample.z,0.0,.96);
+  let smoke = fireSample.w;
   let rawA = hSample.rgb * r.a.x + bl;
   let lA = dot(rawA, vec3<f32>(0.2126, 0.7152, 0.0722));
   let mappedA = rawA / (vec3<f32>(1.0) + rawA * 0.44);
@@ -2820,18 +3029,36 @@ fn toSrgb(c: vec3<f32>) -> vec3<f32> {
   let arcSrgb = toSrgb(mix(satA, mappedA, smoothstep(1.6, 4.5, lA)));
   let arcMax = max(arcSrgb.r, max(arcSrgb.g, arcSrgb.b));
   let arcA = clamp(arcMax * 0.24, 0.0, 0.72);
-  let fireSrgb = toSrgb(hotFilmic(rawA * 1.24));
+  var flame = rawA;
+  if (fireCover > .01) {
+    let dx = vec2<f32>(r.res.z*1.55,0);
+    let dy = vec2<f32>(0,r.res.w*1.55);
+    let mid = hSample.rgb;
+    let local = .25*(textureSampleLevel(hdr,linSamp,uv+dx,0.0).rgb
+      + textureSampleLevel(hdr,linSamp,uv-dx,0.0).rgb
+      + textureSampleLevel(hdr,linSamp,uv+dy,0.0).rgb
+      + textureSampleLevel(hdr,linSamp,uv-dy,0.0).rgb);
+    let k = (mid.r-local.r) / (.14 + mid.r + local.r);
+    let contrast = clamp(1.0+k*.51,.82,1.26);
+    flame = mid * (r.a.x*contrast) + bl;
+  }
+  var film = hotFilmic(flame * 1.14);
+  let thick = smoothstep(.055,.58,fireCover);
+  film.g *= .86+.14*thick;
+  let fireSrgb = toSrgb(film);
   let fMax = max(fireSrgb.r, max(fireSrgb.g, fireSrgb.b));
-  let fireMixF = smoothstep(0.002, 0.032, fireCover);
-  // Exact Fireball Lab brightness-driven bgSrgb * (1 - cover) + fireSrgb composite!
-  let cover = clamp(smoothstep(0.03, 0.50, fMax) * clamp(fMax * 0.96, 0.0, 0.90), 0.0, 0.90);
-  let fireActiveA = smoothstep(0.02, 0.12, fMax * 1.25);
+  let fireMixF = smoothstep(.001,.025,fireCover);
+  let cover = smoothstep(.07,.91,fMax)*min(.968,.38*fireCover+fMax*.79);
+  let fireActiveA = max(smoothstep(.02,.12,fMax*1.25),smoothstep(.004,.09,smoke));
   if (max(arcMax, max(fMax, fireActiveA)) < 0.003 && fireCover < 0.005) { return vec4<f32>(0.0); }
-  var fireOut = vec4<f32>(min(fireSrgb, vec3<f32>(fireActiveA)), fireActiveA);
+  let carbon = vec3<f32>(.145,.108,.09);
+  let haze = smoke*(1.0-cover);
+  var fireOut = vec4<f32>(fireSrgb + carbon*haze,cover+haze);
   if (r.h.x > 0.5 && fireMixF > 0.001) {
-    let uvRef = clamp(uv + shimOff * cover, vec2<f32>(0.001), vec2<f32>(0.999));
+    let refraction = shimOff * (1.0 - smoothstep(.45,.97,cover)) * 2.2;
+    let uvRef = clamp(uv + refraction,vec2<f32>(.001),vec2<f32>(.999));
     let bgSrgb = textureSampleLevel(bgTex, linSamp, uvRef, 0.0).rgb;
-    let compSrgb = clamp(bgSrgb * (1.0 - cover) + fireSrgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let compSrgb = fireSrgb + mix(bgSrgb,carbon,smoke)*(1.0-cover)*(1.0-fireSrgb*.82);
     fireOut = vec4<f32>(compSrgb * fireActiveA, fireActiveA);
   }
   let arcOut = vec4<f32>(arcSrgb, arcA);
@@ -2856,7 +3083,7 @@ const EMBER_COUNT = 4096;
 const KEY_DIR = [-0.54, 0.73, -0.42];
 const pData = new Float32Array(80);
 const rData = new Float32Array(88);
-const ccData = new Float32Array(1120); // 280 vec4 = 4480 bytes (All 4 Conclave units + directional impact fan!)
+const ccData = new Float32Array(1200); // 300 vec4, CcScene
 
 let device = null, ctx = null, format = null, sampler = null, lutTex = null, gpuName = 'WebGPU';
 let pBuf = null, rBuf = null, ccBuf = null, g0Sim = null, g0Render = null, g0SimLayout = null, g0RenderLayout = null;
@@ -2865,7 +3092,7 @@ let frame = 0, simTime = 0, simAcc = 0, histFrames = 0, lightingKey = '', paused
 let ready = false, booting = false, failed = false, initError = null, canvasEl = null;
 let userEnabled = true;
 try {
-  if (/[?&]conclaveWgpu=0/.test(location.search) || /[?&]wgpu=0/.test(location.search)) userEnabled = false;
+  if (/[?&]conclaveWgpu=0\b/.test(location.search) || /[?&]wgpu=0\b/.test(location.search)) userEnabled = false;
   if (typeof MAP_LITE !== 'undefined' && MAP_LITE) userEnabled = false;
 } catch (e) {}
 if (!navigator.gpu) userEnabled = false;
@@ -2884,7 +3111,7 @@ function setPerfTier(tier, rebuild = true) {
   const cfg = PERF_PRESETS[tier] || PERF_PRESETS.balanced;
   perfTier = tier in PERF_PRESETS ? tier : 'balanced';
   gridDims = cfg.dims.slice(); pressureIters = cfg.iters; renderScale = cfg.scale; maxDpr = cfg.dpr; stepCells = cfg.step; useTricubic = cfg.tricubic;
-  if (rebuild && device) { buildSim(); resize(); histFrames = 0; }
+  if (rebuild && ready && device) { buildSim(); resize(); histFrames = 0; }
   return cfg;
 }
 
@@ -2912,7 +3139,9 @@ function setCenter(cx, cz, scale) {
 function tex3(size, fmt) { return device.createTexture({ size, dimension: '3d', format: fmt, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); }
 function bg(pl, resources) { return device.createBindGroup({ layout: pl.l1, entries: resources.map((res, i) => ({ binding: i, resource: res instanceof GPUBuffer ? { buffer: res } : res.createView() })) }); }
 
-function buildPipelines() {
+async function buildPipelines() {
+  // Finish shader compilation during loading. Avoid making the first
+  // draw of a spell wait for the solver and all render passes at once.
   const C = GPUShaderStage.COMPUTE, VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
   const L = (k, v) => {
     const m = { tex3:{texture:{sampleType:'float',viewDimension:'3d'}}, tex3u:{texture:{sampleType:'unfilterable-float',viewDimension:'3d'}}, tex2:{texture:{sampleType:'float',viewDimension:'2d'}},
@@ -2928,14 +3157,16 @@ function buildPipelines() {
   };
   const cp = (code, name, ks, constants = {}) => {
     const l1 = layout(ks, C);
-    return { l1, pipe: device.createComputePipeline({ label: name, layout: device.createPipelineLayout({ bindGroupLayouts: [g0SimLayout, l1] }), compute: { module: mod(code, name), entryPoint: 'main', constants } }) };
+    return { l1, pipe: device.createComputePipelineAsync({ label: name, layout: device.createPipelineLayout({ bindGroupLayouts: [g0SimLayout, l1] }), compute: { module: mod(code, name), entryPoint: 'main', constants } }) };
   };
   const rp = (code, name, ks, targets, constants = {}, vert = 'vsFull', blend = null) => {
     const l1 = layout(ks, VF); const m = mod(code, name);
-    return { l1, pipe: device.createRenderPipeline({ label: name, layout: device.createPipelineLayout({ bindGroupLayouts: [g0RenderLayout, l1] }),
+    return { l1, pipe: device.createRenderPipelineAsync({ label: name, layout: device.createPipelineLayout({ bindGroupLayouts: [g0RenderLayout, l1] }),
       vertex: { module: m, entryPoint: vert }, fragment: { module: m, entryPoint: 'fsMain', constants, targets: targets.map(f => blend ? { format: f, blend } : { format: f }) }, primitive: { topology: 'triangle-list' } }) };
   };
-  pipes = {
+  const pending = {
+    regrid: cp(SH_REGRID, 'regrid', ['tex3','tex3','st16','st16','st32','buf']),
+    regridFlow: cp(SH_REGRID_FLOW, 'regridFlow', ['tex3','tex3','st16','st16']),
     advFwd: cp(SH_ADVECT_FWD, 'advFwd', ['tex3','tex3','st16','st16']),
     advBwd: cp(SH_ADVECT_BWD, 'advBwd', ['tex3','tex3','tex3','tex3','st16','st16']),
     curl: cp(SH_CURL, 'curl', ['tex3','st16']),
@@ -2954,7 +3185,7 @@ function buildPipelines() {
     blurZ: cp(SH_BLUR, 'blurZ', ['tex3','st16'], { AXIS: 2 }),
     lights: cp(SH_LIGHTS, 'lights', ['tex3','buf']),
     embers: cp(SH_EMBERS, 'embers', ['tex3','tex3','buf']),
-    volume: rp(SH_VOLUME, 'volume', ['tex3','tex3','tex3','tex3','tex3'], ['rgba16float','rgba16float']),
+    volume: rp(SH_VOLUME, 'volume', ['tex3','tex3','tex3','tex3','tex3','tex3'], ['rgba16float','rgba16float']),
     compose: rp(SH_COMPOSE, 'compose', ['tex2','tex2','tex2'], ['rgba16float','rgba16float']),
     embersDraw: rp(SH_EMBERS_DRAW, 'embersDraw', ['bufr','tex3'], ['rgba16float'], {}, 'vsMain', { color:{srcFactor:'one',dstFactor:'one',operation:'add'}, alpha:{srcFactor:'zero',dstFactor:'one',operation:'add'} }),
     bloomDown: rp(SH_BLOOM_DOWN, 'bloomDown', ['tex2'], ['rgba16float'], { SCALE: 4, PREFILTER: true }),
@@ -2963,6 +3194,8 @@ function buildPipelines() {
     blurV: rp(SH_BLUR2D, 'blurV', ['tex2'], ['rgba16float'], { AXIS: 1 }),
     final: rp(SH_FINAL, 'final', ['tex2','tex2','tex2','tex2','tex2'], [format]),
   };
+  await Promise.all(Object.values(pending).map(async entry => { entry.pipe = await entry.pipe; }));
+  pipes = pending;
 }
 
 function buildSim() {
@@ -2982,6 +3215,8 @@ function buildSim() {
   s.thermals = device.createBuffer({ size: 8 * 48, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   s.parts = device.createBuffer({ size: EMBER_COUNT * 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   s.bg = {
+    regrid: bg(pipes.regrid, [s.vel0, s.scl0, s.velT, s.sclT, s.p0, s.parts]),
+    regridFlow: bg(pipes.regridFlow, [s.flowA0, s.flowB0, s.flowA1, s.flowB1]),
     advFwd: bg(pipes.advFwd, [s.vel0, s.scl0, s.velT, s.sclT]),
     advBwd: bg(pipes.advBwd, [s.vel0, s.scl0, s.velT, s.sclT, s.vel1, s.scl1]),
     curl: bg(pipes.curl, [s.vel1, s.curl]), thermals: bg(pipes.thermals, [s.vel1, s.thermals]),
@@ -3031,7 +3266,7 @@ function resize() {
   };
   rt = r; linkBindGroups();
 }
-function linkBindGroups() { if (sim && rt) volumeBG = bg(pipes.volume, [sim.scl0, sim.lv0, sim.shadow, sim.flowA0, sim.flowB0]); }
+function linkBindGroups() { if (sim && rt) volumeBG = bg(pipes.volume, [sim.scl0, sim.lv0, sim.shadow, sim.flowA0, sim.flowB0, sim.vel0]); }
 
 function captureBackground(glCanvas) {
   if (!device || !rt || !glCanvas || glCanvas.width < 16 || glCanvas.height < 16) return;
@@ -3063,9 +3298,13 @@ function ensureOverlayCanvas() {
   return el;
 }
 
+let bootTask;
 async function init(customCanvas) {
   if (ready) return true;
-  if (booting) return false;
+  if (!booting) bootTask = initRenderer(customCanvas);
+  return bootTask;
+}
+async function initRenderer(customCanvas) {
   const el = customCanvas || ensureOverlayCanvas();
   if (!el) return false;
   canvasEl = el;
@@ -3127,7 +3366,7 @@ async function init(customCanvas) {
       { binding: 0, resource: { buffer: rBuf } }, { binding: 1, resource: sampler },
       { binding: 2, resource: lutTex.createView() }, { binding: 3, resource: { buffer: pBuf } }, { binding: 4, resource: { buffer: ccBuf } } ] });
 
-    buildPipelines();
+    await buildPipelines();
     buildSim();
     resize();
     ready = true; booting = false;
@@ -3170,7 +3409,18 @@ const pyClods = [];        // tumbling 3D basalt/earth clods
 const pyRings = [];        // expanding molten shockwave rings
 let livePyBalls3D = [];    // { posW, radW, rot } rendered by PY_METEOR_EXT
 let livePyComets3D = [];   // { posW, fwdW, rot } rendered by PY_METEOR_EXT + PY_TAIL_EXT
-let pySpinT = 0;
+let pySpinT = 0, pyFrame = null, pyFrameDt = 0, pyLastTime = null;
+// Motion of attached effects belongs to the game clock. The fluid solver can
+// step at a different rate, including in the forced-frame capture driver.
+function pyTime() { return typeof G !== 'undefined' && G && Number.isFinite(G.time) ? G.time : simTime; }
+function pyHeight(p) {
+  const c = p && p.lob && p.lob.tg;
+  if (c && typeof creepH === 'function' && typeof creepBaseY === 'function') {
+    const h = creepBaseY(c) + creepH(c) * .5;
+    if (Number.isFinite(h)) return Math.max(.2, h);
+  }
+  return .42;
+}
 
 function smoothstepJS(a, b, x) { const t = Math.max(0, Math.min(1, (x - a) / Math.max(1e-5, b - a))); return t * t * (3 - 2 * t); }
 
@@ -3179,14 +3429,94 @@ function smoothstepJS(a, b, x) { const t = Math.max(0, Math.min(1, (x - a) / Mat
    - PY_CRATER_EXT: 14-step hardware depth-tested Parallax Occlusion Crater w/ magma cracks
    - PY_DIRT_EXT:   48 sunlit tumbling 3D basalt/earth clods bouncing around crater rim
    - PY_METEOR_EXT: 320-tri craggy 3D volcanic comet boulder + molten Fireball orb cores
-   - PY_TAIL_EXT:   Crossed-ribbon high-altitude comet fire trail + molten shockwave rings
+   - PY_TAIL_EXT:   High-altitude volumetric comet wake + molten shockwave rings
    ============================================================================ */
+// Start linking the four supporting WebGL materials when the rig arrives.
+// On drivers with parallel compilation, no status queries (and no waits)
+// are needed until the material is actually drawn.
+let pyWarmGL = null;
+function warmPyro() {
+  const gl = typeof RD !== 'undefined' && RD && RD.vfx && RD.vfx.gl;
+  if (!gl || gl === pyWarmGL) return;
+  pyWarmGL = gl;
+  if (!gl.getExtension('KHR_parallel_shader_compile')) return;
+  for (const fx of [PY_METEOR_EXT, PY_TAIL_EXT, PY_CRATER_EXT, PY_DIRT_EXT])
+    if (!fx.P && !fx.linking) fx.build(true);
+}
+function beginPyProgram(gl, vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, text] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, text);
+    gl.compileShader(sh);
+    gl.attachShader(p, sh);
+    gl.deleteShader(sh);
+  }
+  gl.linkProgram(p);
+  return p;
+}
+function finishPyProgram(fx, X, vs, fs) {
+  const gl = X.gl, p = fx.linking;
+  fx.linking = null;
+  if (!p || !gl.isProgram(p)) return X.prog(vs,fs);
+  if (!gl.getProgramParameter(p,gl.LINK_STATUS)) {
+    gl.deleteProgram(p);
+    return X.prog(vs,fs);
+  }
+  const u = {}, n = gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(p,i);
+    u[info.name] = gl.getUniformLocation(p,info.name);
+  }
+  return { p, u };
+}
+
+
 const PY_CRATER_MAX = 8, PY_CRATER_F = 13;
 const _pyCV = new Float32Array(PY_CRATER_MAX * 4 * PY_CRATER_F);
 const _pyCI = new Uint16Array(PY_CRATER_MAX * 6);
+// The pit's relief stays put while its cracks cool. Cache one seamless
+// 64 KiB material for all impacts instead of expanding octave and Voronoi
+// loops at every parallax, normal and shadow tap in the fragment shader.
+function pyroSoil() {
+  const n = 128, pixels = new Uint8ClampedArray(n * n * 4);
+  let seed = 0x19d3;
+  const noise = new Float32Array(64 * 64);
+  for (let i = 0; i < noise.length; i++)
+    noise[i] = ((seed = (Math.imul(1664525,seed) + 1013904223) >>> 0) >>> 8) / 16777216;
+  function octave(u, v, size) {
+    const mask = size - 1;
+    const x = u * size, y = v * size, i = Math.floor(x), j = Math.floor(y);
+    const tx = x - i, ty = y - j;
+    const f = tx * tx * (3 - 2 * tx), g = ty * ty * (3 - 2 * ty);
+    const a = i & mask, b = (i + 1) & mask, c = (j & mask) * 64, d = ((j + 1) & mask) * 64;
+    return (noise[a+c]*(1-f) + noise[b+c]*f)*(1-g) + (noise[a+d]*(1-f) + noise[b+d]*f)*g;
+  }
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const u = (i + .5) / n, v = (j + .5) / n;
+    const fine = .62*octave(u,v,32) + .38*octave(u,v,64);
+    const coal = .49*octave(u,v,4) + .28*octave(u,v,8) + .16*octave(u,v,16) + .07*fine;
+    const x = u*8 + .81*(coal-.5) + .14*(fine-.5);
+    const y = v*8 + .54*(octave(u+.37,v,8)-.5) + .19*(octave(u,v+.31,16)-.5);
+    const ix = Math.floor(x), iy = Math.floor(y);
+    let near = 4, next = 4;
+    for (let b = iy-1; b <= iy+1; b++) for (let a = ix-1; a <= ix+1; a++) {
+      const k = (b & 7)*8 + (a & 7);
+      const dx = a+.13+.74*noise[k+512]-x, dy = b+.13+.74*noise[k+768]-y;
+      const d = dx*dx + dy*dy;
+      if (d < near) { next = near; near = d; } else if (d < next) next = d;
+    }
+    const p = (j*n+i)*4;
+    pixels[p] = coal*255; pixels[p+1] = fine*255;
+    pixels[p+2] = Math.sqrt(near)*255; pixels[p+3] = (Math.sqrt(next)-Math.sqrt(near))*255;
+  }
+  return pixels;
+}
+
+
 const PY_CRATER_EXT = {
   n: 0, P: null, vao: null, vb: null, ib: null,
-  build() {
+  build(prepare = false) {
     const X = RD.vfx, gl = X.gl;
     const bendSrc = typeof BEND_GLSL !== 'undefined' ? BEND_GLSL : 'vec3 bendW(vec3 p){return p;}';
     const vs = '#version 300 es\nlayout(location=0) in vec3 aPos;\nlayout(location=1) in vec2 aUV;\nlayout(location=2) in vec4 aP;\nlayout(location=3) in vec4 aR;\nuniform mat4 uVP, uLVP;\nout vec3 vW; out vec2 vUV; out vec4 vP; out vec4 vR; out vec4 vL;\n' + bendSrc + '\nvoid main(){vW=aPos;vUV=aUV;vP=aP;vR=aR;vL=uLVP*vec4(aPos,1.0);gl_Position=uVP*vec4(bendW(aPos),1.0);}';
@@ -3199,27 +3529,27 @@ uniform highp sampler2DShadow uShadow;
 uniform float uShadowOn, uTexel, uBloom;
 uniform vec4 uShK;
 out vec4 o;
-float h21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
-float vno(vec2 p){vec2 i=floor(p),f=fract(p),u=f*f*(3.0-2.0*f);return mix(mix(h21(i),h21(i+vec2(1.0,0.0)),u.x),mix(h21(i+vec2(0.0,1.0)),h21(i+vec2(1.0,1.0)),u.x),u.y);}
-float fbm(vec2 p){float v=0.0,a=0.5;mat2 m=mat2(0.80,0.60,-0.60,0.80);for(int i=0;i<4;i++){v+=a*vno(p);p=m*p*2.05;a*=0.5;}return v;}
-vec2 vor(vec2 x){vec2 n=floor(x),f=fract(x);float d1=8.0,d2=8.0;for(int j=-1;j<=1;j++){for(int i=-1;i<=1;i++){vec2 g=vec2(float(i),float(j));vec2 o_=vec2(h21(n+g),h21(n+g+vec2(17.3,31.7)));vec2 r_=g+(0.15+0.70*o_)-f;float d=dot(r_,r_);if(d<d1){d2=d1;d1=d;}else if(d<d2){d2=d;}}}return vec2(sqrt(d1),sqrt(d2)-sqrt(d1));}
+uniform highp sampler2D uSoil;
+uniform int uSteps;
 float sceneShade(){if(uShadowOn<0.5)return 1.0;vec3 p=vL.xyz/vL.w*0.5+0.5;if(p.x<0.0||p.x>1.0||p.y<0.0||p.y>1.0||p.z>1.0)return 1.0;float t=uTexel*max(uShK.y,1.0),b=uShK.z,s=0.0;s+=texture(uShadow,vec3(p.xy+vec2(-t,-t),p.z-b));s+=texture(uShadow,vec3(p.xy+vec2(t,-t),p.z-b));s+=texture(uShadow,vec3(p.xy+vec2(-t,t),p.z-b));s+=texture(uShadow,vec3(p.xy+vec2(t,t),p.z-b));return mix(uShK.x,1.0,s*0.25);}
-float craterH(vec2 p, float sd, float depthK) {
-  vec2 sp = p + vec2(sd * 1.73, -sd * 2.19);
-  float ang = atan(p.y, p.x); float rRaw = length(p);
-  float angWarp = (fbm(vec2(cos(ang) * 2.2 + sd, sin(ang) * 2.2 - sd)) - 0.5) * 0.24 + (vno(vec2(ang * 5.0 + sd * 3.1, rRaw * 3.0)) - 0.5) * 0.09;
-  float r = rRaw + angWarp;
-  float nMed = fbm(sp * 5.4); float nFine = vno(sp * 16.5);
-  vec2 wOff = vec2(fbm(sp * 7.2) - 0.5, fbm(sp * 7.2 + vec2(19.3, 7.1)) - 0.5) * 0.92;
-  vec2 vr = vor(sp * 5.0 + wOff);
-  float clods = smoothstep(0.45, 0.08, vr.x) * 0.052;
-  float cracks = (1.0 - smoothstep(0.010, 0.075, vr.y)) * smoothstep(0.80, 0.22, r);
-  float berm = exp(-pow((r - 0.58) / 0.145, 2.0)) * 0.155 * (0.65 + 0.72 * nMed);
-  float uBowl = clamp(1.0 - r / 0.56, 0.0, 1.0);
-  float pit = -0.48 * depthK * pow(uBowl, 0.64) * (0.82 + 0.34 * nMed);
-  float ejecta = exp(-pow((r - 0.76) / 0.18, 2.0)) * 0.044 * pow(nMed, 1.4) * (0.5 + 0.5 * sin(ang * 9.0 + nMed * 6.0));
-  return berm + pit + ejecta + clods * smoothstep(0.95, 0.35, r) + (nFine - 0.5) * 0.025 - cracks * 0.060;
+vec4 strata(vec2 p, float sd) {
+  return textureLod(uSoil, p*.61 + fract(vec2(.317,.487)*sd), 0.);
 }
+float pitRadius(vec2 p, vec4 bed) {
+  return length(p) + dot(bed.rg-.5, vec2(.31,.058));
+}
+float craterH(vec2 p, float sd, float depthK) {
+  vec4 bed = strata(p,sd);
+  float r = pitRadius(p,bed);
+  float rim = (r-.58) * 6.88;
+  float berm = exp(-rim*rim)*(.097+.116*bed.r);
+  float slope = pow(clamp(1.-r/.56,0.,1.),.69);
+  float bowl = -.46*depthK*slope*(.82+.32*bed.r);
+  float clods = (1.-smoothstep(.08,.45,bed.b))*.055;
+  float cracks = (1.-smoothstep(.012,.106,bed.a))*.055;
+  return berm + bowl + (clods-cracks)*(1.-smoothstep(.35,.95,r)) + (bed.g-.5)*.041;
+}
+
 void main() {
   float sd = vP.x, heat = vP.z, alpha = vP.w;
   float radW = vR.x, depthK = vR.y, tm = vR.z;
@@ -3227,7 +3557,7 @@ void main() {
   vec3 V = normalize(uCam - vW);
   float vy = max(V.y, 0.32);
   vec2 pDir = -(V.xz / vy) * (0.50 / max(radW, 0.42));
-  const int STEPS = 14;
+  int STEPS = uSteps;
   float hTop = 0.22, hBot = -0.62 * depthK, dh = (hTop - hBot) / float(STEPS);
   float curL = hTop; vec2 curP = vUV - pDir * hTop, prevP = curP; float prevL = curL;
   for (int i = 0; i < STEPS; i++) {
@@ -3243,17 +3573,17 @@ void main() {
     prevP = curP; prevL = curL;
   }
   float hHit = craterH(curP, sd, depthK);
-  vec2 sp = curP + vec2(sd * 1.73, -sd * 2.19);
-  float ang = atan(curP.y, curP.x);
-  float nLrg = fbm(sp * 3.6), nMed = fbm(sp * 8.5), nGrn = vno(sp * 24.0);
-  vec2 wOff = vec2(fbm(sp * 7.2) - 0.5, fbm(sp * 7.2 + vec2(19.3, 7.1)) - 0.5) * 0.92;
-  vec2 vr = vor(sp * 5.0 + wOff), vr2 = vor(sp * 10.5 - wOff * 1.3 + vec2(4.7, 9.2));
-  float rWarp = length(curP) + (fbm(vec2(cos(ang) * 2.2 + sd, sin(ang) * 2.2 - sd)) - 0.5) * 0.24;
+  vec4 bed = strata(curP,sd);
+  vec4 grain = strata(curP*2.23 + bed.rg*.047,sd+4.23);
+  vec2 vr = bed.ba, vr2 = grain.ba;
+  float nLrg = bed.r, nMed = grain.r, nGrn = grain.g;
+  float rWarp = pitRadius(curP,bed);
   float rOuter = length(vUV);
-  float raySplatter = fbm(vec2(ang * 3.5 + sd * 2.1, length(curP) * 2.4));
-  float clodScatter = smoothstep(0.32, 0.14, vr.x) * smoothstep(0.98, 0.70, rOuter);
+  vec2 radial = curP / max(.001,length(curP));
+  float raySplatter = strata(radial*2.3+curP*.38,sd).r;
+  float clodScatter = (1.-smoothstep(.14,.32,vr.x))*(1.-smoothstep(.7,.98,rOuter));
   float edgeMask = 1.0 - smoothstep(0.66, 0.94 + (raySplatter - 0.5) * 0.22, rWarp);
-  float mask = clamp(max(edgeMask, clodScatter * 0.78), 0.0, 1.0) * smoothstep(1.0, 0.90, rOuter);
+  float mask = clamp(max(edgeMask, clodScatter * 0.78), 0.0, 1.0) * (1.-smoothstep(.90,1.,rOuter));
   if (mask < 0.01) discard;
   float eps = 0.018;
   vec3 N = normalize(vec3((craterH(curP-vec2(eps,0.0),sd,depthK)-craterH(curP+vec2(eps,0.0),sd,depthK))*1.38, 2.0*eps, (craterH(curP-vec2(0.0,eps),sd,depthK)-craterH(curP+vec2(0.0,eps),sd,depthK))*1.38));
@@ -3268,18 +3598,18 @@ void main() {
   vec3 cTopSoil = mix(vec3(0.22, 0.16, 0.10), vec3(0.30, 0.23, 0.14), nLrg);
   vec3 cSubClay = mix(vec3(0.36, 0.22, 0.12), vec3(0.47, 0.31, 0.18), nMed);
   vec3 cStone   = mix(vec3(0.28, 0.26, 0.24), vec3(0.45, 0.42, 0.38), nGrn);
-  vec3 cChar    = vec3(0.065, 0.050, 0.042);
+  vec3 cChar    = vec3(.085,.061,.052);
   float wallSlope = smoothstep(0.18, 0.62, 1.0 - N.y);
-  float stoneMask = smoothstep(0.24, 0.10, vr.x) * smoothstep(0.45, 0.75, nGrn);
+  float stoneMask = (1.-smoothstep(.10,.24,vr.x)) * smoothstep(0.45, 0.75, nGrn);
   vec3 albedo = mix(cTopSoil, cSubClay, clamp(wallSlope * 0.85 + smoothstep(0.02, 0.12, hHit) * 0.55, 0.0, 1.0));
   albedo = mix(albedo, cStone, stoneMask * 0.65);
-  albedo = mix(albedo, cChar, clamp(smoothstep(0.76, 0.16, rWarp) * (0.62 + 0.38 * pitDepthN) * (0.72 + 0.28 * nMed), 0.0, 0.94));
+  albedo = mix(albedo, cChar, clamp((1.-smoothstep(.16,.76,rWarp)) * (0.62 + 0.38 * pitDepthN) * (0.72 + 0.28 * nMed), 0.0, 0.94));
   albedo *= 0.82 + 0.36 * nGrn;
   vec3 lit = albedo * (mix(uGnd * 0.85, uSky * 0.95, N.y * 0.5 + 0.5) + uSunCol * ndl * mix(0.12, 1.15, sh)) * ao;
-  float crackLine = clamp((1.0 - smoothstep(0.008, 0.062, vr.y)) * smoothstep(0.26, 0.72, nMed) + (1.0 - smoothstep(0.010, 0.054, vr2.y)) * 0.48 * smoothstep(0.42, 0.84, nLrg), 0.0, 1.0);
+  float crackLine = clamp((1.0 - smoothstep(.024,.119,vr.y)) * smoothstep(0.26, 0.72, nMed) + (1.0 - smoothstep(.013,.076,vr2.y)) * 0.48 * smoothstep(0.42, 0.84, nLrg), 0.0, 1.0);
   float pulse = 0.84 + 0.16 * sin(tm * 4.8 + sd * 3.0 + nLrg * 5.0);
-  float pitHot = smoothstep(0.76, 0.14, rWarp) * heat * pulse;
-  float emb = clamp(crackLine * 1.25 + smoothstep(0.56, 0.90, pitDepthN) * (0.45 + 0.55 * nMed), 0.0, 1.0) * pitHot;
+  float pitHot = (1.-smoothstep(.14,.76,rWarp)) * heat * pulse;
+  float emb = clamp(crackLine * 1.65 + smoothstep(0.56, 0.90, pitDepthN) * (0.29 + 0.61 * nMed), 0.0, 1.0) * pitHot;
   vec3 embCol = mix(vec3(1.15, 0.14, 0.01), vec3(2.45, 1.05, 0.14), smoothstep(0.22, 0.82, emb));
   vec3 em = embCol * emb * 1.75;
   if (uBloom > 0.5) { vec3 bOut = em * 0.52 * mask * alpha; if (max(bOut.r, max(bOut.g, bOut.b)) < 0.01) discard; o = vec4(bOut, 0.0); return; }
@@ -3288,7 +3618,15 @@ void main() {
   float aOut = mask * alpha;
   o = vec4(col * aOut, aOut);
 }`;
-    this.P = X.prog(vs, fs);
+    if (prepare) { this.linking = beginPyProgram(gl,vs,fs); return; }
+    this.P = finishPyProgram(this,X,vs,fs);
+    this.bed = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.bed);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,128,128,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(pyroSoil().buffer));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.activeTexture(gl.TEXTURE0);
     this.vao = gl.createVertexArray(); this.vb = gl.createBuffer(); this.ib = gl.createBuffer();
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vb); gl.bufferData(gl.ARRAY_BUFFER, _pyCV.byteLength, gl.DYNAMIC_DRAW);
@@ -3305,7 +3643,7 @@ void main() {
     const X = RD.vfx, gl = X.gl, R = X.R;
     if (!this.P) this.build();
     let o = 0, q = 0;
-    const tm = simTime;
+    const tm = pyTime();
     for (let i = 0; i < pyCraters.length && q < PY_CRATER_MAX; i++) {
       const c = pyCraters[i];
       const a = Math.min(1, c.age / 0.05) * Math.min(1, Math.max(0, (c.dur - c.age) / 1.2));
@@ -3328,6 +3666,11 @@ void main() {
     const u = this.P.u; gl.useProgram(this.P.p);
     if (typeof R.litUniforms === 'function') R.litUniforms(u); else { gl.uniformMatrix4fv(u.uVP, false, R.vp); if (u.uShadowOn) gl.uniform1f(u.uShadowOn, 0); }
     if (u.uBend) gl.uniform3fv(u.uBend, R.bend);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.bed);
+    gl.uniform1i(u.uSoil, 1);
+    gl.uniform1i(u.uSteps, perfTier === 'fast' ? 8 : 14);
+    gl.activeTexture(gl.TEXTURE0);
     if (u.uShK) gl.uniform4fv(u.uShK, R.shK || [0.3, 1.2, 0.0016, 0]);
     if (u.uBloom) gl.uniform1f(u.uBloom, bloom ? 1 : 0);
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, bloom ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
@@ -3341,7 +3684,7 @@ const PY_DIRT_MAX = 160;
 const _pyDI = new Float32Array(PY_DIRT_MAX * 12);
 const PY_DIRT_EXT = {
   n: 0, P: null, vao: null, vbo: null, inst: null, triCount: 0,
-  build() {
+  build(prepare = false) {
     const X = RD.vfx, gl = X.gl;
     const bendSrc = typeof BEND_GLSL !== 'undefined' ? BEND_GLSL : 'vec3 bendW(vec3 p){return p;}';
     const vs = '#version 300 es\nlayout(location=0) in vec3 aPos;\nlayout(location=1) in vec3 aNor;\nlayout(location=2) in vec4 iPosS;\nlayout(location=3) in vec4 iRotS;\nlayout(location=4) in vec4 iColA;\nuniform mat4 uVP;\nout vec3 vNor; out vec3 vCol; out float vA; out float vEm;\n' + bendSrc + '\nmat3 rotXYZ(vec3 e){float cx=cos(e.x),sx=sin(e.x),cy=cos(e.y),sy=sin(e.y),cz=cos(e.z),sz=sin(e.z);return mat3(cy*cz,sx*sy*cz-cx*sz,cx*sy*cz+sx*sz,cy*sz,sx*sy*sz+cx*cz,cx*sy*sz-sx*cz,-sy,sx*cy,cx*cy);}\nvoid main(){mat3 R_=rotXYZ(iRotS.xyz);vec3 loc=vec3(aPos.x*iRotS.w,aPos.y*iPosS.w,aPos.z*iRotS.w);vNor=normalize(R_*aNor);vCol=iColA.rgb;vA=abs(iColA.a);vEm=iColA.a<0.0?1.0:0.0;gl_Position=uVP*vec4(bendW(iPosS.xyz+R_*loc),1.0);}';
@@ -3363,7 +3706,8 @@ void main() {
   lit = pow(max(lit, vec3(0.0)), vec3(0.88));
   o = vec4(lit * vA, vA);
 }`;
-    this.P = X.prog(vs, fs);
+    if (prepare) { this.linking = beginPyProgram(gl,vs,fs); return; }
+    this.P = finishPyProgram(this,X,vs,fs);
     const rawV = [[0,1.05,0],[0.95,0.22,0.35],[0.25,0.18,0.98],[-0.88,0.25,0.42],[-0.78,0.15,-0.65],[0.42,0.20,-0.92],[0.05,-0.95,-0.05]];
     const faces = [[0,1,2],[0,2,3],[0,3,4],[0,4,5],[0,5,1],[6,2,1],[6,3,2],[6,4,3],[6,5,4],[6,1,5]];
     const verts = [];
@@ -3416,7 +3760,7 @@ void main() {
 
 const PY_METEOR_EXT = {
   n: 0, P: null, vao: null, vbo: null, triCount: 0,
-  build() {
+  build(prepare = false) {
     const X = RD.vfx, gl = X.gl;
     const bendSrc = typeof BEND_GLSL !== 'undefined' ? BEND_GLSL : 'vec3 bendW(vec3 p){return p;}';
     const vs = '#version 300 es\nlayout(location=0) in vec3 aPos;\nlayout(location=1) in vec3 aNor;\nlayout(location=2) in vec3 aLoc;\nuniform mat4 uVP;\nuniform vec4 uPosR;\nuniform vec3 uRot;\nout vec3 vNor; out vec3 vLoc; out vec3 vW;\n' + bendSrc + '\nmat3 rotXYZ(vec3 e){float cx=cos(e.x),sx=sin(e.x),cy=cos(e.y),sy=sin(e.y),cz=cos(e.z),sz=sin(e.z);return mat3(cy*cz,sx*sy*cz-cx*sz,cx*sy*cz+sx*sz,cy*sz,sx*sy*sz+cx*cz,cx*sy*sz-sx*cz,-sy,sx*cy,cx*cy);}\nvoid main(){mat3 R_=rotXYZ(uRot);vec3 wp=uPosR.xyz+R_*(aPos*uPosR.w);vNor=normalize(R_*aNor);vLoc=aLoc;vW=wp;gl_Position=uVP*vec4(bendW(wp),1.0);}';
@@ -3425,33 +3769,54 @@ precision highp float;
 in vec3 vNor; in vec3 vLoc; in vec3 vW;
 uniform vec3 uCam, uSunDir, uSunCol, uSky, uGnd, uFwd;
 uniform float uMode, uTime, uBloom;
+uniform int uOctaves, uSiteRange;
 out vec4 o;
 float h31(vec3 p){p=fract(p*vec3(0.1031,0.1030,0.0973));p+=dot(p,p.yzx+33.33);return fract((p.x+p.y)*p.z);}
 float vn3(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(mix(h31(i),h31(i+vec3(1,0,0)),f.x),mix(h31(i+vec3(0,1,0)),h31(i+vec3(1,1,0)),f.x),f.y),mix(mix(h31(i+vec3(0,0,1)),h31(i+vec3(1,0,1)),f.x),mix(h31(i+vec3(0,1,1)),h31(i+vec3(1,1,1)),f.x),f.y),f.z);}
-float fbm3(vec3 p){float v=0.0,a=0.5;for(int i=0;i<4;i++){v+=a*vn3(p);p=p*2.04+vec3(1.7,3.2,2.1);a*=0.5;}return v;}
+float fbm3(vec3 p){float v=0.0,a=0.5;for(int i=0;i<uOctaves;i++){v+=a*vn3(p);p=p*2.04+vec3(1.7,3.2,2.1);a*=0.5;}return v;}
 void main() {
   vec3 N = normalize(vNor);
   vec3 V = normalize(uCam - vW);
-  float fres = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+  float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.2);
   if (uMode > 0.5) {
-    float n1 = fbm3(vLoc * 3.8);
-    float n2 = fbm3(vLoc * 8.6 + vec3(4.1, 2.3, 1.9));
-    float ridge1 = 1.0 - abs(vn3(vLoc * 4.2) * 2.0 - 1.0);
-    float ridge2 = 1.0 - abs(vn3(vLoc * 8.8 + vec3(3.1)) * 2.0 - 1.0);
-    float crack = clamp(pow(ridge1, 6.8) * 1.35 + pow(ridge2, 7.5) * 0.55, 0.0, 1.0);
-    float ndl = smoothstep(-0.20, 0.78, dot(N, normalize(uSunDir)));
-    vec3 rockAlb = mix(vec3(0.048, 0.040, 0.038), vec3(0.17, 0.135, 0.12), n1 * 0.65 + n2 * 0.35);
-    vec3 rockLit = rockAlb * (mix(uGnd, uSky * 1.1, N.y * 0.5 + 0.5) * 0.78 + uSunCol * (0.22 + 1.25 * ndl));
-    float leadHeat = smoothstep(0.32, 0.92, dot(N, normalize(uFwd))) * (0.55 + 0.45 * n2);
-    float hotMask = clamp(crack * 1.35 + leadHeat * 0.52 + pow(fres, 1.6) * 0.48, 0.0, 1.2);
-    vec3 magma = mix(vec3(1.15, 0.14, 0.01), vec3(2.95, 1.25, 0.18), smoothstep(0.22, 0.92, hotMask));
-    vec3 em = magma * smoothstep(0.18, 0.88, hotMask) * (0.95 + 0.15 * sin(uTime * 10.0 + n1 * 6.0));
-    if (uBloom > 0.5) { vec3 bOut = em * 0.42; if (max(bOut.r, max(bOut.g, bOut.b)) < 0.02) discard; o = vec4(bOut, 0.0); return; }
-    vec3 col = rockLit * (1.0 - min(0.88, hotMask * 0.75)) + em;
-    col = col / (1.0 + col * 0.28);
+    // Sample the undeformed sphere, so a fissure stays on the same spinning
+    // facet. The gap between the two nearest sites finds the crust edges.
+    float stone = fbm3(vLoc*4.6 + vec3(1.7, 8.3, .4));
+    float grain = fbm3(vLoc*13.6 - vec3(4.3, .8, 1.5));
+    vec3 p = vLoc*2.24 + .39 * vec3(stone, grain, vn3(vLoc*5.3));
+    vec3 cell = floor(p), local = fract(p);
+    vec2 nearest = vec2(10.);
+    // Let the driver retain the loops instead of expanding 27 hash sites
+    // at link time on the first cast.
+    for (int i=-1; i<=uSiteRange; i++) for (int j=-1; j<=uSiteRange; j++) for (int k=-1; k<=uSiteRange; k++) {
+      vec3 offset = vec3(i,j,k), site = cell+offset;
+      vec3 rand = vec3(h31(site), h31(site+26.1), h31(site-8.2));
+      vec3 d = offset + .15 + .70*rand - local;
+      float ds = dot(d,d);
+      nearest = vec2(min(ds,nearest.x), min(max(ds,nearest.x),nearest.y));
+    }
+    vec2 gap = sqrt(nearest);
+    float edge = gap.y-gap.x;
+    float aa = clamp(fwidth(edge)*.52,.012,.11);
+    float lead = smoothstep(-.36,.89,dot(N, uFwd));
+    float heat = clamp(.23 + .57*lead + .77*(stone-.32) + .49*(grain-.46),0.,1.);
+    float seam = mix(.012,.082, heat);
+    float fissure = 1.-smoothstep(seam-aa,seam+aa,edge);
+    float speckle = 1.-smoothstep(.004,.082,abs(vn3(vLoc*13.3)-.57));
+    float vein = speckle * smoothstep(.41,.72,grain) * (1.-smoothstep(.16,.54,edge));
+    float radiant = exp(-edge*7.5)*(heat+.21);
+    float hot = clamp((fissure + vein*.58) * (.31+.91*heat),0.,1.);
+    vec3 stoneCol = mix(vec3(.059,.043,.037),vec3(.28,.237,.209),smoothstep(.29,.78,grain));
+    vec3 ambient = mix(uGnd,uSky,.5+.5*N.y) + vec3(.13,.088,.071);
+    vec3 basalt = stoneCol*(ambient + uSunCol * smoothstep(-.23,.93,dot(N,uSunDir)));
+    vec3 rim = vec3(.98,.169,.012) * (.28*lead + .53*fres) * (.34+grain);
+    vec3 lava = mix(vec3(.98,.054,.004),vec3(1.39,.93,.088),smoothstep(.29,.97,hot));
+    vec3 em = lava*hot + vec3(.82,.113,.005)*radiant + rim;
+    if (uBloom>.5) { o = vec4(em*.32,0.); return; }
+    vec3 col = basalt*(1.-hot)+em;
     o = vec4(col, 1.0);
   } else {
-    // Soft alpha-feathered incandescent golden-yellow inner plasma core (ZERO hard polygon silhouette!)
+    // Feather the hot centre of a handheld flame or a flying fireball.
     float ndv = max(dot(N, V), 0.0);
     float n1 = fbm3(vLoc * 4.5 + vec3(uTime * 2.2, -uTime * 1.8, 0.7));
     float n2 = fbm3(vLoc * 9.5 - vec3(uTime * 3.1, uTime * 2.4, 1.5));
@@ -3466,7 +3831,8 @@ void main() {
     o = vec4(col * edgeA, edgeA);
   }
 }`;
-    this.P = X.prog(vs, fs);
+    if (prepare) { this.linking = beginPyProgram(gl,vs,fs); return; }
+    this.P = finishPyProgram(this,X,vs,fs);
     const t = (1 + Math.sqrt(5)) * 0.5;
     let pts = [[-1,t,0],[1,t,0],[-1,-t,0],[1,-t,0],[0,-1,t],[0,1,t],[0,-1,-t],[0,1,-t],[t,0,-1],[t,0,1],[-t,0,-1],[-t,0,1]];
     const nrm = v => { const l = Math.hypot(v[0],v[1],v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; };
@@ -3523,8 +3889,10 @@ void main() {
     const u = this.P.u; gl.useProgram(this.P.p);
     if (typeof R.litUniforms === 'function') R.litUniforms(u); else gl.uniformMatrix4fv(u.uVP, false, R.vp);
     if (u.uBend) gl.uniform3fv(u.uBend, R.bend);
-    if (u.uTime) gl.uniform1f(u.uTime, simTime);
+    if (u.uTime) gl.uniform1f(u.uTime, pyTime());
     if (u.uBloom) gl.uniform1f(u.uBloom, bloom ? 1.0 : 0.0);
+    gl.uniform1i(u.uOctaves,4);
+    gl.uniform1i(u.uSiteRange,1);
     if (bloom) { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.depthMask(false); }
     else { gl.disable(gl.BLEND); gl.depthMask(true); }
     gl.enable(gl.DEPTH_TEST);
@@ -3557,57 +3925,104 @@ void main() {
   },
 };
 
-const _pyTV = new Float32Array(12 * 5);
+const _pyTV = new Float32Array(6 * 5);
 const PY_TAIL_EXT = {
   n: 0, P: null, vao: null, vb: null,
-  build() {
+  build(prepare = false) {
     const X = RD.vfx, gl = X.gl;
     const bendSrc = typeof BEND_GLSL !== 'undefined' ? BEND_GLSL : 'vec3 bendW(vec3 p){return p;}';
     const vs = '#version 300 es\nlayout(location=0) in vec3 aPos;\nlayout(location=1) in vec2 aUV;\nuniform mat4 uVP;\nout vec2 vUV; out vec3 vW;\n' + bendSrc + '\nvoid main(){vUV=aUV;vW=aPos;gl_Position=uVP*vec4(bendW(aPos),1.0);}';
     const fs = `#version 300 es
 precision highp float;
 in vec2 vUV; in vec3 vW;
-uniform float uTime, uMode, uProg, uBloom;
+uniform float uTime, uMode, uProg, uBloom, uGridTop;
+uniform highp sampler3D uNoise;
+uniform int uSamples;
 out vec4 o;
 float h21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
 float vno(vec2 p){vec2 i=floor(p),f=fract(p),u=f*f*(3.0-2.0*f);return mix(mix(h21(i),h21(i+vec2(1,0)),u.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),u.x),u.y);}
 float fbm(vec2 p){float v=0.0,a=0.5;for(int i=0;i<4;i++){v+=a*vno(p);p=p*2.05+vec2(3.1,1.7);a*=0.5;}return v;}
 void main() {
   if (uMode > 0.5) {
-    float along = vUV.x, lat = abs(vUV.y);
-    float n1 = fbm(vec2(along * 6.5 - uTime * 11.5, vUV.y * 3.4 + uTime * 2.1));
-    float n2 = fbm(vec2(along * 14.0 - uTime * 18.0, vUV.y * 7.2 - uTime * 3.4));
-    float width = mix(0.88, 0.14, pow(along, 0.72)) * (0.72 + 0.45 * n1);
-    float shape = (1.0 - smoothstep(width * 0.18, width, lat)) * smoothstep(0.0, 0.08, along) * (1.0 - smoothstep(0.22, 1.0, along));
-    float flame = shape * (0.45 + 0.85 * (n1 * 0.55 + n2 * 0.55));
-    if (flame < 0.015) discard;
-    float hot = clamp((1.0 - along * 0.85) * (0.65 + 0.55 * n2) * (1.0 - lat * 0.65), 0.0, 1.2);
-    vec3 col = mix(vec3(1.15, 0.18, 0.01), vec3(2.9, 1.85, 0.55), smoothstep(0.15, 0.92, hot));
-    float spk = pow(vno(vec2(along * 26.0 - uTime * 24.0, vUV.y * 16.0)), 6.0) * (1.0 - along) * 2.2;
-    vec3 outC = (col * flame + vec3(2.8, 1.6, 0.4) * spk * shape) * (uBloom > 0.5 ? 0.45 : 1.0);
-    float a = clamp(flame * 0.85, 0.0, 0.92);
-    o = vec4(outC * a, uBloom > 0.5 ? 0.0 : a * 0.65);
+    // Integrate the part of the wake above the live grid, or the whole
+    // tail on WebGL-only hardware. The depth axis is perpendicular to the
+    // flight path. uProg accounts for its foreshortening along this ray.
+    float extension = uMode > 1.5 ? 1. : mix(.13, 1., smoothstep(uGridTop-1.,uGridTop,vW.y));
+    float ds = 1.86/float(uSamples), width = vUV.y*1.12;
+    float start = .93-ds*.5;
+    float clock = uTime*9.3;
+    vec3 c = vec3(0.);
+    float trans = 1.;
+    for (int i=0; i<uSamples; i++) {
+      float depth = start - ds*float(i);
+      float d = 4.8*vUV.x + depth*uProg;
+      if (d<-.20 || d>4.65) continue;
+      float t = clamp(d/4.65,0.,1.);
+      vec2 q = vec2(width,depth);
+      float w = mix(.56,.10,t) + .14*sin(4.5*t);
+      if (dot(q,q) > (w+.48)*(w+.48)) continue;
+      vec3 uv = vec3(q*2.64,(d-clock)*1.44);
+      vec3 noise = textureLod(uNoise,uv/32.,0.).rgb-.5;
+      vec3 n = textureLod(uNoise,(uv*2.44+noise*1.62+vec3(5.,3.,uTime*4.1))/32.,0.).rgb-.5;
+      vec3 fine = textureLod(uNoise,(uv*6.27+n*1.66+vec3(12.,17.,uTime*7.9))/32.,0.).rgb-.5;
+      float warp = dot(vec3(noise.z,n.x,fine.y),vec3(.89,.62,.34));
+      vec2 xy = q+(noise.xy*.48+n.yz*.21+fine.xz*.065)*(.61+.78*t);
+      float r = length(xy)/w;
+      float sheet = 1.-smoothstep(.01,.25,abs(warp + .68*r-.59));
+      float core = 1.-smoothstep(.04,.93,r-.32*warp);
+      float gas = (1.-smoothstep(.68,1.25,r+.35*n.z))*(.31+1.57*sheet+core);
+      gas *= smoothstep(-.19,.25,d)*(1.-smoothstep(.21,1.,t))*smoothstep(-.49,.28,warp+core*.58);
+      float burn = 1.-exp(-gas * ds * 4.8);
+      float heat = .83*core+.34*sheet+.34*warp+.44-.8*t;
+      vec3 col = mix(vec3(.80,.062,.003),vec3(1.07,.36,.005),smoothstep(-.04,.85,heat));
+      col = mix(col,vec3(1.07,.94,.074),smoothstep(.68,1.27,heat));
+      c += col*burn*trans;
+      trans *= 1.-burn;
+      if (trans < .012) break;
+    }
+    float edge = (1.-smoothstep(.78,1.,abs(vUV.y)))*smoothstep(-.08,.03,vUV.x)*(1.-smoothstep(.75,.99,vUV.x));
+    float a = (1.-trans)*edge*extension;
+    if (a<.004) discard;
+    o = vec4(c*edge*extension*(uBloom>.5 ? .30 : 1.),uBloom>.5 ? 0. : a);
+
   } else {
     float r = length(vUV);
     if (r > 1.0) discard;
     float ang = atan(vUV.y, vUV.x);
-    float n = fbm(vec2(ang * 3.2 + uTime * 3.0, r * 6.0));
+    float n = fbm(vec2(cos(ang),sin(ang))*4.2 + vUV*1.63 - uProg*1.12);
     float rad = 0.22 + 0.74 * pow(uProg, 0.58);
-    float thick = mix(0.24, 0.09, uProg);
-    float ring = exp(-pow((r - rad) / max(thick, 0.02), 2.0)) * (0.72 + 0.52 * n);
+    float thick = mix(0.106, 0.019, uProg);
+    float dist = (r - rad + .14*(n-.5)) / thick;
+    float ring = exp(-dist*dist) * smoothstep(.15,.58,n);
     float center = exp(-r * r * 5.2) * pow(max(0.0, 1.0 - uProg * 2.2), 1.6);
     float fade = pow(max(0.0, 1.0 - uProg), 1.25);
-    float inten = (ring * 1.15 + center * 1.45) * fade;
+    float inten = (ring * .81 + center * .48) * fade;
     if (inten < 0.01) discard;
     vec3 col = mix(vec3(1.35, 0.24, 0.02), vec3(3.2, 2.0, 0.65), clamp(inten * 0.85, 0.0, 1.0));
     vec3 outC = col * inten * (uBloom > 0.5 ? 0.48 : 1.15);
     o = vec4(outC, 0.0);
   }
 }`;
-    this.P = X.prog(vs, fs);
+    if (prepare) { this.linking = beginPyProgram(gl,vs,fs); return; }
+    this.P = finishPyProgram(this,X,vs,fs);
     this.vao = gl.createVertexArray(); this.vb = gl.createBuffer();
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vb); gl.bufferData(gl.ARRAY_BUFFER, _pyTV.byteLength, gl.DYNAMIC_DRAW);
+    // One small, repeatable noise volume shared by all high-altitude wakes.
+    let seed = 0xba51;
+    const pixels = new Uint8Array(32*32*32*4);
+    for (let i=0; i<pixels.length; i++) pixels[i] = (seed = (Math.imul(1664525,seed)+1013904223) >>> 0) >>> 24;
+    const flip = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL), pm = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+    this.noise = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_3D,this.noise);
+    gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,32,32,32,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,flip);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,pm);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
     gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
     gl.bindVertexArray(null);
@@ -3619,11 +4034,14 @@ void main() {
     const u = this.P.u; gl.useProgram(this.P.p);
     if (typeof R.litUniforms === 'function') R.litUniforms(u); else gl.uniformMatrix4fv(u.uVP, false, R.vp);
     if (u.uBend) gl.uniform3fv(u.uBend, R.bend);
-    if (u.uTime) gl.uniform1f(u.uTime, simTime);
+    if (u.uTime) gl.uniform1f(u.uTime, pyTime());
     if (u.uBloom) gl.uniform1f(u.uBloom, bloom ? 1.0 : 0.0);
     gl.bindVertexArray(this.vao);
     gl.enable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthMask(false);
     gl.blendFunc(gl.ONE, gl.ONE);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_3D,this.noise);
+    gl.uniform1i(u.uNoise,0);
     const putTri = (off, x0,y0,z0,u0,v0, x1,y1,z1,u1,v1, x2,y2,z2,u2,v2) => {
       _pyTV[off]=x0; _pyTV[off+1]=y0; _pyTV[off+2]=z0; _pyTV[off+3]=u0; _pyTV[off+4]=v0;
       _pyTV[off+5]=x1; _pyTV[off+6]=y1; _pyTV[off+7]=z1; _pyTV[off+8]=u1; _pyTV[off+9]=v1;
@@ -3631,20 +4049,28 @@ void main() {
     };
     for (let i = 0; i < livePyComets3D.length; i++) {
       const p = livePyComets3D[i].posW, f = livePyComets3D[i].fwdW;
-      const len = 4.8, hw = 0.72;
-      const tailX = p[0] - f[0] * len, tailY = p[1] - f[1] * len, tailZ = p[2] - f[2] * len;
-      const headX = p[0] - f[0] * 0.42, headY = p[1] - f[1] * 0.42, headZ = p[2] - f[2] * 0.42;
-      let ax = -f[2], ay = 0, az = f[0]; const al = Math.hypot(ax, ay, az) || 1; ax /= al; az /= al;
-      let bx = f[1]*az - f[2]*ay, by = f[2]*ax - f[0]*az, bz = f[0]*ay - f[1]*ax; const bl = Math.hypot(bx, by, bz) || 1; bx /= bl; by /= bl; bz /= bl;
-      const putRibbon = (off, sx, sy, sz) => {
-        putTri(off,    headX-sx*hw,headY-sy*hw,headZ-sz*hw,0,-1, headX+sx*hw,headY+sy*hw,headZ+sz*hw,0,1, tailX+sx*hw*1.35,tailY+sy*hw*1.35,tailZ+sz*hw*1.35,1,1);
-        putTri(off+15, headX-sx*hw,headY-sy*hw,headZ-sz*hw,0,-1, tailX+sx*hw*1.35,tailY+sy*hw*1.35,tailZ+sz*hw*1.35,1,1, tailX-sx*hw*1.35,tailY-sy*hw*1.35,tailZ-sz*hw*1.35,1,-1);
-      };
-      putRibbon(0, ax, ay, az); putRibbon(30, bx, by, bz);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.vb); gl.bufferSubData(gl.ARRAY_BUFFER, 0, _pyTV, 0, 60);
-      if (u.uMode) gl.uniform1f(u.uMode, 1.0);
-      if (u.uProg) gl.uniform1f(u.uProg, 0.0);
-      gl.drawArrays(gl.TRIANGLES, 0, 12);
+      const fallback = !userEnabled || !ready || failed;
+      // Span the projected axis once. Depth and the cross-section are
+      // integrated inside the shader, so the rock never intersects an X.
+      const r = R.right, v = R.up;
+      const x = -(f[0]*r[0]+f[1]*r[1]+f[2]*r[2]), y = -(f[0]*v[0]+f[1]*v[1]+f[2]*v[2]);
+      const l = Math.hypot(x,y);
+      const a = l > .001 ? y/l : 1, b = l > .001 ? -x/l : 0;
+      const sx = (r[0]*a+v[0]*b)*1.12, sy = (r[1]*a+v[1]*b)*1.12, sz = (r[2]*a+v[2]*b)*1.12;
+      const view = -f[0]*(r[1]*v[2]-r[2]*v[1])-f[1]*(r[2]*v[0]-r[0]*v[2])-f[2]*(r[0]*v[1]-r[1]*v[0]);
+      const tailX = p[0]-f[0]*4.8, tailY = p[1]-f[1]*4.8, tailZ = p[2]-f[2]*4.8;
+      const headX = p[0]+f[0]*.384, headY = p[1]+f[1]*.384, headZ = p[2]+f[2]*.384;
+      putTri(0,  headX-sx,headY-sy,headZ-sz,-.08,-1, headX+sx,headY+sy,headZ+sz,-.08,1, tailX+sx,tailY+sy,tailZ+sz,1,1);
+      putTri(15, headX-sx,headY-sy,headZ-sz,-.08,-1, tailX+sx,tailY+sy,tailZ+sz,1,1, tailX-sx,tailY-sy,tailZ-sz,1,-1);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vb); gl.bufferSubData(gl.ARRAY_BUFFER, 0, _pyTV);
+      gl.uniform1f(u.uMode, fallback ? 2 : 1);
+      gl.uniform1f(u.uProg, view / Math.max(.34,l));
+      gl.uniform1f(u.uGridTop, sim ? wOrigin[1]+wScale*sim.dims[1]/sim.dims[0] : 4.);
+      gl.uniform1i(u.uSamples, fallback ? 16 : 10);
+      if (!bloom) gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      if (!bloom) gl.blendFunc(gl.ONE, gl.ONE);
+
     }
     for (let i = 0; i < pyRings.length; i++) {
       const rg = pyRings[i], pr = Math.min(1, rg.age / rg.dur), hr = rg.maxR, y = rg.y;
@@ -3654,49 +4080,56 @@ void main() {
       if (u.uProg) gl.uniform1f(u.uProg, pr);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
+    gl.bindTexture(gl.TEXTURE_3D,null);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.bindVertexArray(null);
   },
 };
 const PY_CLOD_PAL = [[0.42,0.28,0.17],[0.52,0.35,0.20],[0.30,0.22,0.15],[0.24,0.22,0.20],[0.54,0.48,0.42]];
+function pyDebrisRandom(x, z) {
+  let seed = (x * 23841 ^ z * 9317 ^ pyTime() * 12983) >>> 0;
+  return () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+}
 function spawnPySkipImpact(x, z, isLast) {
+  const random = pyDebrisRandom(x, z);
   const radW = isLast ? 0.78 : 0.56;
-  pyCraters.push({ x, z, r: radW, depth: isLast ? 0.72 : 0.48, seed: (Math.random() * 89) + 3.1, age: 0, dur: isLast ? 3.8 : 3.2, heatDur: isLast ? 2.4 : 1.9 });
+  pyCraters.push({ x, z, r: radW, depth: isLast ? 0.72 : 0.48, seed: (random() * 89) + 3.1, age: 0, dur: isLast ? 3.8 : 3.2, heatDur: isLast ? 2.4 : 1.9 });
   if (pyCraters.length > PY_CRATER_MAX) pyCraters.shift();
   const nClods = isLast ? 24 : 15;
   for (let i = 0; i < nClods; i++) {
     const em = i < (isLast ? 10 : 6);
-    const ang = (i / nClods) * Math.PI * 2 + (Math.random() - 0.5) * 0.45;
-    const r0 = Math.sqrt(Math.random()) * radW * 0.34;
-    const vr = (isLast ? 1.15 : 0.85) + Math.random() * (isLast ? 2.1 : 1.55);
-    const vy = (isLast ? 1.95 : 1.45) + Math.random() * (isLast ? 2.15 : 1.65);
-    const sz = (0.015 + Math.random() * 0.025) * (isLast ? 1.10 : 0.92);
+    const ang = (i / nClods) * Math.PI * 2 + (random() - 0.5) * 0.45;
+    const r0 = Math.sqrt(random()) * radW * 0.34;
+    const vr = (isLast ? 1.15 : 0.85) + random() * (isLast ? 2.1 : 1.55);
+    const vy = (isLast ? 1.95 : 1.45) + random() * (isLast ? 2.15 : 1.65);
+    const sz = (0.015 + random() * 0.025) * (isLast ? 1.10 : 0.92);
     pyClods.push({
-      x: x + Math.cos(ang) * r0, y: 0.05 + Math.random() * 0.05, z: z + Math.sin(ang) * r0,
+      x: x + Math.cos(ang) * r0, y: 0.05 + random() * 0.05, z: z + Math.sin(ang) * r0,
       vx: Math.cos(ang) * vr, vy, vz: Math.sin(ang) * vr,
-      rx: Math.random()*6.28, ry: Math.random()*6.28, rz: Math.random()*6.28,
-      wx: (Math.random()-0.5)*15, wy: (Math.random()-0.5)*15, wz: (Math.random()-0.5)*15,
-      sx: sz*(0.75+Math.random()*0.6), sy: sz*(0.60+Math.random()*0.6),
-      col: PY_CLOD_PAL[(Math.random()*PY_CLOD_PAL.length)|0], em, age: 0, life: 0.95 + Math.random()*0.95, grounded: false,
+      rx: random()*6.28, ry: random()*6.28, rz: random()*6.28,
+      wx: (random()-0.5)*15, wy: (random()-0.5)*15, wz: (random()-0.5)*15,
+      sx: sz*(0.75+random()*0.6), sy: sz*(0.60+random()*0.6),
+      col: PY_CLOD_PAL[(random()*PY_CLOD_PAL.length)|0], em, age: 0, life: 0.95 + random()*0.95, grounded: false,
     });
   }
   while (pyClods.length > PY_DIRT_MAX) pyClods.shift();
 }
 function spawnPyCrater(x, z, radW = 1.32) {
-  pyCraters.push({ x, z, r: radW, depth: 1.28, seed: (Math.random() * 89) + 3.1, age: 0, dur: 6.8, heatDur: 4.2 });
+  const random = pyDebrisRandom(x, z);
+  pyCraters.push({ x, z, r: radW, depth: 1.28, seed: (random() * 89) + 3.1, age: 0, dur: 6.8, heatDur: 4.2 });
   if (pyCraters.length > PY_CRATER_MAX) pyCraters.shift();
   for (let i = 0; i < 48; i++) {
-    const geyser = i < 20, ang = Math.random() * Math.PI * 2, r0 = Math.sqrt(Math.random()) * radW * 0.36;
-    const vr = geyser ? (0.4 + Math.random() * 1.45) : (1.35 + Math.random() * 2.55);
-    const vy = geyser ? (2.8 + Math.random() * 3.1) : (1.6 + Math.random() * 2.2);
-    const sz = (0.018 + Math.random() * 0.036) * (geyser ? 1.15 : 0.92);
+    const geyser = i < 20, ang = random() * Math.PI * 2, r0 = Math.sqrt(random()) * radW * 0.36;
+    const vr = geyser ? (0.4 + random() * 1.45) : (1.35 + random() * 2.55);
+    const vy = geyser ? (2.8 + random() * 3.1) : (1.6 + random() * 2.2);
+    const sz = (0.018 + random() * 0.036) * (geyser ? 1.15 : 0.92);
     pyClods.push({
-      x: x + Math.cos(ang) * r0, y: 0.06 + Math.random() * 0.08, z: z + Math.sin(ang) * r0,
+      x: x + Math.cos(ang) * r0, y: 0.06 + random() * 0.08, z: z + Math.sin(ang) * r0,
       vx: Math.cos(ang) * vr, vy, vz: Math.sin(ang) * vr,
-      rx: Math.random()*6.28, ry: Math.random()*6.28, rz: Math.random()*6.28,
-      wx: (Math.random()-0.5)*14, wy: (Math.random()-0.5)*14, wz: (Math.random()-0.5)*14,
-      sx: sz*(0.75+Math.random()*0.65), sy: sz*(0.60+Math.random()*0.65),
-      col: PY_CLOD_PAL[(Math.random()*PY_CLOD_PAL.length)|0], age: 0, life: 1.4 + Math.random()*1.5, grounded: false,
+      rx: random()*6.28, ry: random()*6.28, rz: random()*6.28,
+      wx: (random()-0.5)*14, wy: (random()-0.5)*14, wz: (random()-0.5)*14,
+      sx: sz*(0.75+random()*0.65), sy: sz*(0.60+random()*0.65),
+      col: PY_CLOD_PAL[(random()*PY_CLOD_PAL.length)|0], age: 0, life: 1.4 + random()*1.5, grounded: false,
     });
   }
   while (pyClods.length > PY_DIRT_MAX) pyClods.shift();
@@ -3730,6 +4163,8 @@ function stepPyGround(dtM) {
     pyRings[i].age += dtM;
     if (pyRings[i].age >= pyRings[i].dur) pyRings.splice(i, 1);
   }
+}
+function queuePyGround() {
   if (typeof RD !== 'undefined' && RD && RD.vfx) {
     const X = RD.vfx;
     if (pyCraters.length) { if (!X.ext.includes(PY_CRATER_EXT)) X.ext.push(PY_CRATER_EXT); PY_CRATER_EXT.n = 1; }
@@ -3750,6 +4185,8 @@ function clearTransient() {
   activePySkips.length = 0; activePyBreaths.length = 0; activePyComets.length = 0;
   pyCraters.length = 0; pyClods.length = 0; pyRings.length = 0;
   livePyBalls3D.length = 0; livePyComets3D.length = 0;
+  pyFrame = null; pyLastTime = null; pySpinT = 0; pyFrameDt = 0;
+  if (sim) { sim.flush = true; sim.fireUntil = 0; sim.lastArc = null; simAcc = 0; }
   domainCentered = false;
 }
 if (typeof HF_RESETS !== 'undefined') HF_RESETS.push(clearTransient);
@@ -3774,15 +4211,16 @@ function registerMaren(t, rig) {
   frameMaren = rig;
 }
 function registerPyroclast(t, rig) {
+  warmPyro();
   if (!ensureBoot()) return;
   framePyros.push(rig);
 }
 
-function onArcaneImpact(posW, power = 0.95, palOrIsSb = 0, dirW = null) {
+function onArcaneImpact(posW, power = 0.95, palOrIsSb = 0, dirW = null, radiusW = 0) {
   if (!userEnabled || failed || !posW) return;
   const palId = typeof palOrIsSb === 'number' ? Math.max(0, Math.min(3, palOrIsSb | 0)) : (palOrIsSb ? 1 : 0);
   const fan = !!(dirW && palId === 3);
-  activeImpacts.push({ posW: [posW[0], posW[1], posW[2]], power, palId, dirW: fan ? dirW : null, age: 0, dur: palId === 3 ? (fan ? 0.18 : 0.16) : (palId >= 1 ? 0.24 : 0.28) });
+  activeImpacts.push({ posW: [posW[0], posW[1], posW[2]], power, palId, radiusW, at: pyTime(), dirW: fan ? dirW : null, age: 0, dur: palId === 3 ? (radiusW > .78 ? .24 : fan ? .18 : .16) : (palId >= 1 ? 0.24 : 0.28) });
   if (activeImpacts.length > 6) activeImpacts.shift();
 }
 
@@ -3892,56 +4330,67 @@ function onMarenUnbound(t) {
 /* ---- Pyroclast live gameplay hooks (1:1 Port from Pyro WebGPU Fire Lab) ---- */
 function onPyroBurst(x, z, radW = 0.9, great = false, dirX = 0, dirZ = 0) {
   if (!userEnabled || failed) return;
-  if (great) { onPyroCometImpact(x, z, Math.max(1.22, Math.min(1.52, (radW || 1.32) * 0.85))); return; }
-  // Compact weighty 360° spherical Fireball explosion + crisp shockwave ring (matches Fireball Lab v28!)
-  onArcaneImpact([x, 0.42, z], 1.12, 3, [1, 0, 0]);
-  spawnPyRing(x, 0.22, z, 0.62, 0.19);
+  // ccProjTick calls the impact while the spent lob is still in the list.
+  const p = typeof G !== 'undefined' && G && G.ccP && G.ccP.find(q =>
+    q.done && q.lob && q.lob.ax === x && q.lob.az === z && typeof CC_COL !== 'undefined' && q.col === CC_COL.fire);
+  const d = Math.hypot(dirX, dirZ);
+  const radius = Math.max(.46, Math.min(great ? 1.12 : .75, radW * .7));
+  onArcaneImpact([x, pyHeight(p), z], great ? 1.42 : 1.12, 3,
+    d > .001 ? [dirX / d, 0, dirZ / d] : [1, 0, 0], radius);
+  spawnPyRing(x, .07, z, Math.min(1.54, radW * .90), great ? .28 : .22);
 }
 
-function onPyroComet(t, x, z, lift = 0.35, dur = 0.56) {
-  if (!userEnabled || failed) return;
-  ensureBoot();
+function onPyroComet(t, x, z, lift = 0.35, dur = 0.56, blastW = 0) {
+  warmPyro();
+  if (userEnabled && !failed) ensureBoot();
   const startW = [x - 4.4, 7.6, z - 3.4];
   const endW = [x, 0.06, z];
   const dx = endW[0] - startW[0], dy = endW[1] - startW[1], dz = endW[2] - startW[2];
   const dl = Math.hypot(dx, dy, dz) || 1;
   activePyComets.push({
     startW, endW, fwdW: [dx / dl, dy / dl, dz / dl],
-    lift: Math.max(0, lift || 0.35), dur: Math.max(0.28, dur || 0.56),
-    age: 0, rot: [0.2, 0.5, 0.1], hit: false, posW: startW.slice(),
+    t, at: pyTime(), lift: Math.max(0, lift), dur: Math.max(.10, dur), blastW,
   });
   if (activePyComets.length > 4) activePyComets.shift();
 }
 
-function onPyroCometImpact(x, z, radW = 1.32) {
-  if (!userEnabled || failed) return;
-  ensureBoot();
+function onPyroCometImpact(x, z, radW = 1.32, caster = null) {
+  if (userEnabled && !failed) ensureBoot();
+  // A delayed callback can fire a fractional tick either side of contact.
+  const now = pyTime();
+  const landed = activePyComets.findIndex(cm => (!caster || cm.t === caster) && cm.endW[0] === x && cm.endW[2] === z && now >= cm.at + cm.lift + cm.dur - .06);
+  if (landed >= 0) {
+    radW = activePyComets[landed].blastW || radW;
+    activePyComets.splice(landed, 1);
+  }
   spawnPyCrater(x, z, radW);
   spawnPyRing(x, 0.14, z, 1.15, 0.24);
-  // Rim-hugging compact Molten Comet explosion (dirW.w = 2.0 signals Comet impact radius!)
-  activeImpacts.push({ posW: [x, 0.28, z], power: 1.32, palId: 3, age: 0, dur: 0.24, dirW: [0, 1, 0], cometHit: true });
+  if (!userEnabled || failed || !ready) return;
+  activeImpacts.push({ posW: [x, 0.28, z], power: 1.32, palId: 3, at: pyTime(), age: 0, dur: .36, dirW: [0, 1, 0], radiusW: radW * .86, cometHit: true });
   if (activeImpacts.length > 6) activeImpacts.shift();
 }
 
-function onPyroSkipHop(x0, h0, z0, x1, z1, dur, idx = 0) {
+function onPyroSkipHop(x0, h0, z0, x1, z1, dur, idx = 0, foe = null, caster = null) {
   if (!userEnabled || failed) return;
   const s = Math.pow(0.90, idx || 0);
   activePySkips.push({
     x0, h0: Math.max(0.14, h0 || 0.22), z0, x1, z1,
     arc: idx ? (idx === 1 ? 0.54 : 0.38) : 0.72, rW: 0.160 * s,
-    age: 0, dur: Math.max(0.14, dur || 0.28),
+    at: pyTime(), dur: Math.max(.10, dur || .28), idx, foe, caster,
     prevW: [x0, Math.max(0.14, h0 || 0.22), z0],
   });
   if (activePySkips.length > 10) activePySkips.shift();
 }
 
-function onPyroSkipImpact(x, z, idx = 0, isLast = false) {
+function onPyroSkipImpact(x, z, idx = 0, isLast = false, caster = null) {
   if (!userEnabled || failed) return;
   ensureBoot();
+  const landed = activePySkips.findIndex(sk => sk.caster === caster && sk.idx === idx);
+  if (landed >= 0) activePySkips.splice(landed, 1);
   spawnPySkipImpact(x, z, !!isLast);
   spawnPyRing(x, 0.14, z, isLast ? 0.98 : 0.68, isLast ? 0.23 : 0.18);
   activeImpacts.push({
-    posW: [x, 0.14, z], power: isLast ? 1.42 : 1.12, palId: 3,
+    posW: [x, 0.14, z], power: isLast ? 1.42 : 1.12, palId: 3, at: pyTime(),
     age: 0, dur: isLast ? 0.25 : 0.19, dirW: [0, 1, 0], skipHit: isLast ? 2 : 1,
   });
   if (activeImpacts.length > 6) activeImpacts.shift();
@@ -3950,7 +4399,7 @@ function onPyroSkipImpact(x, z, idx = 0, isLast = false) {
 function onPyroBreath(t, B) {
   if (!userEnabled || failed || !t || !B) return;
   ensureBoot();
-  activePyBreaths.push({ t, B });
+  activePyBreaths.push({ t, B, aim: Math.atan2(B.uz, B.ux), at: B.at });
   if (activePyBreaths.length > 4) activePyBreaths.shift();
 }
 
@@ -3959,6 +4408,167 @@ function onPyroPhoenix(t, F) {
   const endPt = F.R && F.R.length ? F.R[F.R.length - 1] : (t ? [t.x, t.y] : [0, 0]);
   onPyroComet(t, endPt[0], endPt[1], 0.35, 0.56);
 }
+
+function stageComets(now, phx) {
+  for (let i = activePyComets.length - 1; i >= 0; i--) {
+    const cm = activePyComets[i], elapsed = now - cm.at - cm.lift;
+    if (elapsed > cm.dur + .05 || cm.t && cm.t.wrecked) { activePyComets.splice(i, 1); continue; }
+    if (elapsed < 0 || phx.length >= 2) continue;
+    const u = Math.min(1, elapsed / cm.dur), a = u * (.56 + .44 * u);
+    const posW = cm.startW.map((x, j) => x + (cm.endW[j] - x) * a);
+    const rot = [.2 + elapsed * 4.6, .5 + elapsed * 3.4, .1 + elapsed * 3.9];
+    livePyComets3D.push({ posW, fwdW: cm.fwdW, rot });
+    phx.push({ posW, dirW: cm.fwdW, scaleW: .46, inten: smoothstepJS(.05, .30, u) * 1.18 });
+  }
+}
+function stagePyroFallback() {
+  livePyComets3D.length = livePyBalls3D.length = 0;
+  if (!activePyComets.length && !pyCraters.length && !pyRings.length && !pyClods.length) return;
+  stageComets(pyTime(), []);
+  queuePyGround();
+}
+
+// Called by pfFrame after the skinned palms have been sampled, before RD.render.
+// The WebGL cores, local lights and the WebGPU sources share these positions.
+// No frames are integrated twice, even if the renderer asks for another pass.
+function stagePyro() {
+  if (pyFrame) return pyFrame;
+  const now = pyTime(), pyros = framePyros.slice(0, 6);
+  const hands = [], balls = [], patches = [], cones = [], phx = [], burns = [];
+  pyFrame = { hands, balls, patches, cones, phx, burns };
+  livePyBalls3D.length = 0;
+  livePyComets3D.length = 0;
+  const game = typeof G !== 'undefined' && G;
+  const rig = t => pyros.find(p => p.t === t);
+  for (const p of pyros) {
+    if (!p.prW || !p.t || p.t.wrecked || p.t.build > 0) continue;
+    const t = p.t, gl = Math.min(1, p.gl || 0);
+    if (gl <= .15 || /^breath/.test(p.clip)) continue;
+    // The skip is released sidearm. Do not leave a second ball on the palm
+    // during the rig's follow-through, or on a hand already throwing a comet.
+    if ((p.clip === 'skip' || p.clip === 'phoenix') && !(t.ab && t.ab.cast) &&
+        t._pyCastAt != null && now - t._pyCastAt >= (p.clip === 'skip' ? .09 : .30)) continue;
+    const gain = smoothstepJS(.15, .98, gl);
+    const posW = [p.prW[0], p.prW[1] + .055, p.prW[2]];
+    hands.push({ posW, inten: .24 + .93 * gain });
+    livePyBalls3D.push({ posW, radW: .042 + .079 * gain, rot: [pySpinT * 4, pySpinT * 6, pySpinT * 2] });
+  }
+  if (game && G.ccP) {
+    const fire = typeof CC_COL !== 'undefined' ? CC_COL.fire : '#fb923c';
+    for (const p of G.ccP) {
+      if (!p || p.done || p.k !== 'lob' || p.col !== fire) continue;
+      const L = p.lob, u = L ? Math.min(1, L.t / Math.max(.001, L.T)) : 1;
+      const y = Math.max(.18, p.h + (L ? (pyHeight(p) - .12) * u : 0));
+      const posW = [p.x, y, p.z];
+      const last = pyBallPrev.get(p);
+      const prevW = last ? (last.at === now ? last.prevW : last.posW) : L ? [L.x0, L.h0, L.z0] : posW;
+      pyBallPrev.set(p, { at: now, prevW, posW });
+      const sz = Math.sqrt(p.sz || 1);
+      const axis = L ? [L.ax - L.x0, pyHeight(p) - L.h0, L.az - L.z0] : null;
+      balls.push({ posW, prevW, axis, u, rW: .286 * sz * (.64 + .36 * smoothstepJS(0, .28, u)), inten: 1.16 });
+      livePyBalls3D.push({ posW, radW: .127 * sz, rot: [pySpinT * 5, pySpinT * 8, pySpinT * 3] });
+      if (balls.length >= 12) break;
+    }
+  }
+  for (let i = activePySkips.length - 1; i >= 0; i--) {
+    const sk = activePySkips[i], elapsed = now - sk.at;
+    if (elapsed > sk.dur + .055 || elapsed < 0 || (sk.caster && sk.caster.wrecked)) {
+      activePySkips.splice(i, 1); continue;
+    }
+    const delay = sk.idx ? 0 : Math.min(.09, sk.dur * .24);
+    if (elapsed < delay || balls.length >= 12) continue;
+    const u = Math.min(1, (elapsed - delay) / (sk.dur - delay));
+    const target = sk.foe && !sk.foe.dead ? sk.foe : null;
+    const x1 = target ? target.x : sk.x1, z1 = target ? target.y : sk.z1;
+    const dx = x1 - sk.x0, dz = z1 - sk.z0;
+    const arc = sk.arc * 4 * u * (1 - u);
+    const posW = [sk.x0 + dx * u, sk.h0 + (.14 - sk.h0) * u + arc, sk.z0 + dz * u];
+    const axis = [dx, .14 - sk.h0 + 4 * sk.arc * (1 - 2 * u), dz];
+    const size = 1 + .13 * (1 - smoothstepJS(0, .24, u)) + .10 * smoothstepJS(.78, 1, u);
+    if (sk.sampleAt !== now) {
+      sk.sampleAt = now;
+      sk.prevW = sk.posW || sk.prevW;
+      sk.posW = posW;
+    }
+    balls.push({ posW, prevW: sk.prevW, axis, u, skip: true, rW: sk.rW * 1.28 * size, inten: 1.12 });
+    livePyBalls3D.push({ posW, radW: sk.rW * .72, rot: [pySpinT * 8, pySpinT * 5, pySpinT * 11] });
+  }
+  if (game && G.hazards) {
+    for (const z of G.hazards) {
+      if (!z || z.k !== 'cc_glyph' || z.s !== 'fire' || !(z.t > 0)) continue;
+      if (z.src && z.src.def && z.src.def.unit !== 'cc_pyroclast') continue;
+      const a = now - (z.born || 0);
+      patches.push({ x: z.x, z: z.z, rW: Math.max(.38, z.r || .55),
+        inten: smoothstepJS(0, .14, a) * smoothstepJS(0, .46, z.t) });
+      if (patches.length >= 6) break;
+    }
+  }
+  for (const cr of pyCraters) {
+    if (patches.length >= 6 || cr.depth < 1 || cr.age > cr.heatDur) continue;
+    const flare = smoothstepJS(.08, .32, cr.age) * (1 - smoothstepJS(.3, cr.heatDur, cr.age));
+    patches.push({ x: cr.x, z: cr.z, rW: cr.r, inten: -.89 * flare });
+  }
+  for (let i = activePyBreaths.length - 1; i >= 0; i--) {
+    const e = activePyBreaths[i], { t, B } = e;
+    if (!t || t.wrecked || !B || now > B.until + .30 || (t.ccxBreath && t.ccxBreath !== B)) {
+      activePyBreaths.splice(i, 1); continue;
+    }
+    const age = now - B.at;
+    if (age < .02 || cones.length >= 2) continue;
+    const front = Math.min(1, (age - .02) / .20);
+    const release = Math.min(1, Math.max(0, (now - (B.until - .05)) / .28));
+    const inten = front * (1 - release) * 1.20;
+    if (inten <= .03) continue;
+    const r = rig(t);
+    const nozzle = r && r.prW && r.plW ? r.prW.map((x, j) => (x + r.plW[j]) * .5) :
+      typeof ccHand === 'function' && typeof towerTop === 'function' ? ccHand(t, towerTop(t) * .8) : [t.x, .84, t.y];
+    const angle = Math.atan2(B.uz, B.ux) - e.aim;
+    e.aim += Math.atan2(Math.sin(angle), Math.cos(angle)) * (1 - Math.exp(-26 * Math.max(0, now - e.at)));
+    e.at = now;
+    // Preserve Furnace Breath's original range, incline and timing. Use the
+    // live midpoint of both hands so the narrow stream stays attached.
+    const reach = B.r || 2.4;
+    const drop = (nozzle[1] - .22) * .85 / Math.max(.5, reach);
+    const dl = Math.hypot(1, drop);
+    cones.push({ posW: nozzle, dirW: [Math.cos(e.aim) / dl, -drop / dl, Math.sin(e.aim) / dl],
+      lenW: reach * (.34 + .44 * front), age, front, release, inten });
+  }
+  stageComets(now, phx);
+  if (game && G.creeps && (pyros.length || balls.length || patches.length || cones.length || phx.length)) {
+    for (const c of G.creeps) {
+      if (!c || c.dead || !(c.burnT > 0)) continue;
+      if (c.burnSrc && c.burnSrc.def && c.burnSrc.def.unit !== 'cc_pyroclast') continue;
+      const rW = Math.max(.16, (c.r || .22) * 1.05);
+      const hW = Math.max(.45, typeof hitH === 'function' ? hitH(c) * 1.35 : .75);
+      const fade = smoothstepJS(0, .45, c.burnT);
+      burns.push({ posW: [c.x, .06, c.y], rW, hW, inten: (.74 + .09 * Math.min(3, c.burnStack || 1)) * fade, seed: (c.id || 1) * 1.37 });
+      if (burns.length >= 6) break;
+    }
+  }
+  queuePyGround();
+  // Use spare point lights for the scene response. Do not append flashes to
+  // the simulation, which can be paused or drawn more than once per tick.
+  if (typeof RD !== 'undefined' && RD && RD.lights && RD.lights.length < 6) {
+    const light = (p, radius, energy) => {
+      if (energy < .025 || RD.lights.length >= 6) return;
+      const glow = energy * (.93 + .045*Math.sin(now*27+p[0]) + .025*Math.sin(now*42+p[2]));
+      RD.lights.push([p[0], p[1], p[2], radius, 3.36*glow, 1.26*glow, .24*glow]);
+      if (typeof vfxFlat === 'function' && typeof VX !== 'undefined' && p[1] < 2.9) {
+        const near = 1/(1 + p[1]*p[1]*1.15), pool = radius*(.74+.33*(1-near));
+        vfxFlat(VX, p[0], p[2], .028, pool, pool, 0, [1,.36,.046], .42*glow*near, VT.GLOW, 1);
+      }
+    };
+    for (const im of activeImpacts) if (im.palId === 3)
+      light(im.posW, im.cometHit ? 2.85 : 1.68, im.power * (1 - smoothstepJS(.02, im.dur, now - im.at)));
+    for (const c of cones) light(c.posW.map((v,i) => v + c.dirW[i] * c.lenW * .57), 1.56, c.inten * .46);
+    for (const x of phx) light(x.posW, 2.8, 1.16);
+    for (const b of balls) light(b.posW, 1.45, .96);
+    for (const h of hands) light(h.posW, .98, h.inten * .59);
+    for (const g of patches) light([g.x, .25, g.z], g.rW * 2.2, .36 * Math.abs(g.inten));
+  }
+  return pyFrame;
+}
+
 
 function buildAutoState(dtM) {
   const mages = frameMages.slice(0, 6);
@@ -4096,119 +4706,7 @@ function buildAutoState(dtM) {
     thrown.push({ posW, dirW, rW: 0.44, spinA: th.spinA, inten: 1.08 * fade, isReturn });
   }
 
-  // Gather Pyroclast live right-hand Fireball charge, flying Fireballs, Skipping Flame, Furnace Breath, Molten Comets, burning foes
-  const pyHands = [];
-  const nextBalls3D = [];
-  for (const p of pyros) {
-    if (p.prW && pyHands.length < 6) {
-      const gl = Math.max(0, Math.min(1, p.gl || 0));
-      const isCast = gl > 0.16 && p.clip !== 'breath' && p.clip !== 'breathin' && p.clip !== 'breathout';
-      // Only show right-hand Fireball while winding up (gl drops to 0 the exact frame he throws it so it leaves his hand cleanly!)
-      if (isCast) {
-        const ang = (p.t && p.t.ang) || 0;
-        const posW = [p.prW[0] + Math.sin(ang) * 0.06, Math.max(0.62, p.prW[1] + 0.05), p.prW[2] + Math.cos(ang) * 0.06];
-        pyHands.push({ posW, inten: 0.78 + 0.48 * gl });
-        nextBalls3D.push({ posW, radW: 0.055 + 0.068 * gl, rot: [pySpinT * 6.0, pySpinT * 7.8, pySpinT * 4.5] });
-      }
-    }
-  }
-  const pyBalls = [];
-  if (typeof G !== 'undefined' && G && G.ccP) {
-    const fireCol = typeof CC_COL !== 'undefined' ? CC_COL.fire : '#fb923c';
-    for (const p of G.ccP) {
-      if (!p || p.done || p.k !== 'lob' || p.col !== fireCol) continue;
-      const cur = [p.x, Math.max(0.18, p.h), p.z];
-      let prev = pyBallPrev.get(p);
-      if (!prev) {
-        const vx = p.vx || 0, vh = p.vh || 0, vz = p.vz || 0;
-        const vl = Math.hypot(vx, vh, vz);
-        prev = vl > 1e-3 ? [cur[0] - (vx / vl) * 0.22, cur[1] - (vh / vl) * 0.22, cur[2] - (vz / vl) * 0.22] : [cur[0] - 0.22, cur[1], cur[2]];
-      }
-      pyBallPrev.set(p, cur.slice());
-      const sz = Math.sqrt(p.sz || 1);
-      pyBalls.push({ posW: cur, prevW: prev, rW: Math.max(0.26 * sz, 0.025 * wScale), inten: 1.24 });
-      nextBalls3D.push({ posW: cur, radW: 0.132 * sz, rot: [pySpinT * 8.0, pySpinT * 9.5, pySpinT * 6.5] });
-      if (pyBalls.length >= 12) break;
-    }
-  }
-  for (let i = activePySkips.length - 1; i >= 0; i--) {
-    const sk = activePySkips[i];
-    sk.age += dtM;
-    if (sk.age >= sk.dur) { activePySkips.splice(i, 1); continue; }
-    if (pyBalls.length < 12) {
-      const u = Math.min(1, sk.age / sk.dur);
-      const cur = [sk.x0 + (sk.x1 - sk.x0) * u, sk.h0 + (0.14 - sk.h0) * u + Math.sin(Math.pow(u, 0.90) * Math.PI) * sk.arc, sk.z0 + (sk.z1 - sk.z0) * u];
-      pyBalls.push({ posW: cur, prevW: sk.prevW, rW: sk.rW * 1.45, inten: 1.15 });
-      nextBalls3D.push({ posW: cur, radW: sk.rW, rot: [pySpinT * 11.5, pySpinT * 10.5, pySpinT * 8.5] });
-      sk.prevW = cur;
-    }
-  }
-  livePyBalls3D = nextBalls3D;
-  const pyPatches = [];
-  if (typeof G !== 'undefined' && G && G.hazards) {
-    for (const z of G.hazards) {
-      if (!z || z.k !== 'cc_glyph' || z.s !== 'fire' || !(z.t > 0)) continue;
-      if (z.src && z.src.def && z.src.def.unit !== 'cc_pyroclast') continue;
-      const e = Math.min(1, z.t / 0.5, (nowG - (z.born || 0)) / 0.25);
-      pyPatches.push({ x: z.x, z: z.z, rW: Math.max(0.38, z.r || 0.55), inten: Math.max(0.15, e) * 1.05 });
-      if (pyPatches.length >= 6) break;
-    }
-  }
-  const pyCones = [];
-  for (let i = activePyBreaths.length - 1; i >= 0; i--) {
-    const e = activePyBreaths[i];
-    if (!e.t || e.t.wrecked || !e.B || nowG > e.B.until + 0.30 || (e.t.ccxBreath && e.t.ccxBreath !== e.B)) {
-      activePyBreaths.splice(i, 1); continue;
-    }
-    const B = e.B, el = nowG - B.at;
-    if (el < 0.02) continue;
-    const reach = Math.min(1, Math.max(0, (el - 0.02) / 0.20));
-    const died = Math.min(1, Math.max(0, (nowG - (B.until - 0.05)) / 0.28));
-    const inten = reach * (1 - died) * 1.20;
-    if (inten > 0.03 && pyCones.length < 2) {
-      const topH = typeof towerTop === 'function' ? towerTop(e.t) * 0.80 : 0.84;
-      const noz = typeof ccHand === 'function' ? ccHand(e.t, topH) : [e.t.x, topH, e.t.y];
-      const R0 = B.r || 2.4;
-      const drop = (noz[1] - 0.22) * 0.85 / Math.max(0.5, R0);
-      const dl = Math.hypot(B.ux, -drop, B.uz) || 1;
-      pyCones.push({ posW: [noz[0], noz[1], noz[2]], dirW: [B.ux / dl, -drop / dl, B.uz / dl], lenW: R0 * (0.34 + 0.44 * reach), inten });
-    }
-  }
-  const pyPhx = [];
-  const nextComets3D = [];
-  for (let i = activePyComets.length - 1; i >= 0; i--) {
-    const cm = activePyComets[i];
-    cm.age += dtM;
-    if (cm.age < cm.lift) continue;
-    const tFall = cm.age - cm.lift;
-    const u = Math.min(1, tFall / cm.dur);
-    const acc = u * u * 0.44 + u * 0.56;
-    const sW = cm.startW, eW = cm.endW;
-    const curW = [sW[0] + (eW[0] - sW[0]) * acc, sW[1] + (eW[1] - sW[1]) * acc, sW[2] + (eW[2] - sW[2]) * acc];
-    cm.posW = curW;
-    cm.rot[0] += dtM * 4.6; cm.rot[1] += dtM * 3.4; cm.rot[2] += dtM * 3.9;
-    if (u >= 1) {
-      activePyComets.splice(i, 1);
-      continue;
-    }
-    nextComets3D.push({ posW: curW, fwdW: cm.fwdW, rot: cm.rot.slice() });
-    if (pyPhx.length < 2) {
-      pyPhx.push({ posW: curW, dirW: cm.fwdW, scaleW: 0.46, inten: smoothstepJS(0.10, 0.35, u) * 1.15 });
-    }
-  }
-  livePyComets3D = nextComets3D;
-  const pyBurns = [];
-  if (typeof G !== 'undefined' && G && G.creeps && (pyros.length || pyBalls.length || pyPatches.length || pyCones.length || pyPhx.length)) {
-    for (const c of G.creeps) {
-      if (!c || c.dead || !(c.burnT > 0)) continue;
-      if (c.burnSrc && c.burnSrc.def && c.burnSrc.def.unit !== 'cc_pyroclast') continue;
-      const rad = Math.max(0.16, (c.r || 0.22) * 1.05);
-      const hW = Math.max(0.45, (typeof hitH === 'function' ? hitH(c) * 1.35 : 0.75));
-      const fade = Math.min(1, c.burnT / 0.45);
-      pyBurns.push({ posW: [c.x, 0.06, c.y], rW: rad, hW, inten: (0.72 + 0.14 * Math.min(3, c.burnStack || 1)) * fade, seed: (c.id || 1) * 1.37 });
-      if (pyBurns.length >= 6) break;
-    }
-  }
+  const { hands: pyHands, balls: pyBalls, patches: pyPatches, cones: pyCones, phx: pyPhx, burns: pyBurns } = pyFrame || stagePyro();
 
   // Auto-center & size 3D fluid domain around ALL active Conclave units & spells
   if (!domainLocked) {
@@ -4238,13 +4736,27 @@ function buildAutoState(dtM) {
     for (const cr of pyCraters) if (Math.hypot(cr.x - uCx, cr.z - uCz) < 7.5) expand(cr.x, cr.z);
     const cx = (x0 + x1) * 0.5, cz = (z0 + z1) * 0.5;
     const span = Math.max(x1 - x0, z1 - z0);
-    const wantScale = Math.max(pyros.length ? 9.2 : 6.8, Math.min(18.0, span + (pyros.length ? 7.8 : 6.0)));
-    const curCx = wOrigin[0] + 0.5 * wScale, curCz = wOrigin[2] + 0.5 * wScale;
-    if (!domainCentered || Math.hypot(cx - curCx, cz - curCz) > 1.35 || Math.abs(wantScale - wScale) > 1.35) {
+    const fire = pyros.length || pyBalls.length || pyCones.length || pyPhx.length || pyPatches.length;
+    const tight = fire && pyros.length === 1 && !mages.length && !blades.length &&
+      !maren && !activePyComets.length && !pyPhx.length;
+    const floor = tight ? 7.92 : fire ? 9.8 : 6.8;
+    const wantScale = Math.max(floor, Math.min(18, span + (tight ? 4.25 : fire ? 5.6 : 6)));
+    const curCx = wOrigin[0] + .5 * wScale, curCz = wOrigin[2] + .5 * wScale;
+    // Keep the grid stationary while a projectile is crossing the board.
+    // Otherwise the old fluid moves with the bounds of each new emitter.
+    const inside = Math.max(curCx - x0, x1 - curCx, curCz - z0, z1 - curCz) < wScale * .39;
+    const shifted = Math.hypot(cx - curCx, cz - curCz) > .68 || Math.abs(wantScale - wScale) > .68;
+    // A distant caster may leave. Reclaim detail once the fire is out.
+    const settle = !pyHands.length && !pyBalls.length && !pyCones.length && !pyPhx.length &&
+      !pyPatches.length && !pyBurns.length && !activeImpacts.length && (!sim || pyTime() >= (sim.fireUntil || 0));
+    const recenter = fire ? (!inside && shifted) || wScale < floor-.48 || (settle && wScale > wantScale+1.1) :
+      Math.hypot(cx - curCx, cz - curCz) > 1.35 || Math.abs(wantScale - wScale) > 1.35;
+    if (!domainCentered || recenter) {
       setCenter(cx, cz, wantScale);
       domainCentered = true;
     }
   }
+
 
   // Advance Maren Vey trails, Severing Arc wave, Unbound Blade wheel & dual Catmull-Rom blade ribbons
   let mvState = null;
@@ -4354,11 +4866,11 @@ function buildAutoState(dtM) {
   const impacts = [];
   for (let i = activeImpacts.length - 1; i >= 0; i--) {
     const im = activeImpacts[i];
-    im.age += dtM;
+    im.age = im.palId === 3 ? Math.max(0, nowG - im.at) : im.age + dtM;
     if (im.age >= im.dur) { activeImpacts.splice(i, 1); continue; }
     const k = im.age / im.dur;
-    const inten = Math.min(3.5, im.power * Math.pow(1 - k, 1.35));
-    impacts.push({ posW: im.posW, packedInten: (im.palId || 0) * 4.0 + inten, dirW: im.dirW || null, cometHit: !!im.cometHit, skipHit: im.skipHit || 0, prog: k });
+    const inten = Math.min(3.5, im.power * Math.pow(1 - k, im.palId === 3 ? .93 : 1.35));
+    impacts.push({ posW: im.posW, packedInten: (im.palId || 0) * 4.0 + inten, dirW: im.dirW || null, cometHit: !!im.cometHit, radiusW: im.radiusW, skipHit: im.skipHit || 0, prog: k });
   }
 
   // Assemble Mageling palms — crisp fingertip glint ONLY while actively casting (zero idle smoke!)
@@ -4427,11 +4939,35 @@ function buildAutoState(dtM) {
     }
   }
 
-  const pyState = (pyHands.length || pyBalls.length || pyPatches.length || pyCones.length || pyPhx.length || pyBurns.length)
-    ? { hands: pyHands, balls: pyBalls, patches: pyPatches, cones: pyCones, phx: pyPhx, burns: pyBurns }
-    : null;
+  const pyState = (pyHands.length || pyBalls.length || pyPatches.length || pyCones.length || pyPhx.length || pyBurns.length) ? pyFrame : null;
 
   return { palms, missiles, orbs, impacts, slams, sbBlades, sbArcs, rifts, thrown, maren: mvState, pyro: pyState };
+}
+
+// Return null on ordinary frames. A full reset samples outside the old box.
+function gridChange(s) {
+  if (!s.origin) return null;
+  if (s.flush) return [2, 2, 2, 1];
+  if (s.origin === wOrigin || domainLocked) return null;
+  const delta = wOrigin.map((x, i) => (x - s.origin[i]) / s.scale);
+  const ratio = wScale / s.scale;
+  return Math.abs(ratio - 1) + Math.hypot(...delta) > .00001 ? [...delta, ratio] : null;
+}
+function regrid(enc, s) {
+  const pass = enc.beginComputePass();
+  pass.setPipeline(pipes.regrid.pipe);
+  pass.setBindGroup(0, g0Sim);
+  pass.setBindGroup(1, s.bg.regrid);
+  pass.dispatchWorkgroups(...s.wgVel);
+  pass.setPipeline(pipes.regridFlow.pipe);
+  pass.setBindGroup(1, s.bg.regridFlow);
+  pass.dispatchWorkgroups(...s.wg);
+  pass.end();
+  enc.copyTextureToTexture({texture:s.velT}, {texture:s.vel0}, s.velDims);
+  enc.copyTextureToTexture({texture:s.sclT}, {texture:s.scl0}, s.dims);
+  enc.copyTextureToTexture({texture:s.flowA1}, {texture:s.flowA0}, s.dims);
+  enc.copyTextureToTexture({texture:s.flowB1}, {texture:s.flowB0}, s.dims);
+  histFrames = 0;
 }
 
 function uploadScene(st) {
@@ -4466,10 +5002,25 @@ function uploadScene(st) {
     ccData[164 + o] = sp[0]; ccData[165 + o] = sp[1]; ccData[166 + o] = sp[2]; ccData[167 + o] = (ob.rW || 0.22) / wScale;
     ccData[180 + o] = ob.inten || 0; ccData[181 + o] = ob.swirl || 1.6; ccData[182 + o] = ob.pull || 0.5; ccData[183 + o] = ob.isMoon || 0;
   }
+  ccData[1120] = 1 / wScale;
+  ccData[1121] = pyTime();
+  // With no other palette present, cool wisps with almost no remaining
+  // tracer are still fire. Give previous arcane effects time to leave.
+  const other = nP || nM || nO || nB || nA || nT || nR || nS || mv || imps.some(i => i.packedInten < 12);
+  if (sim && other) sim.lastArc = simTime;
+  const onlyFire = !other && (py || nI || framePyros.length) &&
+    (!sim || sim.lastArc == null || simTime - sim.lastArc > .75);
+  ccData[1122] = onlyFire ? 1 : 0;
+  if (sim && sim.mapChange) ccData.set(sim.mapChange, 1196);
   // Shared 4-Unit Impacts (offsets 196..219, w = palId*4 + inten) + Directional Fan (offsets 1096..1119)
   for (let i = 0; i < nI; i++) {
     const im = imps[i], sp = worldToSim(im.posW), o = i * 4;
     ccData[196 + o] = sp[0]; ccData[197 + o] = sp[1]; ccData[198 + o] = sp[2]; ccData[199 + o] = im.packedInten || 0;
+    if (im.packedInten >= 12) {
+      ccData[1124 + o] = im.prog || 0;
+      ccData[1126 + o] = (im.radiusW || 0) / wScale;
+      ccData[1125 + o] = (im.posW[0] * 3.79 + im.posW[2] * 5.03) % 17;
+    }
     if (im.skipHit) {
       ccData[1096 + o] = (im.skipHit >= 2 ? 0.72 : 0.56) / wScale;
       ccData[1097 + o] = im.prog || 0;
@@ -4569,6 +5120,10 @@ function uploadScene(st) {
     for (let i = 0; i < nPB; i++) {
       const b = bs[i], sp = worldToSim(b.posW), spp = worldToSim(b.prevW || b.posW), o = i * 4;
       ccData[896 + o] = sp[0]; ccData[897 + o] = sp[1]; ccData[898 + o] = sp[2]; ccData[899 + o] = (b.rW || 0.16) / wScale;
+      const axis = b.axis || [sp[0] - spp[0], sp[1] - spp[1], sp[2] - spp[2]];
+      const d = Math.hypot(...axis) || 1;
+      ccData[1148 + o] = axis[0] / d; ccData[1149 + o] = axis[1] / d; ccData[1150 + o] = axis[2] / d;
+      ccData[1151 + o] = b.skip ? -Math.max(.001, b.u) : (b.u == null ? 1 : b.u);
       ccData[944 + o] = spp[0]; ccData[945 + o] = spp[1]; ccData[946 + o] = spp[2]; ccData[947 + o] = b.inten || 0;
     }
     for (let i = 0; i < nG; i++) {
@@ -4600,10 +5155,24 @@ function tick(dtReal, invVP, vp, glCanvas, st, forceOneStep) {
   if (glCanvas) captureBackground(glCanvas);
   const enc = device.createCommandEncoder();
   const [X, Y, Z] = sim.dims, cell = 1 / X;
+  sim.mapChange = gridChange(sim);
+  if (sim.mapChange) regrid(enc, sim);
+  sim.origin = wOrigin; sim.scale = wScale; sim.flush = false;
   let stepped = false;
   if (!paused || forceOneStep) {
-    const step = 1 / 60;
-    simAcc = forceOneStep ? step : Math.min(simAcc + dtReal * S.timeScale, step * 1.5);
+    // Follow game time through pauses, hit-stop and fast-forward. Bound the
+    // solver to one dispatch per draw. Keep the lab's fixed-step path intact.
+    const now = pyTime();
+    if (st.pyro || activeImpacts.some(e => e.palId === 3)) sim.fireUntil = now + .68;
+    const hasFire = !externalStateFn && now < sim.fireUntil;
+    let step = 1 / 60;
+    if (hasFire) {
+      const elapsed = forceOneStep ? pyFrameDt || dtReal || step : pyFrameDt;
+      simAcc = Math.min(1 / 30, (forceOneStep ? 0 : simAcc) + elapsed);
+      step = Math.max(1 / 121, simAcc);
+    } else {
+      simAcc = forceOneStep ? step : Math.min(simAcc + dtReal * S.timeScale, step * 1.5);
+    }
     if (simAcc >= step) {
       uploadScene(st);
       pData.set([X, Y, Z, step, simTime, S.burnRate, S.gasExpansion, S.buoyancy, S.cooling, S.smokeProd, S.oxygen, S.persistence,
@@ -4679,9 +5248,12 @@ function hookRender() {
     const nowPre = performance.now();
     const isForcedPre = forcedStepDt > 0;
     const dtRealPre = isForcedPre ? forcedStepDt : Math.min(Math.max((nowPre - lastNow) / 1000, 1 / 240), 0.05);
-    const gPausedPre = typeof G !== 'undefined' && G && (G.paused || G.hold);
-    const dtMPre = gPausedPre ? 0 : dtRealPre * S.timeScale * (typeof G !== 'undefined' && G && G.spd ? G.spd : 1);
-    if (userEnabled && !failed) stepPyGround(dtMPre);
+    pyFrame = null;
+    const clock = pyTime();
+    pyFrameDt = pyLastTime == null ? 0 : Math.max(0, Math.min(.1, clock - pyLastTime));
+    pyLastTime = clock;
+    if ((userEnabled && !failed) || activePyComets.length || pyCraters.length || pyRings.length || pyClods.length)
+      stepPyGround(pyFrameDt);
     const res = _origRV.apply(this, arguments);
     if (!userEnabled || failed) {
       if (visState) { setCanvasVis(false); visState = false; }
@@ -4706,17 +5278,31 @@ function hookRender() {
       if (!booting) init();
       return res;
     }
-    if (!visState) {
-      setCanvasVis(true);
-      visState = true;
-      histFrames = 0;
-    }
     if (typeof RD !== 'undefined' && RD && RD.inv && RD.vp) {
       const glCv = document.getElementById('cv');
       const gPaused = typeof G !== 'undefined' && G && (G.paused || G.hold);
       const dtM = gPaused ? 0 : dtReal * S.timeScale * (typeof G !== 'undefined' && G && G.spd ? G.spd : 1);
       const st = hasCustom ? externalStateFn(dtReal, frameMages, frameBlades, frameMaren, framePyros) : buildAutoState(dtM);
-      if (st) tick(gPaused ? 0 : dtReal, RD.inv, RD.vp, glCv, st, isForced);
+      if (!st) return res;
+      // A lone idle Pyro needs neither a background copy nor a pressure
+      // solve. Keep the current grid allocated for the next ignition.
+      const idleFire = !isForced && !hasCustom && framePyros.length && !frameMages.length &&
+        !frameBlades.length && !frameMaren && !st.pyro && !st.impacts.length && !st.slams.length &&
+        !st.missiles.length && !st.orbs.length && !st.thrown.length && !st.rifts.length && !st.maren &&
+        sim && clock >= (sim.fireUntil || 0);
+      if (idleFire) {
+        if (visState) {
+          setCanvasVis(false); visState = false;
+          sim.flush = true; sim.lastArc = null; simAcc = 0;
+        }
+        return res;
+      }
+      if (!visState) {
+        setCanvasVis(true);
+        visState = true;
+        histFrames = 0;
+      }
+      tick(gPaused ? 0 : dtReal, RD.inv, RD.vp, glCv, st, isForced);
     }
     return res;
   };
@@ -4732,7 +5318,7 @@ return {
   onArcaneImpact, onOrbFeed, onOrbThrow, onOrbBurst, onTidemoonCollapse,
   onSpellbladeLunge, onWardSplitter, onThrownRiftblade,
   onMarenImpact, onMarenSevering, onMarenRiftHop, onMarenUnbound,
-  onPyroBurst, onPyroSkipHop, onPyroSkipImpact, onPyroBreath, onPyroPhoenix, onPyroComet, onPyroCometImpact, clearTransient,
+  stagePyro, stagePyroFallback, onPyroBurst, onPyroSkipHop, onPyroSkipImpact, onPyroBreath, onPyroPhoenix, onPyroComet, onPyroCometImpact, clearTransient,
   enabled: () => userEnabled && !failed,
   active: () => userEnabled && ready && !failed,
   setEnabled: v => {
