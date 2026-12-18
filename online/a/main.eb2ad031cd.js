@@ -1,4 +1,4 @@
-const BUILD_TAG = '089b1546+@2026-12-17';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'fce4133e+@2026-12-18';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -13807,7 +13807,11 @@ FORCE_ATTACK.cc_missile = function (t, st, tg, pow, echo) {
     for (let q = 0; q < 6 && pool.length; q++) { const c = pool[q % pool.length]; G.delayed.push({ t: q * .05, fn: () => { if (ccAlive(t) && !c.dead) ccMissile(t, t.st || st, c, pow * .8, { spread: 1.6 }); } }); }
     t.ccTorrentAt = G.time; t.recoil = 1; ccEv('cap:ccTorrent'); return;
   }
-  if (!echo) sfx('arcmissile');   // (the strike was silent)
+  if (!echo) {
+    const orb = typeof ccxFeedTarget === 'function' && ccxFeedTarget(t);
+    if (orb) sfx('mageFeed', orb);
+    else sfx('arcmissile');
+  }
   L.forEach((c, v) => ccMissile(t, st, c, v ? 1 : pow));
   if (C.ccTwin && !echo && n % (6 - C.ccTwin) === 0) G.delayed.push({ t: .09, fn: () => { if (ccAlive(t) && !tg.dead) ccMissile(t, t.st || st, tg, 1); } });   // Twin Casting
   const p = st.pw || {};
@@ -14810,7 +14814,7 @@ Object.assign(UNIT_KITS, {
       pick(t, st, ab) { const L = abFoes(t, st, abReach(t, st, ab)); return L.length ? L.sort(abByTough).slice(0, 3) : null; },
       cast(t, st, L, ab) {
         const k = ccCast(t, ab), n = byT(ab.by.n, t); sfx('arcBarrage');
-        for (let q = 0; q < n; q++) { const c = L[q % L.length]; G.delayed.push({ t: .1 + q * .07, fn: () => { if (!c.dead && abLive(t)) ccMissile(t, t.st || st, c, .3 * k, { spread: 1.8, barrage: 1 }); } }); }
+        for (let q = 0; q < n; q++) { const c = L[q % L.length]; G.delayed.push({ t: .1 + q * .07, fn: () => { if (!c.dead && abLive(t)) { ccMissile(t, t.st || st, c, .3 * k, { spread: 1.8, barrage: 1 }); sfx('mageDart', q); } } }); }
       } },
     { id: 'cc_grandorb', name: 'Grand Orb', short: 'Orb', glyph: 'orbbig', hue: '#e0c8ff', mana: 110, cd: 14, busy: .7, research: { cost: 90, time: 30 },
       by: { mult: [3, 3, 3.25, 3.25, 3.5, 3.5] },
@@ -33608,13 +33612,13 @@ ccxAdd('cc_mageling', { id: 'cc_tidemoon', name: 'Tidemoon', short: 'Tidemoon', 
       ccxMoonStop(zn.vfx); if (!abLive(t)) return; const s = t.st || st, m = byT(ab.by.mult, t);
       if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.active()) CONCLAVE_WGPU.onTidemoonCollapse(x, z, r);
       abAoe(() => { for (const [c] of zn.caught) { if (c.dead || c.ent || !canTarget(t, s, c) || Math.hypot(c.x - x, c.y - z) > r + .8) continue; ccAb(t, s, c, m, k, { type: 'arcane' }); } });
-      G.shake = Math.max(G.shake, .07); sfx('glaiveHit', 1);
+      G.shake = Math.max(G.shake, .07); sfx('mageCollapse', zn);
     });
     sfx('arcgather', 0);
   },
   zone(t, st, z) {
     if (G.time < z.spring) return;
-    if (!z.sprung) { z.sprung = 1; sfx('phase', 1); }
+    if (!z.sprung) { z.sprung = 1; if (abLive(t)) sfx('magePull', z); }
     if (!abLive(t)) { ccxMoonStop(z.vfx); return; }   // (the caster lost: the film collapses at once)
     const dt = z.every;
     for (const c of G.creeps) {   // caught: inside its field and near it along the road
@@ -33632,9 +33636,11 @@ ccxAdd('cc_mageling', { id: 'cc_tidemoon', name: 'Tidemoon', short: 'Tidemoon', 
   } });
 // Gathering Orb: the orbs gathering now, and the Magelings' strikes that feed them
 const ccxOrbOf = t => (G.ccxOrbs || []).find(o => o.until > G.time && o.t && G.towers.includes(o.t) && Math.hypot(o.t.x - t.x, o.t.y - t.y) <= 2.05) || null;
+// Share the receiving Orb rule between the basic launch sound and the absorbed missile.
+const ccxFeedTarget = t => !AB_NOW && t && t.def && t.def.unit === 'cc_mageling' && G.ccxOrbs && G.ccxOrbs.length ? ccxOrbOf(t) : null;
 { const m0 = ccMissile;
   ccMissile = function (t, st, c, pow, o) {
-    const orb = !AB_NOW && t && t.def && t.def.unit === 'cc_mageling' && G.ccxOrbs && G.ccxOrbs.length ? ccxOrbOf(t) : null;
+    const orb = ccxFeedTarget(t);
     if (!orb) return m0.apply(this, arguments);
     orb.store += (st.dmg || 0) * (pow || 1); orb.n++; orb.lastT = G.time;
     if (orb.t !== t && !orb.from.includes(t)) orb.from.push(t);
@@ -33643,9 +33649,10 @@ const ccxOrbOf = t => (G.ccxOrbs || []).find(o => o.until > G.time && o.t && G.t
   }; }
 function ccxOrbThrow(orb) {
   const t = orb.t, ab = ABIL.cc_grandorb; G.ccxOrbs = (G.ccxOrbs || []).filter(o => o !== orb);
-  if (!abLive(t)) return; const st = t.st || effStats(t), reach = abReach(t, st, ab) + .5;
+  if (!abLive(t)) { sfx('mageCancel', orb); return; }
+  const st = t.st || effStats(t), reach = abReach(t, st, ab) + .5;
   const L = abFoes(t, st, reach), cr = L.length ? abCrowd(L, CCX.ORB_R) : null, c = cr ? (cr.n > 1 ? cr.c : abToughest(L)) : null;
-  if (!c) { ccxFx(ab.id, t, null, C => CCX_FX.orbFizzle(C, orb)); return; }
+  if (!c) { sfx('mageCancel', orb); ccxFx(ab.id, t, null, C => CCX_FX.orbFizzle(C, orb)); return; }
   const x = c.x, z = c.y, d = Math.hypot(x - t.x, z - t.y), T = .3 + d * .06, m = byT(ab.by.mult, t);
   const store0 = Math.max(orb.store, (st.dmg || 0) * 1.5) * CCX.ORB_STORE, R0 = CCX.ORB_R + .05 * Math.min(8, orb.n) * ccxCap(st, 'ccxOrbWide');
   t.ang = Math.atan2(x - t.x, z - t.y); t.ccxOrbThrowAt = G.time;
@@ -33663,9 +33670,9 @@ function ccxOrbThrow(orb) {
       if (q.dead) return; ccMark(q, 'arcane', t); for (const sc of schools) ccMark(q, sc, t);
     }));
     ccxFx(ab.id, t, null, C => CCX_FX.orbBurst(C, ix, iz, R0, orb));
-    G.shake = Math.max(G.shake, .1); sfx('boom', .7);
+    G.shake = Math.max(G.shake, .1); sfx('mageOrbHit');
   });
-  sfx('arcOrbThrow');
+  sfx('arcOrbThrow', orb);
 }
 ccxSwap('cc_mageling', { id: 'cc_grandorb', name: 'Gathering Orb', short: 'Orb', glyph: 'orbbig', hue: '#e0c8ff', mana: 110, cd: 14, noLock: 1, research: { cost: 90, time: 30 }, pref: 'grouped',
   by: { mult: [2.8, 2.8, 3, 3, 3.2, 3.2], gather: [2.5, 2.5, 2.5, 2.5, 2.5, 2.5] },
@@ -33678,7 +33685,7 @@ ccxSwap('cc_mageling', { id: 'cc_grandorb', name: 'Gathering Orb', short: 'Orb',
     (G.ccxOrbs || (G.ccxOrbs = [])).push(orb); t.ccxOrbT = orb.until;
     ccxFx(ab.id, t, t, C => CCX_FX.orbGather(C, t, orb));
     G.delayed.push({ t: g, fn: () => ccxOrbThrow(orb) });
-    sfx('arcgather', 1);   // (was 'arcane': high-pitched)
+    sfx('mageGather', orb);
   } });
 
 /* =====================================================================================================
@@ -36386,7 +36393,7 @@ const WIND_SPELLS = {
   cc_grandorb: { hold: true,
     cancel(t) {   // the Gathering Orb (forces_zxc_conclave_cool.js): the orb goes out, her strikes land again
       const orbs = (typeof G !== 'undefined' && G.ccxOrbs) || [];
-      for (const o of orbs) if (o.t === t) { if (typeof ccxFx === 'function' && typeof CCX_FX !== 'undefined' && CCX_FX.orbFizzle) ccxFx('cc_grandorb', t, null, C => CCX_FX.orbFizzle(C, o)); }
+      for (const o of orbs) if (o.t === t) { if (typeof sfx === 'function') sfx('mageCancel', o); if (typeof ccxFx === 'function' && typeof CCX_FX !== 'undefined' && CCX_FX.orbFizzle) ccxFx('cc_grandorb', t, null, C => CCX_FX.orbFizzle(C, o)); }
       G.ccxOrbs = orbs.filter(o => o.t !== t); t.ccxOrbT = null;
     } },
 };
@@ -79321,7 +79328,7 @@ const AudioSys = (() => {
     use(L);
     // (the tab hidden: the song plays on, written well ahead because a hidden tab's timers fire about once a second; the
     // ambience rests)
-    if (pref.sfx && !bgTab) try { ambRun(ctx.currentTime + .4); } catch (e) {}
+    if (pref.sfx && !pref.soloSfx && !bgTab) try { ambRun(ctx.currentTime + .4); } catch (e) {}
     const M = L.M;
     if (!pref.music) { M.next = Math.max(M.next, ctx.currentTime + .1); reap(); return; }
     M.int = wantInt; M.calm = wantCalm && !wantInt;
@@ -80066,6 +80073,91 @@ const AudioSys = (() => {
   S.arcBarrageHit = () => { firePlay('arcBarHitMix', AB_VOL[1], 1); };
   // the Gathering Orb hurled (owner, 15 Nov 2026: "Grand Orb - Sound Mixes"), in place of 'phase'; the gather hum and the burst stay
   S.arcOrbThrow = () => { if (!firePlay('arcOrbMix', .26, .3)) S.phase && S.phase(1); };
+  // Mageling. Decode once on audio unlock. Keep the existing cues available
+  // when the split asset hasn't arrived or MPEG playback isn't supported.
+  const mageBuf = Object.create(null);
+  let mageLoading;
+  function mageWarm() {
+    if (!ctx || typeof MAGE_ARC_TAKES === 'undefined') return Promise.resolve(false);
+    if (!mageLoading) {
+      mageLoading = Promise.all(Object.entries(MAGE_ARC_TAKES).map(async ([key, data]) => {
+        try {
+          const raw = atob(data), bytes = new Uint8Array(raw.length);
+          for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+          mageBuf[key] = await ctx.decodeAudioData(bytes.buffer);
+          return true;
+        } catch (e) { return false; }
+      })).then(results => results.every(Boolean));
+    }
+    return mageLoading;
+  }
+  function mageHush(only, cast) {
+    if (!L || !L.mage) return;
+    const t = ctx.currentTime;
+    for (const [name, lane] of Object.entries(L.mage)) {
+      if (only && only !== name) continue;
+      for (const voice of lane.active) {
+        if (only && voice.cast !== cast) continue;
+        const { src, gain } = voice;
+        gain.setTargetAtTime(0, t, .003);
+        src.stop(t + .012);
+        lane.active.delete(voice);
+      }
+      if (!only) delete L.last['mage.' + name];
+    }
+  }
+  function mageCue(name, clips, volume, gap, cap, variation, fallback) {
+    const old = fallback || S[name];
+    S[name] = arg => {
+      const lanes = E.mage || (E.mage = {});
+      const lane = lanes[name] || (lanes[name] = { n: 0, active: new Set() });
+      const key = clips[lane.n % clips.length], buf = mageBuf[key];
+      if (E === L && (name === 'arcOrbThrow' || name === 'mageCollapse'))
+        mageHush(name === 'arcOrbThrow' ? 'mageGather' : 'magePull', arg);
+      if (!buf) { if (!mageLoading) mageWarm(); if (old) old(arg); return; }
+      if (lane.active.size >= cap || !ok('mage.' + name, gap)) return;
+      // Pitch/pan cycles are independent of gameplay randomness. Keep the
+      // full charge in time, and stop its swell on an early release at 2x.
+      const n = lane.n++, sign = n % 2 ? 1 : -1;
+      let pan = sign * [0, .12, .08, .04, .09][n % 5];
+      let rate = 1 + [0, .8, -.43, .27, -.91, .53, -.2][n % 7] * variation;
+      if (name === 'mageDart') {
+        rate = [.92, 1.02, .98, 1.09, 1.04, 1.13, 1.08][(arg >>> 0) % 7];
+        pan = (arg % 2 ? .34 : -.34);
+      }
+      const src = C.createBufferSource(), gate = gn(1), t = now(), end = t + buf.duration / rate;
+      src.buffer = buf;
+      src.playbackRate.value = rate;
+      src.connect(gate);
+      out(gate, volume / (E.trim || 1), { pan }, t, end);
+      const voice = { src, gain: gate.gain, cast: arg };
+      src.onended = () => { lane.active.delete(voice); src.disconnect(); gate.disconnect(); };
+      src.start(t);
+      track(src, end);
+      lane.active.add(voice);
+    };
+  }
+  // Absorbed missiles have their own quieter launch. Keep distant Magelings independent.
+  mageCue('mageFeed', ['feed1','feed2','feed0'], .0648, .14, 3, 0, S.arcmissile);
+  mageCue('arcmissile', ['bolt0','bolt1','bolt2'], .159, .14, 3, .032);
+  mageCue('arcMissileHit', ['sting0','sting1'], .207, .135, 3, .045);
+  mageCue('arcBarrage', ['barrage'], .226, .36, 2, .034);
+  mageCue('mageDart', ['dart'], .067, .036, 6, 0);
+  mageCue('arcBarrageHit', ['strike'], .227, .61, 2, .042);
+  mageCue('mageScatter', ['scatter'], .061, .046, 5, .068);
+  const mageStrike = S.arcBarrageHit;
+  S.arcBarrageHit = () => { mageStrike(); S.mageScatter(); };
+  const mageGatherOld = S.arcgather;
+  mageCue('mageMoon', ['moon'], .158, .32, 2, 0, () => mageGatherOld(0));
+  mageCue('magePull', ['tide'], .143, .38, 2, 0, () => S.phase(1));
+  mageCue('mageCollapse', ['eclipse'], .24, .28, 2, 0, () => S.glaiveHit(1));
+  mageCue('mageGather', ['gather'], .146, .56, 2, 0, () => mageGatherOld(1));
+  S.mageCancel = orb => {
+    if (E === L) { mageHush('mageGather', orb); mageHush('mageFeed', orb); }
+  };
+  S.arcgather = big => big ? S.mageGather() : S.mageMoon();
+  mageCue('arcOrbThrow', ['hurl'], .19, .28, 2, 0);
+  mageCue('mageOrbHit', ['nova'], .246, .3, 2, 0, () => S.boom(.7));
   // the Briarwarden's spells (owner, 15 Nov 2026: "Briarwarden · Mothcloud / Grasping Thicket / Wither - Sound Mixes"): each the owner's full
   // mix, its own timing kept, played as the spell is cast; the old sound only if the take is missing
   const BRW_VOL = { brMothMix: .22, brThicketMix: .2, brWitherMix: .16 };
@@ -80479,13 +80571,14 @@ const AudioSys = (() => {
     try { ctx = new AC({ latencyHint: 'interactive' }); } catch (e) { try { ctx = new AC(); } catch (e2) { ctx = null; return; } }
     try { L = engine(ctx); use(L); musicBuild(); ambBuild(L); timer = setInterval(musicTick, 70); }
     catch (e) { L = null; }
+    if (L) mageWarm();
     if (ctx.sampleRate) { decodeCries(ctx.sampleRate); decodeSong(ctx.sampleRate); }   // match the sound card, so the recordings play without resampling
     if (ctx.state !== 'running') ctx.resume().catch(() => {});
   }
   const stRegs = [];
   function savePref() { try { localStorage.setItem('runehold.audio', JSON.stringify(pref)); } catch (e) {} }
   return {
-    init, pref, unitVoice: playUnitVoice, stopUnitVoice, wolfDie: v => { WOLF_DIE = v; }, frostUp: v => { FROST_UP = v; }, frostWind: v => { FROST_WIND = v; }, frostLow: v => { FROST_LOWV = v; },
+    init, pref, mageWarm, mageHush, unitVoice: playUnitVoice, stopUnitVoice, wolfDie: v => { WOLF_DIE = v; }, frostUp: v => { FROST_UP = v; }, frostWind: v => { FROST_WIND = v; }, frostLow: v => { FROST_LOWV = v; },
     ready: () => !!ctx && ctx.state === 'running',
     wrOwn: () => { try { return !!ctx && !!S.wrOwn && S.wrOwn(); } catch (e) { return false; } },   // (the Windrunners' own arrow strikes are loaded: game.js leaves out their arrowIn)
     play(name, arg, lv) {
@@ -89328,6 +89421,7 @@ function m3dTerrain(D, trees) {
     sp[k * 3] = road; sp[k * 3 + 1] = moss; sp[k * 3 + 2] = rock;
     let roots = 0; for (const g of M3D.giantsB || []) { const d = Math.hypot(x - g.x, z - g.z) / (edgeTrunkR(g) * 3.2); if (d < 1) roots = Math.max(roots, 1 - d); }
     ae[k * 4] = ao; ae[k * 4 + 1] = out <= 0 ? 0 : out / 1.4 + cp * .6; ae[k * 4 + 2] = roots; ae[k * 4 + 3] = ns ? 1 - m3dSs(-.3, .35, ns.d) : 0;
+    if (D.floor) D.floor(x, z, sp, ae, k);
   }
   const idx = new Uint32Array(nx * nz * 6); let q = 0;
   for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) { const a = j * (nx + 1) + i, b = a + 1, c = a + nx + 1, d = c + 1; idx[q++] = a; idx[q++] = c; idx[q++] = d; idx[q++] = a; idx[q++] = d; idx[q++] = b; }
@@ -89841,7 +89935,7 @@ function buildMap3d(id) {
   terrain.water = water; M3D_BUILT[id] = D;
   return { ground: null, terrain, wild: pr.wild, deco: pr.deco, trees: tr.groups, fx: FX };
 }
-for (const id of Object.keys(M3D_DEFS)) {
+function registerMap3d(id) {
   const D = M3D_DEFS[id];
   THEMES[id] = {
     id, sunDir: nrm3([.24, .6, -.67]), sunCol: [1.5, 1.1, .7], sky: [.2, .26, .44], gnd: [.1, .14, .1], fogHex: '#173843',
@@ -89852,6 +89946,7 @@ for (const id of Object.keys(M3D_DEFS)) {
     build: () => buildMap3d(id),
   };
 }
+for (const id of Object.keys(M3D_DEFS)) registerMap3d(id);
 if (M3D_FORCE && !MAPS[M3D_FORCE]) MAPS[M3D_FORCE] = { name: M3D_DEFS[M3D_FORCE].name, blurb: M3D_DEFS[M3D_FORCE].blurb, entry: M3D_DEFS[M3D_FORCE].entry || M3D_ENTRY };   // (a 3D map with its own way in: Greatroot Way's 3D version)
 
 /* ---------- per frame: the worn road under the live path, and the water's wisps and spray ---------- */
@@ -89911,6 +90006,113 @@ function m3dFrame(dt) {
       QADD.bill(RD, b.x, b.y + .2, b.z, .8, .5, [wc[0], wc[1], wc[2], (.07 + .03 * Math.sin(vt * 2 + i)) * wk], 1, 0);
     }
   }
+}
+
+/* Starbough Glade. The approach curls behind a rooted elder, then crosses
+   a fern bank. The river runs outside the flat eleven-column battle grid. */
+const STARBOUGH = {
+  ...M3D_DEFS.greatroot3d,
+  name: 'Starbough Glade', blurb: 'The heartwood of the wood elves', seed: 27117,
+  entry: [[1.2, -10.5], [2.2, -8], [3.9, -6.5], [6.4, -5.4], [7.1, -4.1], [6.65, -2.9], [5.5, -1.8]],
+  wayW: 1.08, keep: [[2.4, -10, 8.3, -2]], fit: [-6.8, ROWS + 1.3], fitPts: [[3.6, 3.4, -4.7]],
+  cliff: null, skyPaint: null, bendR: 7.6, bank: .56, hill: 1.12, crag: .95,
+  barkName: 'starbough_bark', glint: [1.45, .7, .58, .7], mist: ['#739eda', .155],
+  tone: { c: [[.51, .72, .74], [.57, .78, 1.17], [1.12, 1.05, .83],
+    [.62, .82, 1.05], [.013, .03, .066], [0, 0, 0]], k: [1, 0, 1, .62] },
+  water: { ...M3D_DEFS.greatroot3d.water, deep: '#124078', shal: '#6bf2de', glow: '#26dcd7',
+    glowI: .68, wisps: .68, take: [3.8, 1.05, .65, .86] },
+  streams: [{
+    pts: [[21, -14], [18, -10], [17.3, -7.1], [15.3, -5], [14.2, -3.4],
+      [14.9, -1.6], [16, .4], [15.4, 2.6], [13.6, 4.5], [13.2, 6.3],
+      [14.4, 8.5], [16.5, 9.8], [17.6, 11], [17.1, 13.5], [15.1, 16], [16.2, 20]],
+    w: [.48, .56, .62, .55, .72, .53, .8, .55, .43, .76, .7, 1.08, 1.35, .78, .65, .89],
+    poolK: 1.38, falls: [[2, .48], [4, .35], [7, .45], [10, .32]],
+  }],
+  // Alternating the two TreeForge root meshes keeps the broad feet distinct.
+  elders: [[3.1, -4.1, 36, 1.7, 0, 1], [10.6, -6.3, 43, 4.3],
+    [-4.5, 2.8, 48, .75], [-9, -3, 34, 3.9, 0, 1], [-14, 7.9, 49, 2.3],
+    [-8.2, 13.6, 45, 5.2, 0, 1], [-12, 18, 39, 4.2], [-18, 5, 51, .7, 1],
+    [19.7, 2.3, 46, 2.5, 0, 1], [25.2, 9.3, 49, 5.4], [21.4, 14.8, 44, 1.1],
+    [25, 17.1, 46, 2.4, 1, 1], [-2.2, -8.4, 34, .75, 1], [6.8, -11.3, 36, 2, 1, 1],
+    [13.8, -12.2, 47, 3.1, 1], [-12.1, -11, 46, 4.7, 1], [24, -7, 46, 1.9, 1]],
+  giantFade: [37, 51, .78], clusterN: 100, clusterOut: 9, clusterMax: 14,
+  boughs: { sp: 'oak', per: 3, h: [6.4, 16], size: [2.8, 5.6] },
+  stones: [[-2.2, 1, .67], [-2.8, 6, .88], [-4, 7.4, .57], [-3, 11.9, .6], [-8, 10, .8],
+    [12.9, .5, .7], [17.6, 4.8, .82], [12.65, 9.4, .47], [19.2, 13, .74]],
+  flowers: ['#bb75ff', '#f39aca', '#9792ff', '#d670e4', '#9e78ea'],
+  fern: ['#50996a', '#358777', '#83ad53', '#58a38b'], fly: [.49, 1, .97],
+  k: [99, 0, .88, .28],   // faint wear on the changing enemy route
+  floor: starboughFloor,
+  props: starboughProps, frame: starboughFrame,
+};
+
+// Paint the clearing in world coordinates. Break the trail into small ochre
+// exposures in the turf, with moss and lush grass reclaiming its margins.
+function starboughFloor(x, z, sp, ae, k) {
+  if (x < -.6 || x > COLS + .6 || z < -1.8 || z > ROWS + .4) return;
+  const t = (z + 1.8) / (ROWS + 2.2);
+  const bend = Math.sin(t * TAU) * 1.42 + Math.sin(t * TAU * 2) * .34;
+  const d = Math.abs(x - 5.5 - bend + .65 * (fbm2(x * .82, z * .82) - .5));
+  const tuft = fbm2(x * .48 + 17, z * .48 + 3);
+  const fleck = fbm2(x * 2.17, z * 2.17);
+  const trail = 1 - m3dSs(.12, 1.6, d + .68 * (tuft - .5));
+  const fade = m3dSs(-1.8, .1, z) * m3dSs(ROWS + .4, ROWS - .4, z);
+  const worn = .16 + .46 * m3dSs(.33, .74, fleck * .64 + tuft * .36);
+  sp[k * 3] = Math.max(sp[k * 3], trail * worn);
+  sp[k * 3 + 1] = Math.max(sp[k * 3 + 1], fade * m3dSs(.4, .77, tuft) * (1 - trail));
+  ae[k * 4 + 1] += fade * .82 * m3dSs(.22, .65, tuft) * (1 - trail);
+}
+
+function starboughProps(D, rnd, fx) {
+  const scene = m3dGreatProps(D, rnd, fx);
+  const caps = new Geo(D.seed + 8);
+  caps.smooth = true;
+  // Clumps of luminous, overlapping shelf fungi mark the sheltered side of each root.
+  for (const [x, z, size] of [[-2.7, 4.6, 1], [-3.4, 12.6, .78], [13.4, 13, 1.1],
+    [11.7, -3.5, .64], [-7.1, 9.4, .91], [17.9, 2.6, .86], [1.1, -3.1, .65]]) {
+    const y = m3dH(x, z);
+    fx.lights.push({ x, y: y + .45, z, col: [.14, .74, 1], I: 1.8 * size, R: 2.55 * size });
+    for (let i = 0; i < 9; i++) {
+      const a = i * 2.4, r = Math.sqrt(i) * .38 * size, s = (.24 + rnd() * .22) * size / (1 + i * .14);
+      const u = x + Math.cos(a) * r, v = z + Math.sin(a) * r * .7, h = m3dH(u, v);
+      caps.em = .1;
+      caps.seg([u, h - .08, v], [u + s * .17, h + s * 1.56, v], s * .21, '#92bcb1');
+      caps.em = .94;
+      caps.sphere(u + s * .17, h + s * 1.55, v, s, s * .16, s * .87, 10, 4, '#62ffe9');
+      caps.em = .36;
+      caps.sphere(u + s * .17, h + s * 1.65, v, s * .96, s * .56, s * .85, 10, 5, i % 3 ? '#2784b3' : '#835bcc');
+    }
+  }
+  scene.deco = caps.finish();
+  return scene;
+}
+
+function starboughFrame() {
+  for (let i = 0; i < 12; i++) {
+    const x = -13 + i * 3.35 + Math.sin(vt * .13 + i);
+    const z = -7 - (i % 3) * 1.65;
+    QA.bill(RD, x, 1 + .3 * Math.sin(vt * .28 + i), z, 4.2, 1.45, [.43, .7, .96, .18], 1, 0);
+  }
+  QADD.bill(RD, 4.1, 1.45, -7, 4.6, 2.2, [.42, .94, 1, .17], 1, 0);
+}
+
+M3D_DEFS.starbough = STARBOUGH;
+MAPS.starbough = { name: STARBOUGH.name, blurb: STARBOUGH.blurb, entry: STARBOUGH.entry, wide: true, pathIn: true, shootIn: -2.2 };
+LIGHT_DEF.starbough = { ...LIGHT_DEF.greatroot3d, sun: '#ffe1ae', sunI: 1.95, az: -119, el: 49,
+  sky: '#96b9ff', skyI: .84, gnd: '#5b9992', gndI: .38, fog: '#6396c3', fogNear: .86, fogFar: 1.58,
+  rays: 1.2, ray: '#ccfaff', dap: .76, dapS: 2.95, dapV: .23, dapE: .17 };
+MAP_MOOD.starbough = { top: '#8aaaff', topK: .3, key: '#ffda91', keyK: .25, bounce: '#65d6ba', bounceK: .2, env: .43 };
+TREE_DEF.starbough = { ...TREE_DEF.greatroot3d, bark: '#ffe2e2', barkI: 1.55, leaf: '#a9ffe4', leafI: 1.2, moss: '#328667', mossI: .87, rimC: '#aefff6' };
+LOOK_DEF.starbough = JSON.parse(JSON.stringify(LOOK_DEF.greatroot3d));
+const starPost = LOOK_DEF.starbough.post;
+Object.assign(starPost.hfog, { col: '#547cc8', dens: .26, max: .155 });
+Object.assign(starPost.grade, { liftC: '#49458b', liftK: .33, splS: '#494bb4', splSK: .24, splH: '#ffcd8b', splHK: .13 });
+Object.assign(starPost.tone, { warm: -.03, sat: 1.08 });
+
+registerMap3d('starbough');
+if (typeof MAP_LITE !== 'undefined' && MAP_LITE) {
+  THEMES.starbough = { ...THEMES.greatroot, id: 'starbough' };
+  MAPS.starbough.entry = MAPS.greatroot.entry;
 }
 
 /* ================= GREATROOT WAY =================
@@ -90465,9 +90667,20 @@ if (typeof setTimeout === 'function') setTimeout(() => { try { scene3dApply(); }
 (() => {
   let q; try { q = new URLSearchParams(location.search); } catch (e) { return; }
   const id = q.get('trymap'); if (!id) return;
-  const C = SCENE3D_MAPS[id], go = q.get('go') === '1'; if (!C && !go) return;
+  const C = SCENE3D_MAPS[id], go = q.get('go') === '1';
+  const native = !!(MAPS[id] && THEMES[id] && THEMES[id].m3d);
+  if (!C && !go && !native) return;
   let asked = false, tries = 0, done = false;
-  const ask = () => { asked = true; if (!C || typeof needAssets !== 'function') return;
+  let loadingTerrain = false;
+  const ask = () => { asked = true;
+    if (native && !mapLite() && typeof needAssets === 'function') {
+      loadingTerrain = true;
+      needAssets('map3d', { show: 'Loading ' + MAPS[id].name }).then(
+        () => { loadingTerrain = false; },
+        err => { done = true; clearInterval(iv); console.warn('trymap: ' + err.message); });
+      return;
+    }
+    if (!C || typeof needAssets !== 'function') return;
     let want3 = false; try { want3 = scene3dWanted() && (!C.preferPaint || SCENE3D_FORCE); } catch (e) {}
     const ns = [C.paint && C.paint.asset, id === 'thornhive' ? 'hivepaint' : null, want3 ? C.asset : null].filter(n => n && typeof LAZY !== 'undefined' && LAZY.state[n] != null && LAZY.state[n] < 2);
     if (ns.length) needAssets(ns, { show: 'Loading ' + (C.name || (typeof MAPS !== 'undefined' && MAPS[id] && MAPS[id].name) || 'the map') }).then(scene3dSoon, scene3dSoon); };
@@ -90481,7 +90694,7 @@ if (typeof setTimeout === 'function') setTimeout(() => { try { scene3dApply(); }
     try {
       if (typeof LAZY !== 'undefined' && !LAZY.booted) return;
       if (!asked) ask();
-      if (!ready()) { if (tries > 600) { done = true; clearInterval(iv); } return; }   // (two minutes: given up, the title stays)
+      if (loadingTerrain || !ready()) { if (tries > 600) { done = true; clearInterval(iv); } return; }   // (two minutes: given up, the title stays)
       if (!go) { done = true; clearInterval(iv); return; }
       if (!document.getElementById('oNew') || typeof beginGame !== 'function') return;   // (the title's Begin: the game is ready)
       done = true; clearInterval(iv);
@@ -126577,12 +126790,18 @@ const MAGE2 = (() => {
                fills the rest, so every shot has its arrow whatever his rate; a spell's move is followed by one too
      volley    Thorn Volley: a quick draw sent high          moon   Hunter's Moon: the bow raised to the sky, then the bright shot
      pindraw / pinloose   Pinning Arrow: a slow deep draw over its cast, a strong shot's kick
+     turn      his step from the idle stance to the archer's (hips and legs only; backward as he stands down)
    Every move is eased into from where he was (bone by bone, by quaternion). The string's middle rides his fingers while a
    clip says it is on them, the arrow lies from his fingers to the bow; his arrows leave from the bow's grip (t.tipW).
    Checks: `python tools/make_faelan2.py --check`. Notes: docs/model_pilot/faelan2.md. */
 const FAELAN2 = (() => {
   const U = 'ch_faelan', NAMES = ['idle', 'ready', 'draw', 'reload', 'volley', 'moon', 'pindraw', 'pinloose'], RL_HEAD = .2;
   const RATE = { idle: 4, ready: 9, move: 34, shot: 60 }, K0 = .94;
+  /* (18 Dec 2026) LEGR: how fast his hips and legs take the `turn` clip's steps while he changes stance; STR_MAX: the furthest his
+     fingers' hook can be from the string's own place and still hold it (a full draw and a little): past it the string stays
+     on the bow (a spell begun while his hand was at the quiver drew the string through his head for a frame) */
+  const LEGR = 45, STR_MAX = .30;
+  let LEGS = null, PT2 = null;
   const S = { on: true };
   try { S.on = !/[?&]faelan=old\b/.test(location.search); } catch (e) {}
   let D = null, R = null, MESH_ = null, img = null, NB = 0, H = null, PAR = null, HIPS = 0, HGT = 1, MK = null, BI = null, MV = null;
@@ -126645,11 +126864,24 @@ const FAELAN2 = (() => {
   /* a rest point carried by a bone of the buffer */
   const at = (out, b, p) => { const g = b * 12; return [out[g] * p[0] + out[g + 4] * p[1] + out[g + 8] * p[2] + out[g + 3], out[g + 1] * p[0] + out[g + 5] * p[1] + out[g + 9] * p[2] + out[g + 7], out[g + 2] * p[0] + out[g + 6] * p[1] + out[g + 10] * p[2] + out[g + 11]]; };
   const dir = (out, b, p) => { const g = b * 12; return [out[g] * p[0] + out[g + 4] * p[1] + out[g + 8] * p[2], out[g + 1] * p[0] + out[g + 5] * p[1] + out[g + 9] * p[2], out[g + 2] * p[0] + out[g + 6] * p[1] + out[g + 10] * p[2]]; };
+  /* his hips and legs taken from B (the `turn` clip's steps) under whatever the rest of him does: copied into the pose he is
+     eased toward (w = 1), or eased toward by w */
+  function legs(A, B, w) {
+    const a = A.q, b = B.q;
+    for (let i = 0; i < LEGS.length; i++) {
+      const k = LEGS[i] * 4, ax = a[k], ay = a[k + 1], az = a[k + 2], aw = a[k + 3]; let bx = b[k], by = b[k + 1], bz = b[k + 2], bw = b[k + 3];
+      if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
+      const x = ax + (bx - ax) * w, y = ay + (by - ay) * w, z = az + (bz - az) * w, q = aw + (bw - aw) * w, l = 1 / (Math.hypot(x, y, z, q) || 1);
+      a[k] = x * l; a[k + 1] = y * l; a[k + 2] = z * l; a[k + 3] = q * l;
+    }
+    for (let k = 0; k < 3; k++) A.t[k] += (B.t[k] - A.t[k]) * w;
+  }
   /* the string and the arrow, placed (as tools/faelan_anim.py props): the string's ends on the bow's tips, its middle on his
      fingers' hook by x[0]; the arrow's nock at the hook, laid toward the bow's grip by x[2] (else along his fist), shown by x[1] */
   function props(out, x) {
-    const nk = at(out, BI.fingR, MK.nock);
-    for (const [bn, mk, w] of [[BI.strT, MK.top, 0], [BI.strM, MK.mid, x[0]], [BI.strB, MK.bot, 0]]) {
+    const nk = at(out, BI.fingR, MK.nock); let on = x[0];
+    if (on > 0) { const g = BI.bow * 12, m = MK.mid, dx = out[g] * m[0] + out[g + 4] * m[1] + out[g + 8] * m[2] + out[g + 3] - nk[0], dy = out[g + 1] * m[0] + out[g + 5] * m[1] + out[g + 9] * m[2] + out[g + 7] - nk[1], dz = out[g + 2] * m[0] + out[g + 6] * m[1] + out[g + 10] * m[2] + out[g + 11] - nk[2]; if (dx * dx + dy * dy + dz * dz > STR_MAX * STR_MAX) on = 0; }
+    for (const [bn, mk, w] of [[BI.strT, MK.top, 0], [BI.strM, MK.mid, on], [BI.strB, MK.bot, 0]]) {
       const p = at(out, BI.bow, mk), g = bn * 12;
       out[g] = 1; out[g + 1] = 0; out[g + 2] = 0; out[g + 4] = 0; out[g + 5] = 1; out[g + 6] = 0; out[g + 8] = 0; out[g + 9] = 0; out[g + 10] = 1;
       out[g + 3] = p[0] + (nk[0] - p[0]) * w - mk[0]; out[g + 7] = p[1] + (nk[1] - p[1]) * w - mk[1]; out[g + 11] = p[2] + (nk[2] - p[2]) * w - mk[2];
@@ -126670,7 +126902,7 @@ const FAELAN2 = (() => {
     const bi = {}; for (const nm of ['hips', 'handR', 'fingR', 'bow', 'strT', 'strM', 'strB', 'arrow']) { if (R_.bix[nm] == null) throw new Error('faelan2: no ' + nm); bi[nm] = R_.bix[nm]; }
     const mk = data.marks; for (const nm of ['top', 'mid', 'bot', 'rest', 'grip', 'nock']) if (!mk || !mk[nm]) throw new Error('faelan2: no mark ' + nm);
     const cl = {};
-    for (const nm of NAMES) {
+    for (const nm of NAMES.concat(data.clips && data.clips.turn ? ['turn'] : [])) {      // (`turn`: his step between stances; a model made before it has none and eases as it did)
       const c = data.clips && data.clips[nm]; if (!c) throw new Error('faelan2: no clip ' + nm);
       const q16 = new Int16Array(b64(c.q)), q = new Float32Array(q16.length), t = new Float32Array(b64(c.t)), x = new Uint8Array(b64(c.x));
       if (q16.length !== c.n * nb * 4 || t.length !== c.n * 3 || x.length !== c.n * 3) throw new Error('faelan2: bad clip ' + nm);
@@ -126679,6 +126911,7 @@ const FAELAN2 = (() => {
     }
     D = data; R = R_; NB = nb; HGT = R.height || 1; MK = mk; BI = bi; Object.assign(CL, cl);
     H = new Float32Array(NB * 3); PAR = new Int8Array(NB); HIPS = R.bix.hips;
+    LEGS = new Int8Array(['hips', 'thighL', 'shinL', 'footL', 'thighR', 'shinR', 'footR'].map(n => R.bix[n]).filter(i => i != null)); PT2 = null;
     R.bones.forEach((b, i) => { H[i * 3] = b.h[0]; H[i * 3 + 1] = b.h[1]; H[i * 3 + 2] = b.h[2]; PAR[i] = b.p; });
     /* each spell's move: `pre` plays over its cast (up to preLen), `post` from the release (from `from`; an instant spell from `inst`) */
     MV = { ch_thornvolley: { pre: 'volley', preLen: CL.volley.rel / 30, post: 'volley', from: CL.volley.rel / 30, inst: 0, glow: 1 },
@@ -126741,12 +126974,19 @@ const FAELAN2 = (() => {
     const refH = Math.max(.3, full.max[1] - (base ? base.max[1] * .4 : 0)), s = refH / HGT * (US.k != null ? US.k : K0) * (1 + .025 * Math.max(0, tr - 2)), lift = base ? base.max[1] * (1 - (US.sink || 0)) : 0;
     M4.trs(_a, x, (B.y * K + lift) * sy, z, yaw + wob, 0, 0, sx, sy, sz); M4.trs(_b, 0, 0, 0, 0, 0, 0, s, s, s); M4.mul(_c, _a, _b);
     if (!PT || PT.q.length !== NB * 4) { PT = newPose(); OUT = new Float32Array(NB * 12); }
+    if (!PT2 || PT2.q.length !== NB * 4) PT2 = newPose();
     const P = ctl(t, live); sample(CL[P.c], P.s, PT);
     let pose = PT;
     if (live) {
       const now = G.time, dt = t._f2T == null ? 1 : Math.max(0, Math.min(.1, now - t._f2T)); t._f2T = now;
       if (!t._f2P || t._f2P.q.length !== NB * 4) { t._f2P = newPose(); t._f2P.q.set(PT.q); t._f2P.t.set(PT.t); }
+      /* between his idle stance (square to the road) and the archer's (side on) his feet step, they do not slide: the `turn`
+         clip's hips and legs, forward as a foe comes into reach and backward as he stands down, under what the rest of him does */
+      const aim = P.c !== 'idle'; if (t._f2Tp == null) t._f2Tp = aim ? 1 : 0;
+      const TC = CL.turn, tp = TC ? (t._f2Tp = Math.max(0, Math.min(1, t._f2Tp + (aim ? dt : -dt) / TC.len))) : 0, turning = TC && tp > 0 && tp < 1;
+      if (turning) { sample(TC, tp * TC.len, PT2); legs(PT, PT2, 1); }
       follow(t._f2P, PT, P.rate ? 1 - Math.exp(-dt * P.rate) : 1); pose = t._f2P;
+      if (turning) legs(pose, PT2, 1 - Math.exp(-dt * LEGR));
     }
     toBones(pose, OUT); props(OUT, PT.x);
     const it = item(MESH_, _c, opts); it.sec = [(tr >= 3 ? .45 * (tr - 2) : 0) * 0 + Math.max(0, P.glow || 0) * .25, US.trim || 0]; it.bones = OUT.slice();
@@ -156340,7 +156580,7 @@ const RG_REGIONS = {
       { id: 'brightwater', name: 'Lanternbough', kind: 'town', tier: 2, w: [8, 13], map: 'mistfall', x: 395, y: 395, say: 'A town in the boughs of a giant tree, its walkways lit by lanterns. It fell in the first week. Free it and its stores feed the host.' },   // (id 'brightwater' kept so saves hold: it was Brightwater Mill, a river mill town, until 26 Nov 2026; owner: "more in line with an enchanted huge forest")
       { id: 'barrows', name: 'Hollowell Barrows', kind: 'trouble', tier: 2, w: [9, 15], map: 'mistfall', x: 300, y: 225, say: 'Old mounds under the trees, broken open from below.' },
       { id: 'weir', name: 'The Old Weir', kind: 'trouble', tier: 2, w: [11, 17], map: 'oakmere', x: 520, y: 520, say: 'The weir holds back the river. Whoever holds the weir holds the lowlands.' },
-      { id: 'greywood', name: 'Greywood Crossing', kind: 'trouble', tier: 3, w: [17, 23], map: 'mistfall', x: 480, y: 270, say: 'Four roads meet under grey trees. Every column on the march passes here.' },
+      { id: 'greywood', name: 'Greywood Crossing', kind: 'trouble', tier: 3, w: [17, 23], map: 'starbough', x: 480, y: 270, say: 'Four roads meet under grey trees. Every column on the march passes here.' },
       { id: 'stagrun', name: 'Stagrun Heath', kind: 'trouble', tier: 3, w: [19, 25], map: 'fernbrook', x: 660, y: 410, say: 'Open heath where the white harts ran. Now it is a camp.' },
       { id: 'thornhive', name: 'The Thornhive', kind: 'trouble', tier: 3, w: [24, 30], map: 'thornhive', x: 560, y: 90, say: 'A hive of bark and amber in the old wood north of the crossing. It hums.' },   // (its field: the owner's hive painting, maps.js MAPS.thornhive; its foes: the Thornmantis Brood, forces_..._thornmantis.js)
       { id: 'briarfast', name: 'Briarfast', kind: 'town', tier: 3, w: [21, 27], map: 'mistfall', x: 640, y: 175, say: 'A thorn-walled hold, taken from within. Free it and the road to Gloamfen opens.' },
