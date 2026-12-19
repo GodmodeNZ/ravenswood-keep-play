@@ -1,4 +1,4 @@
-const BUILD_TAG = 'fce4133e+@2026-12-18';   // the play log's build version (playlog.js)
+const BUILD_TAG = '115a198e+@2026-12-19';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -4296,7 +4296,11 @@ function updateTowers(dt) {
   }
 }
 function holySmites(t, st) { return !t.def.noSmite && !st.caps.ascend && (t.tier >= 2 || st.caps.wrath || st.caps.consecrate); }
-function hitH(c) { return c.fly ? 1.15 : c.def ? c.def.r * 1.35 : .9; }   // .9: a tower's or a bare point's middle (effects passed one instead of a creep)
+function hitH(c) { return c.fly ? 1.15 : c.def ? c.def.r * 1.35 : .9; }
+// where a shot marked `mid` flies to: the foe's middle as it is drawn (as the spells' arrows: v2FoeH), not the point low on it
+// that hitH gives (Faelan's arrows, 19 Dec 2026: from his post they flew at the foe's legs). Only the end of the flight
+// moves; with no view (creepH) it is hitH. A flyer's is its hitH or higher.
+function shotMidH(c) { const h = hitH(c); return c && c.def && c.type != null && typeof creepH === 'function' ? Math.max(h, creepH(c) * .8) : h; }   /* (.8, the upper chest: from his stand the bow is near that height, so the arrow flies close to level; the owner, 19 Dec 2026: "still downwards" at .55) */   // .9: a tower's or a bare point's middle (effects passed one instead of a creep)
 function towerTop(t) { const a = TOWER_TOP[t.type]; return a[Math.min(t.tier, a.length - 1)]; }
 
 // periodic talent effects that run on their own clock (Blizzard, Earthquake, Eye of the Storm, Immolation)
@@ -4775,7 +4779,7 @@ function fire(t, st, tg, echo) {
       else if (v < nh + ns) { exFx[v] = 'seeker'; if ((t.seekFx || 0) < G.time) { t.seekFx = G.time + .25; rfx({ k: 'tick', c: o, col: relicGlow('seeker'), life: .45 }); relicGlint(t, 'seeker'); } }
     });
   }
-  const mk = (o, k, more) => { const q = Object.assign({ x: sx, z: sz, h: sh, tg: o, st, src: t, lx: o.x, lz: o.y, lh: hitH(o), spd: t.def.pspd, pow, crit, lv, k, fx: fx0 }, more || {}); if (t.spec && !echo) specShot(t, st, o, q); return q; };
+  const mk = (o, k, more) => { const q = Object.assign({ x: sx, z: sz, h: sh, tg: o, st, src: t, lx: o.x, lz: o.y, lh: hitH(o), spd: t.def.pspd, pow, crit, lv, k, fx: fx0 }, more || {}); if (t.def.unit === 'ch_faelan') { q.mid = 1; q.lh = shotMidH(o); } if (t.spec && !echo) specShot(t, st, o, q); return q; };
   switch (t.def.proj) {
     case 'arrow': {
       G.projs.push(mk(tg, 'arrow', st.caps.snareshot && !echo && (t.shots + 1) % (7 - st.caps.snareshot) === 0 ? { snare: 1 } : null));   // Snaring Shot (the Grove's Gladebows)
@@ -5111,7 +5115,7 @@ function updateProjs(dt) {
     if (p.k === 'glaive' && (p.orbit || p.ret || p.hover)) { glaiveFly(p, dt); continue; }
     if (p.pierce) { pierceFly(p, dt); continue; }
     if (p.k === 'glaive' && !p.n && p.st.caps.outcut) glaiveOutCut(p);
-    if (p.tg && !p.tg.dead) { p.lx = p.tg.x; p.lz = p.tg.y; p.lh = hitH(p.tg); }
+    if (p.tg && !p.tg.dead) { p.lx = p.tg.x; p.lz = p.tg.y; p.lh = p.mid ? shotMidH(p.tg) : hitH(p.tg); }
     const dx = p.lx - p.x, dz = p.lz - p.z, dh = p.lh - p.h, L = Math.hypot(dx, dz, dh), step = p.spd * dt;
     p.dir = [dx, dh, dz];
     // an arrow about to land: start its recorded whoosh-and-strike now, so the strike lands with it
@@ -33068,7 +33072,8 @@ const GVC_FX = {
   treehit(C, t, o) { const c = o.c, h = gvcH(c); v2Hit(C, c.x, c.y, h, C.S * .65, { sp: 'chip', n: 5, sp2: 'leaf', n2: 3, ring: 0, light: 0 }); if (c.rootT > G.time) gvcCage(C, c, c.rootT - G.time, { n: 5 }); },
   /* ---- Farshot: the farther, the brighter its wake ---- */
   farshot(C, t, o) {
-    const c = o.c, m = sfxMuzzle(t) || [t.x, gvcTop(t), t.y], h = gvcH(c);
+    // (Faelan looses it the instant it is cast, from the ready: the arrow leaves from where his raised bow will be, not from the bow let down at his hip: FAELAN2.aimTip)
+    const c = o.c, m = (typeof FAELAN2 !== 'undefined' && FAELAN2.aimTip && FAELAN2.aimTip(t, o.c)) || sfxMuzzle(t) || [t.x, gvcTop(t), t.y], h = typeof shotMidH === 'function' ? shotMidH(c) : gvcH(c);
     sfxAdd({ k: 'vflash', x: m[0], z: m[2], h: m[1], s: .3 * C.S, life: .12, col: GVC_K.gold, a: .7 * sfxZk() });
     v2Proj(C, m[0], m[1], m[2], c.x, h, c.y, o.T, { foe: c, head: 5, s: .16 + .08 * o.k, trail: VT.ENERGY, tw: .08 + .08 * o.k, col: vfxC('#e8d880'), hot: GVC_K.white, tl: .09, dw: 1 });
   },
@@ -80167,6 +80172,10 @@ const AudioSys = (() => {
   S.frostBolt = () => { fr4('frBoltMix4', () => firePlay('frBoltMix3', FR_MIX3_VOL[0], 0)); };   // (owner, 15 Nov 2026: second mix; frBoltMix stays in the Take list)
   // ...and its hit: ice breaking with a cold breath over it, layered (owner: "see what these sound like layered as the impact sound")
   S.frostHit = () => { fr4('frHitMix4', () => firePlay('frHitMix3', FR_MIX3_VOL[1], 0)); };
+  // Frost Breath. The staff release and projectile contact each have their own
+  // rotating takes. Preserve simultaneous casts and leave the pitch untouched.
+  mageCue('frostBolt', ['rime0','rime1','rime2'], 0.189, 0, 4, 0);
+  mageCue('frostHit', ['ice0','ice1'], 0.323, 0, 4, 0);
   // Ironbreakers (owner, 18 Nov 2026, "sounds": the four Ironbreakers mixes): the chop, Shield Shove, Spinning Shield and
   // Breaker's Blow; each falls back to the old steel hit until its take has loaded
   const IB_VOL = { ibChopMix: .3, ibShoveMix: .34, ibSpinMix: .3, ibBlowMix: .4 };
@@ -126899,7 +126908,8 @@ const FAELAN2 = (() => {
   function load(data) {
     const R_ = MOBRIG.decode(data, 'faelan2', ['body']), nb = R_.bones.length;
     if (nb > (typeof SKIN_MAX !== 'undefined' ? SKIN_MAX : 40)) throw new Error('faelan2: too many bones');
-    const bi = {}; for (const nm of ['hips', 'handR', 'fingR', 'bow', 'strT', 'strM', 'strB', 'arrow']) { if (R_.bix[nm] == null) throw new Error('faelan2: no ' + nm); bi[nm] = R_.bix[nm]; }
+    const bi = {}; for (const nm of ['hips', 'spine', 'chest', 'handR', 'fingR', 'bow', 'strT', 'strM', 'strB', 'arrow']) { if (R_.bix[nm] == null) throw new Error('faelan2: no ' + nm); bi[nm] = R_.bix[nm]; }
+    bi.cloak = ['cloakB', 'cloakL', 'cloakR'].map(n => R_.bix[n]).filter(i => i != null);
     const mk = data.marks; for (const nm of ['top', 'mid', 'bot', 'rest', 'grip', 'nock']) if (!mk || !mk[nm]) throw new Error('faelan2: no mark ' + nm);
     const cl = {};
     for (const nm of NAMES.concat(data.clips && data.clips.turn ? ['turn'] : [])) {      // (`turn`: his step between stances; a model made before it has none and eases as it did)
@@ -126909,7 +126919,7 @@ const FAELAN2 = (() => {
       for (let i = 0; i < q16.length; i++) q[i] = q16[i] / 32767;
       cl[nm] = Object.assign({}, c, { q, t, x, len: (c.n - (c.loop ? 0 : 1)) / 30 });
     }
-    D = data; R = R_; NB = nb; HGT = R.height || 1; MK = mk; BI = bi; Object.assign(CL, cl);
+    D = data; R = R_; NB = nb; for (const k in REFS) delete REFS[k]; HGT = R.height || 1; MK = mk; BI = bi; Object.assign(CL, cl);
     H = new Float32Array(NB * 3); PAR = new Int8Array(NB); HIPS = R.bix.hips;
     LEGS = new Int8Array(['hips', 'thighL', 'shinL', 'footL', 'thighR', 'shinR', 'footR'].map(n => R.bix[n]).filter(i => i != null)); PT2 = null;
     R.bones.forEach((b, i) => { H[i * 3] = b.h[0]; H[i * 3 + 1] = b.h[1]; H[i * 3 + 2] = b.h[2]; PAR[i] = b.p; });
@@ -126961,7 +126971,80 @@ const FAELAN2 = (() => {
     if (engaged || s < rate + .5 || after < RL + .6) return { c: 'ready', s: ph, rate: RATE.ready, glow: 0 };
     return { c: 'idle', s: 0, rate: RATE.idle, glow: 0 };
   }
-  let PT = null, OUT = null;
+  let PT = null, OUT = null, PT3 = null;
+  /* ---- his aim pitched to his target (19 Dec 2026; the owner: "arrow still shoots down around his legs"). He stands on a post,
+     so the line from his bow to a foe's middle runs downhill (to a flyer, uphill), while every clip aims level: the arrow left at
+     an angle to the bow. While the bow is up his trunk leans along the real line: his spine and chest each take half of the
+     pitch about the level axis across the aim, so his arms, head, bow, string hand and the arrow on the string go with them as
+     one piece (the string and arrow stay where the clip put them on his fingers) and the cloak's panels are turned back to hang
+     plumb. The pitch is the angle from the bow's arrow rest, where it will be once he has leaned, to the foe's middle, less the
+     small angle the nocked arrow already has to the bow; clamped to PMAX and eased. ---- */
+  const PMAX = 30 * Math.PI / 180, PRATE = 14, REFS = {};
+  /* the full draw a clip looses from, in his own space: the joints his trunk leans about, the arrow rest, the nock, and the
+     nocked arrow's own angle above the bow's aim */
+  function ref(nm, sec) {
+    let r = REFS[nm]; if (r) return r;
+    const P = newPose(), o = new Float32Array(NB * 12); sample(CL[nm], sec, P); toBones(P, o);
+    const h = b => [H[b * 3], H[b * 3 + 1], H[b * 3 + 2]], js = at(o, BI.spine, h(BI.spine)), jc = at(o, BI.chest, h(BI.chest)), p = at(o, BI.bow, MK.rest), n = at(o, BI.fingR, MK.nock);
+    return (REFS[nm] = { js, jc, p, d0: Math.atan2(p[1] - n[1], Math.hypot(p[0] - n[0], p[2] - n[2])) });
+  }
+  const _rp = [0, 0, 0];
+  /* where the arrow rest is once his trunk has leaned by th (as pitchPose leans it) */
+  function restAt(r, th) {
+    const a = -th / 2, c = Math.cos(a), s = Math.sin(a), y0 = r.p[1] - r.jc[1], z0 = r.p[2] - r.jc[2];
+    const y1 = r.jc[1] - r.js[1] + y0 * c - z0 * s, z1 = r.jc[2] - r.js[2] + y0 * s + z0 * c;
+    _rp[0] = r.p[0]; _rp[1] = r.js[1] + y1 * c - z1 * s; _rp[2] = r.js[2] + y1 * s + z1 * c; return _rp;
+  }
+  const aimH = c => typeof shotMidH === 'function' ? shotMidH(c) : typeof hitH === 'function' ? (typeof v2FoeH === 'function' ? v2FoeH(c, hitH(c)) : hitH(c)) : .75;   // (a foe's middle: where his arrows go)
+  /* the pitch his trunk takes for foe c, by the matrix m he is drawn with (dy: his turn since it was made) */
+  function pitchFor(r, m, t, c, th, dy) {
+    const cs = Math.cos(dy || 0), sn = Math.sin(dy || 0), h = aimH(c);
+    for (let i = 0; i < 3; i++) {
+      const q = restAt(r, th), w = M4.xf(m, q[0], q[1], q[2]), dx = w[0] - t.x, dz = w[2] - t.y, x = t.x + dx * cs + dz * sn, z = t.y - dx * sn + dz * cs;
+      th = Math.max(-PMAX, Math.min(PMAX, Math.atan2(h - w[1], Math.hypot(c.x - x, c.y - z) || 1e-3) - r.d0));
+    }
+    return th;
+  }
+  const _q = new Float32Array(4), _w1 = new Float32Array(4), _w2 = new Float32Array(4), _w3 = new Float32Array(4);
+  const qmul = (o, a, ai, b, bi) => { const ax = a[ai], ay = a[ai + 1], az = a[ai + 2], aw = a[ai + 3], bx = b[bi], by = b[bi + 1], bz = b[bi + 2], bw = b[bi + 3]; o[0] = aw * bx + ax * bw + ay * bz - az * by; o[1] = aw * by - ax * bz + ay * bw + az * bx; o[2] = aw * bz + ax * by - ay * bx + az * bw; o[3] = aw * bw - ax * bx - ay * by - az * bz; return o; };
+  /* bone b's own turn with a turn of `a` about his level axis put before it, his parent's turn being w: conj(w) X(a) w q */
+  function lean(q, b, w, a) {
+    const k = b * 4, s = Math.sin(a / 2), c = Math.cos(a / 2);
+    qmul(_q, w, 0, q, k);                                          // w q
+    const x = _q[0], y = _q[1], z = _q[2], v = _q[3]; _q[0] = c * x + s * v; _q[1] = c * y - s * z; _q[2] = c * z + s * y; _q[3] = c * v - s * x;   // X(a) (w q)
+    const wx = -w[0], wy = -w[1], wz = -w[2], ww = w[3], bx = _q[0], by = _q[1], bz = _q[2], bw = _q[3];
+    q[k] = ww * bx + wx * bw + wy * bz - wz * by; q[k + 1] = ww * by - wx * bz + wy * bw + wz * bx; q[k + 2] = ww * bz + wx * by - wy * bx + wz * bw; q[k + 3] = ww * bw - wx * bx - wy * by - wz * bz;
+  }
+  /* A (a pose) leaned by th into B: th > 0 aims up */
+  function pitchPose(A, B, th) {
+    B.q.set(A.q); B.t.set(A.t); const q = A.q, a = -th / 2;
+    qmul(_w1, q, 0, q, BI.hips * 4); qmul(_w2, _w1, 0, q, BI.spine * 4); qmul(_w3, _w2, 0, q, BI.chest * 4);   // his hips', spine's and chest's turns before the lean
+    lean(B.q, BI.spine, _w1, a); lean(B.q, BI.chest, _w2, a);
+    for (const b of BI.cloak) lean(B.q, b, _w3, -2 * a);
+    return B;
+  }
+  /* how much of the pitch a clip takes at s seconds into it: while the bow is up */
+  function pitchW(c, s) {
+    if (c === 'draw') return sm(.1, .6, s / CL.draw.len);
+    if (c === 'reload') return 1 - sm(.03, .3, s);
+    if (c === 'pindraw') return sm(.1, .5, s / CL.pindraw.len);
+    if (c === 'pinloose') return 1 - sm(.3, .65, s);
+    return 0;
+  }
+  /* where the arrow of a spell cast at once leaves him, for foe c. Farshot goes the instant it is cast, while he still stands at
+     the ready with the bow let down before his hip, and its arrow took the bow's place as last drawn (t.tipW): it left from
+     below the bow he then raised and flew low (the owner: "the arrow shoots low, it should shoot straight on"). This is the
+     bow's arrow rest in the pose he looses from (pinloose's first frame, leaned to c), by his matrix as last drawn, turned to
+     his facing now as unitTip turns t.tipW. It asks only that he has been drawn on this rig, not how lately (a cast between
+     two frames, or with the lab's clock held, fell back to the bow as drawn: a lower place on every other cast). Null on his
+     earlier rig or before he is first drawn. */
+  function aimTip(t, c) {
+    if (!S.on || !MESH_ || !t || !t._f2M) return null;
+    const r = ref('pinloose', 0), dy = (t.ang == null ? 0 : t.ang) - (t.tipYaw || 0), th = c && c.x != null ? pitchFor(r, t._f2M, t, c, 0, dy) + 0 : 0;
+    if (c && c.x != null && typeof G !== 'undefined' && G) { t._f2AimC = c; t._f2AimAt = G.time; }
+    const q = restAt(r, th), w = M4.xf(t._f2M, q[0], q[1], q[2]), cs = Math.cos(dy), sn = Math.sin(dy), dx = w[0] - t.x, dz = w[2] - t.y;
+    return [t.x + dx * cs + dz * sn, w[1], t.y - dx * sn + dz * cs];
+  }
   const _a = new Float32Array(16), _b = new Float32Array(16), _c = new Float32Array(16);
   /* drawn as unitmodels.js umDraw draws him (the same base, size and place), on this rig */
   function draw(t, u, tr, K, B, x, z, ang, yaw, wob, sx, sy, sz, opts, L, full) {
@@ -126987,6 +127070,12 @@ const FAELAN2 = (() => {
       if (turning) { sample(TC, tp * TC.len, PT2); legs(PT, PT2, 1); }
       follow(t._f2P, PT, P.rate ? 1 - Math.exp(-dt * P.rate) : 1); pose = t._f2P;
       if (turning) legs(pose, PT2, 1 - Math.exp(-dt * LEGR));
+      /* his aim leaned to the line to his foe (Farshot's: the foe it was loosed at) */
+      const pin = P.c === 'pindraw' || P.c === 'pinloose', pw = pitchW(P.c, P.s); let tg = pin && t._f2AimC && now - t._f2AimAt < 1.2 && now >= t._f2AimAt ? t._f2AimC : t.tg;
+      if (tg && (tg.dead || tg.x == null)) tg = null;
+      if (pw > 0 && tg) t._f2Th = pitchFor(ref(pin ? 'pinloose' : 'draw', pin ? 0 : CL.draw.len), _c, t, tg, t._f2Th || 0, 0);   // (no foe: the line he last had)
+      t._f2Pt = (t._f2Pt || 0) + ((t._f2Th || 0) * pw - (t._f2Pt || 0)) * (1 - Math.exp(-dt * PRATE));
+      if (Math.abs(t._f2Pt) > 1e-4) { if (!PT3 || PT3.q.length !== NB * 4) PT3 = newPose(); pose = pitchPose(pose, PT3, t._f2Pt); }
     }
     toBones(pose, OUT); props(OUT, PT.x);
     const it = item(MESH_, _c, opts); it.sec = [(tr >= 3 ? .45 * (tr - 2) : 0) * 0 + Math.max(0, P.glow || 0) * .25, US.trim || 0]; it.bones = OUT.slice();
@@ -126996,7 +127085,8 @@ const FAELAN2 = (() => {
       for (let i = 0; i <= 6 && mo > .01; i++) { const f = i / 6, w = M4.xf(_c, a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f), pul = .8 + .2 * Math.sin((G.time || 0) * 5 + i); QADD.bill(RD, w[0], w[1], w[2], .07 * s, .07 * s, [.82, .88, 1, .1 * mo * pul], 1, 0); }
       if ((P.flash || 0) > .01) { const g = at(OUT, BI.bow, MK.grip), w = M4.xf(_c, g[0], g[1], g[2]); QADD.bill(RD, w[0], w[1], w[2], .16 * s, .16 * s, [.9, .94, 1, .35 * P.flash], 1, 0); }
     }
-    if (live) { const g = at(OUT, BI.bow, MK.rest); t.tipW = M4.xf(_c, g[0], g[1], g[2]); t.tipYaw = ang; t.tipAt = G.time; t._f2Clip = P.c; }
+    if (live) { const g = at(OUT, BI.bow, MK.rest); t.tipW = M4.xf(_c, g[0], g[1], g[2]); t.tipYaw = ang; t.tipAt = G.time; t._f2Clip = P.c; if (!t._f2M) t._f2M = new Float32Array(16);
+      M4.trs(_a, t.x, lift * sy, t.y, ang, 0, 0, sx, sy, sz); M4.mul(t._f2M, _a, _b); }   // (aimTip's: where he stands at rest, without his body's bob and sway this frame, so a spell's arrow leaves the same place on every cast)
     return true;
   }
   /* the Model Lab's row (modellab.js untouched): his earlier rig or the new one */
@@ -127025,7 +127115,7 @@ const FAELAN2 = (() => {
     if (lab) { const rv0 = renderView; renderView = function () { try { const L = window.MODELLAB; if (L && L.ready && document.getElementById('mlab') && (L.unit === U) !== !!document.getElementById('fae2Row')) labRow(); } catch (e) {} return rv0.apply(this, arguments); }; }
   }
   });
-  return { S, CL, load, hot, ctl, draw, ready, get R() { return R; }, get mesh() { return MESH_; } };
+  return { S, CL, load, hot, ctl, draw, ready, aimTip, pitchPose, get R() { return R; }, get mesh() { return MESH_; } };
 })();
 
 /* The Gladebow Rangers on a rig and clips made from scratch (the owner, 10 Nov 2026, of Faelan's new rig and his arrow from
@@ -150318,7 +150408,7 @@ if (typeof v2Spray === 'function') { const _vs = v2Spray; v2Spray = function (C,
     const real = Math.max(0, (now - (last || now)) / 1000), raw = Math.min(.05, real); last = now;
     try {
       if (L.ready && G.state === 'play') {
-        const dt = L.paused || L.scrub != null ? 0 : raw * L.speed;
+        const dt = L.paused || G.paused || L.scrub != null ? 0 : raw * L.speed;   /* (the game's own pause, Space or the menu, holds the lab too) */
         if (dt > 0) step(dt);
         if (L.dark) { RD.bg = null; RD.fg = null; } else if (!RD.bg) layoutAll();
         renderView(dt);
