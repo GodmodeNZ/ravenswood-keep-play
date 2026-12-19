@@ -1,4 +1,4 @@
-const BUILD_TAG = 'f7e94d4c+@2026-12-19';   // the play log's build version (playlog.js)
+const BUILD_TAG = '44a51f38+@2026-12-19';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -126665,7 +126665,7 @@ const MAGE2 = (() => {
                back, goes up behind his head to the arrows in his quiver, lifts one out (it lengthens out of the quiver),
                brings it over his shoulder and down onto the string, over the first six tenths of his rate; the draw
                fills the rest, so every shot has its arrow whatever his rate; a spell's move is followed by one too
-     volley    Thorn Volley: a quick draw sent high          moon   Hunter's Moon: the bow raised to the sky, then the bright shot
+     volley    Thorn Volley: a quick draw sent high          moon   Hunter's Moon: one slow draw along his aim, held, then the bright shot
      pindraw / pinloose   Pinning Arrow: a slow deep draw over its cast, a strong shot's kick
      turn      his step from the idle stance to the archer's (hips and legs only; backward as he stands down)
    Every move is eased into from where he was (bone by bone, by quaternion). The string's middle rides his fingers while a
@@ -126897,6 +126897,7 @@ const FAELAN2 = (() => {
     if (c === 'reload') return 1 - sm(.03, .3, s);
     if (c === 'pindraw') return sm(.1, .5, s / CL.pindraw.len);
     if (c === 'pinloose') return 1 - sm(.3, .65, s);
+    if (c === 'moon') { const r = CL.moon.rel / 30; return sm(.15, .5, s / r) * (1 - sm(r + .3, r + .6, s)); }   // (Hunter's Moon: one long draw along his aim)
     return 0;
   }
   /* where the arrow of a spell cast at once leaves him, for foe c. Farshot goes the instant it is cast, while he still stands at
