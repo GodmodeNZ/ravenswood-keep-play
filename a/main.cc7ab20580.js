@@ -1,4 +1,4 @@
-const BUILD_TAG = 'b0278de8+@2026-12-19';   // the play log's build version (playlog.js)
+const BUILD_TAG = '2a50a70e+@2026-12-21';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -13582,7 +13582,7 @@ function ccCast(t, ab) {
   }
   t.ccQ = 0;
   t.ccLastQ = q; t.ccLastK = k; t.ccLastFull = full;
-  if (q >= CC_Q_MAX && typeof sfx === 'function') part({ k: 'ring', x: t.x, z: t.y, h: towerTop(t) + .2, life: .4, max: .4, size: .6, col: CC_COL.arcane });
+  if (q >= CC_Q_MAX && typeof sfx === 'function' && (!t.def || t.def.unit !== 'cc_spellblade')) part({ k: 'ring', x: t.x, z: t.y, h: towerTop(t) + .2, life: .4, max: .4, size: .6, col: CC_COL.arcane });
   return k;
 }
 
@@ -14150,6 +14150,7 @@ function ccWorld() {
   for (const p of G.ccP || []) ccDrawProj(p);
 }
 function ccDrawGlyph(z) {
+  if (z.noDecal) return;
   const a = clamp(z.t / .5, 0, 1) * clamp((G.time - z.born) / .3, 0, 1), s = z.s, col = c4(CC_COL[s] || '#ffffff'), r = z.r, rot = vt * .5 + z.x;
   const ca = (k, al) => [col[0] * k, col[1] * k, col[2] * k, al * a];
   if (s === 'chrono') {   // a clock face: the ring, twelve hours, two hands turning (slowly: time is slowed here)
@@ -14726,7 +14727,8 @@ function ccExtra(t, tier, x, z, yaw, K) {
   // the abilities' own light, while they act
   const age = id => ccAge(t, id);
   if (u === 'cc_spellblade') {
-    const b = t.ccBlink; if (b && now - b.at < .3) { const a = 1 - (now - b.at) / .3; M4.trs(_ccM, b.x0, 0, b.z0, yaw, 0, 0, K * sz); item(towerMesh(t.type, tier), _ccM, { alpha: .35 * a, tint: [.55, .2, 1.3, .5], shadow: false }); }   // the afterimage left behind (a saturated violet: the owner)
+    const sb2On = typeof SB2 !== 'undefined' && SB2 && SB2.S && SB2.S.on && SB2.mesh;
+    const b = t.ccBlink; if (!sb2On && b && now - b.at < .3) { const a = 1 - (now - b.at) / .3; M4.trs(_ccM, b.x0, 0, b.z0, yaw, 0, 0, K * sz); item(towerMesh(t.type, tier), _ccM, { alpha: .35 * a, tint: [.55, .2, 1.3, .5], shadow: false }); }   // legacy code-built afterimage (SB2 renders sculpted posed spectral trail)
     if (t.ccSpecT > now) for (let k = 0; k < 3; k++) { const a = vt * 3 + k / 3 * TAU; QADD.beam(RD, [x + Math.cos(a) * .32, .55 + .1 * Math.sin(vt * 4 + k), z + Math.sin(a) * .32], [x + Math.cos(a + .5) * .38, .75, z + Math.sin(a + .5) * .38], .04, [.75, .55, 1, .45]); }   // Spectral Edge: ghost blades circling
   } else if (u === 'cc_mageling') {
     if (!(typeof sfxBaOn === 'function' && sfxBaOn())) { const o = age('cc_grandorb'); if (o < .65) { const g2 = ccEase(ccIn(o, .05, .6)); QADD.bill(RD, x, top + .35 + .1 * g2, z, .25 + .55 * g2, .25 + .55 * g2, [.7, .45, 1, .8], 1, 0); QADD.bill(RD, x, top + .35 + .1 * g2, z, .1 + .25 * g2, .1 + .25 * g2, [1, .92, 1, 1], 1, 0); QADD.bill(RD, x, top + .35 + .1 * g2, z, .35 + .5 * g2, .35 + .5 * g2, [.8, .6, 1, .5], 3, .1, vt * 3); } }   // the orb gathering over the hat
@@ -48580,13 +48582,13 @@ const crfWarded = c => !!(c && (c.mw > 0 || c.shield > 0 || (c.def.rk && c.def.r
 /* ---- Rift Lunge ---- */
 function crfLunge(t, st, c, k, m, step) {
   const x0 = t.x, z0 = t.y;
-  ccBlinkTo(t, c, .3);
+  ccBlinkTo(t, c, .42);
   if (typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.active()) CONCLAVE_WGPU.onSpellbladeLunge(t, c);
   G.delayed.push({ t: .17, fn: () => {
     if (c.dead || !abLive(t)) return; const s = t.st || st, ab = ABIL.cc_blinkstrike;
     abRun(ab.id, () => ccAb(t, s, c, m, k, { type: 'phys' })); if (!c.dead) ccStaggerFoe(c, t);   /* (abRun: the talents' riders on Rift Lunge land with its cut, e.g. Weaver's Blade) */
     fxSpark(c.x, c.y, hitH(c), '#e8d8ff');
-    if (!step) ccGlyph({ s: 'arcane', sub: 'glyph', x: x0, z: z0, r: CRF.RIFT_R, t: CRF.RIFT_T, src: t, st: s, every: .3, dmg: (s.dmg || 0) * byT(ab.by.after, t) * .5, type: 'phys', tag: 'abil' });
+    if (!step) ccGlyph({ s: 'arcane', sub: 'glyph', noDecal: 1, x: x0, z: z0, r: CRF.RIFT_R, t: CRF.RIFT_T, src: t, st: s, every: .3, dmg: (s.dmg || 0) * byT(ab.by.after, t) * .5, type: 'phys', tag: 'abil' });
     if (!step && ccrCap(s, 'ccfStep')) {   /* Unbroken Step: on through the rift to the next walker, every lunge */
       const o = nearest(c.x, c.y, CRF.STEP_R, 1, c, q => !q.dead && !q.ent && abWalker(q) && canTarget(t, s, q))[0];
       if (o) { ccEv('tal:ccfStep'); G.delayed.push({ t: .2, fn: () => { if (!o.dead && abLive(t)) crfLunge(t, s, o, k, m * CRF.STEP_K * Math.min(2, ccrCap(s, 'ccfStep')) / 2, true); } }); }
@@ -48635,7 +48637,10 @@ function crfThrow(t, st, c, k, ab, twin) {
   const dx = c.x - t.x, dz = c.y - t.y, D = Math.hypot(dx, dz) || 1, ux = dx / D, uz = dz / D, len = D + CRF.THROW_LEN, m = byT(ab.by.mult, t), h = towerTop(t) * .7;
   const L = abLine(t, st, t.x, t.y, ux, uz, len, CRF.THROW_W);
   const sbWgpu = typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.active();
-  if (sbWgpu) CONCLAVE_WGPU.onThrownRiftblade(t, c, len);
+  const relDelay = twin ? 0 : .055, outT = Math.max(.18, len / 9), flightT = outT * 2 + .15;
+  if (!twin) t._sbThrowOut = G.time + relDelay;
+  t._sbThrowBack = Math.max(t._sbThrowBack || 0, G.time + relDelay + flightT);
+  if (sbWgpu) CONCLAVE_WGPU.onThrownRiftblade(t, c, len, relDelay);
   else rfx({ k: 'streak', x0: t.x, h0: h, z0: t.y, x1: t.x + ux * len, h1: .5, z1: t.y + uz * len, col: '#d8b8ff', w: .08, life: .45 });
   for (const o of L) { if (o.ent) continue; const d = Math.hypot(o.x - t.x, o.y - t.y);
     G.delayed.push({ t: d / 9, fn: () => { if (o.dead || !abLive(t)) return; const s = t.st || st; abRun(ab.id, () => { abAoe(() => ccAb(t, s, o, m, k, { type: 'phys' })); if (!o.dead) ccStaggerFoe(o, t); }); if (sbWgpu) CONCLAVE_WGPU.onArcaneImpact([o.x, hitH(o), o.y], .85, true); else ccGhostFx(t, o); } });
@@ -85947,6 +85952,18 @@ const CREEP_EXTRA = {};
 const LEAD_CH = {};
 function creepModel(type) {
   if (MESH['c_' + type]) return MESH['c_' + type];
+  if (typeof isGnollRigType === 'function' && isGnollRigType(type)) {
+    const ak = gnollAssetKey(type, null), st = GNOLL_STYLE[type] || GNOLL_STYLE.gnoll;
+    const gm = getGnollMesh(ak);
+    const mn = gm ? gm.min : [-.38, 0, -.24], mx = gm ? gm.max : [.38, 1.0, .24];
+    return MESH['c_' + type] = {
+      gnollRig: true, type, assetKey: ak,
+      bob: 0, fly: false, float: false, alpha: 1,
+      bounds: [[mn[0], Math.min(0, mn[1]), mn[2]], [mx[0], Math.max(1.0, mx[1]), mx[2]]],
+      castPose: st.castCol ? [1] : null, castCol: st.castCol, castTip: [0, .9, .2],
+      limbs: [], body: { min: mn, max: mx, pos: new Float32Array(0) },
+    };
+  }
   // until a creep has a body of its own, it borrows its cousin's (re-tinted through CREEPS[type].tint)
   if (!CREEP_EXTRA[type] && CREEPS[type] && CREEPS[type].fallback) return MESH['c_' + type] = creepModel(CREEPS[type].fallback);
   const g = new Geo(type.length * 97), limbs = [];
@@ -93841,8 +93858,12 @@ function creepCastK(c) {
 }
 // the glow at the focus while the pose holds
 function drawCreepCast(c, s, model, k) {
-  const P = model.castTip, col = model.castCol; if (!P || !col) return;
-  const sc = cscale(c.type) * (c.elite ? ELITE_SC : 1) * (c.grow || 1), cy = Math.cos(s.yaw), sy = Math.sin(s.yaw), sz = (.5 + .4 * k) * k;
+  const col = model.castCol; if (!col) return;
+  const tip = s && s.tips && s.tips.cast;
+  const sz = (.5 + .4 * k) * k;
+  if (tip) { QADD.bill(RD, tip[0], tip[1], tip[2], sz, sz, [col[0], col[1], col[2], .9 * k], 1, 0); return; }
+  const P = model.castTip; if (!P) return;
+  const sc = cscale(c.type) * (c.elite ? ELITE_SC : 1) * (c.grow || 1), cy = Math.cos(s.yaw), sy = Math.sin(s.yaw);
   const x = c.x + c.ox + (P[0] * cy + P[2] * sy) * sc, z = c.y + c.oy + (-P[0] * sy + P[2] * cy) * sc, y = creepBaseY(c) + P[1] * sc;
   QADD.bill(RD, x, y, z, sz, sz, [col[0], col[1], col[2], .9 * k], 1, 0);
 }
@@ -104746,19 +104767,21 @@ const GNOLL_LOADOUT = {
 };
 
 // Role-specific locomotion personality, mass/weight-shift, and physical stride length (cells/cycle at scale 1.0)
+// (v0: the kind's own pace, its height's worth of ground a second: BASE_SPD x its spd / its scale; vT: the pace its legs
+//  break from a walk into a run at, 1.1 if not given; stride: the furthest its thigh swings, at its own pace and over)
 const GNOLL_STYLE = {
-  gnoll:       { mode: 'raider',  strideC: .94, hunch: .18, stride: .54, knee: .66, bob: .048, shiftX: .038, hipDrop: .085, twist: .24, weight: 1.05, clear: .17, musc: 1.18, castCol: null },
-  raggedmane:  { mode: 'raider',  strideC: .96, hunch: .22, stride: .56, knee: .68, bob: .052, shiftX: .042, hipDrop: .095, twist: .26, weight: 1.15, clear: .18, musc: 1.28, castCol: null },
-  skirmisher:  { mode: 'sprint',  strideC: .90, hunch: .30, stride: .66, knee: .78, bob: .054, shiftX: .032, hipDrop: .080, twist: .30, weight: .90,  clear: .15, musc: 1.12, castCol: null },
-  sapper:      { mode: 'sapper',  strideC: 1.00, hunch: .20, stride: .48, knee: .58, bob: .058, shiftX: .054, hipDrop: .115, twist: .20, weight: 1.45, clear: .20, musc: 1.35, castCol: null },
-  torchbearer: { mode: 'torch',   strideC: .96, hunch: .15, stride: .48, knee: .58, bob: .044, shiftX: .036, hipDrop: .080, twist: .20, weight: 1.05, clear: .18, musc: 1.12, castCol: null },
-  warcaller:   { mode: 'banner',  strideC: .98, hunch: .12, stride: .46, knee: .54, bob: .046, shiftX: .040, hipDrop: .082, twist: .20, weight: 1.20, clear: .20, musc: 1.18, castCol: [1, .48, .22] },
-  rattlefang:  { mode: 'chief',   strideC: 1.04, hunch: .16, stride: .52, knee: .62, bob: .062, shiftX: .056, hipDrop: .120, twist: .24, weight: 1.55, clear: .20, musc: 1.50, castCol: [1, .55, .2] },
-  mender:      { mode: 'caster',  strideC: .88, hunch: .10, stride: .34, knee: .38, bob: .030, shiftX: .028, hipDrop: .055, twist: .14, weight: .85,  clear: .21, musc: .78,  castCol: [.45, 1, .45] },
-  shaman:      { mode: 'caster',  strideC: .88, hunch: .12, stride: .36, knee: .40, bob: .032, shiftX: .030, hipDrop: .058, twist: .15, weight: .88,  clear: .21, musc: .82,  castCol: [.45, .88, 1] },
-  necro:       { mode: 'necro',   strideC: .88, hunch: .22, stride: .34, knee: .38, bob: .032, shiftX: .032, hipDrop: .065, twist: .16, weight: .92,  clear: .22, musc: .82,  castCol: [.42, 1, .52] },
-  ghoul:       { mode: 'shamble', strideC: .84, hunch: .30, stride: .44, knee: .50, bob: .046, shiftX: .055, hipDrop: .140, twist: .24, weight: 1.15, clear: .18, musc: 1.05, castCol: null },
-  risen:       { mode: 'shamble', strideC: .84, hunch: .28, stride: .42, knee: .48, bob: .044, shiftX: .050, hipDrop: .130, twist: .22, weight: 1.10, clear: .18, musc: 1.00, castCol: null },
+  gnoll:       { mode: 'raider', v0: .985,  strideC: .94, hunch: .18, stride: .62, knee: .66, bob: .048, shiftX: .038, hipDrop: .085, twist: .24, weight: 1.05, clear: .17, musc: 1.18, castCol: null },
+  raggedmane:  { mode: 'raider', v0: .985,  strideC: .96, hunch: .22, stride: .62, knee: .68, bob: .052, shiftX: .042, hipDrop: .095, twist: .26, weight: 1.15, clear: .18, musc: 1.28, castCol: null },
+  skirmisher:  { mode: 'sprint', v0: 1.280, vT: .9,  strideC: .90, hunch: .30, stride: .66, knee: .78, bob: .054, shiftX: .032, hipDrop: .080, twist: .30, weight: .90,  clear: .15, musc: 1.12, castCol: null },
+  sapper:      { mode: 'sapper', v0: 1.230, vT: 1.3,  strideC: 1.00, hunch: .20, stride: .60, knee: .58, bob: .058, shiftX: .054, hipDrop: .115, twist: .20, weight: 1.45, clear: .20, musc: 1.35, castCol: null },
+  torchbearer: { mode: 'torch', v0: .985,   strideC: .96, hunch: .15, stride: .60, knee: .58, bob: .044, shiftX: .036, hipDrop: .080, twist: .20, weight: 1.05, clear: .18, musc: 1.12, castCol: null },
+  warcaller:   { mode: 'banner', v0: .886,  strideC: .98, hunch: .12, stride: .58, knee: .54, bob: .046, shiftX: .040, hipDrop: .082, twist: .20, weight: 1.20, clear: .20, musc: 1.18, castCol: [1, .48, .22] },
+  rattlefang:  { mode: 'chief', v0: .587,   strideC: 1.04, hunch: .16, stride: .62, knee: .62, bob: .062, shiftX: .056, hipDrop: .120, twist: .24, weight: 1.55, clear: .20, musc: 1.50, castCol: [1, .55, .2] },
+  mender:      { mode: 'caster', v0: .935, vT: 1.35,  strideC: .88, hunch: .10, stride: .56, knee: .38, bob: .030, shiftX: .028, hipDrop: .055, twist: .14, weight: .85,  clear: .21, musc: .78,  castCol: [.45, 1, .45] },
+  shaman:      { mode: 'caster', v0: .935, vT: 1.35,  strideC: .88, hunch: .12, stride: .56, knee: .40, bob: .032, shiftX: .030, hipDrop: .058, twist: .15, weight: .88,  clear: .21, musc: .82,  castCol: [.45, .88, 1] },
+  necro:       { mode: 'necro', v0: .837, vT: 1.35,   strideC: .88, hunch: .22, stride: .56, knee: .38, bob: .032, shiftX: .032, hipDrop: .065, twist: .16, weight: .92,  clear: .22, musc: .82,  castCol: [.42, 1, .52] },
+  ghoul:       { mode: 'shamble', v0: 1.034, vT: 1.7, strideC: .84, hunch: .30, stride: .54, knee: .50, bob: .046, shiftX: .055, hipDrop: .140, twist: .24, weight: 1.15, clear: .18, musc: 1.05, castCol: null },
+  risen:       { mode: 'shamble', v0: .985, vT: 1.7, strideC: .84, hunch: .28, stride: .54, knee: .48, bob: .044, shiftX: .050, hipDrop: .130, twist: .22, weight: 1.10, clear: .18, musc: 1.00, castCol: null },
 };
 
 /* ---------- Native GameMesh unpacking (compatible with BOTH gl.js AND Ember gameDraw.ts) ---------- */
@@ -104771,6 +104794,219 @@ function _gnB64(s) {
 const _GNOLL_MESH = {};
 const _WEAP_MESH = {};
 const _GNOLL_STATE = new WeakMap();
+
+/* ---------- The skin, put right at load ----------
+   The asset's weights came off an automatic pass: up to four bones a vertex, of which the engine's skinning takes two, and
+   many of them wrong for where the vertex is (the fur on the back of an upper arm on the mane's bone, an arm's skin shared
+   between its hand and its upper arm with the forearm left out, a shoulder's spikes on an ear, a flank on a hand). Drawn
+   as they were, the first two of the four, the arms tore: triangles pulled out into spikes behind the elbow and caved in
+   at the shoulder as soon as an arm left its sculpted pose, because neighbouring vertices had kept different pairs of
+   bones. So, once a mesh, the arms and shoulders are weighted afresh from where the skin lies, in a way that never needs
+   more than two bones at one place:
+   - the arm is a chain: shoulder bone, upper arm, forearm, hand. A vertex joined on to the forearm through the mesh, within
+     reach of the arm's line (shoulder joint, elbow, wrist, the hand's end) and on the arm's side of the armpit, goes to
+     the bone it lies along, shared across the elbow and the wrist over a short length (the joint bends as a hinge, not a
+     kink), and across the armpit with the shoulder bone;
+   - the armpit's plane halves the angle between the sculpted arm and the flank. Where it stands is read from the asset's
+     own weights (the split between the skin they give mostly to the arm and mostly to the trunk), and skin facing away
+     from the body there counts as flank, skin facing it as inner arm;
+   - round the shoulder joint the skin is the shoulder bone's, passing over to the trunk bone it had (the strongest that is
+     no arm's) with distance from the joint;
+   - everywhere else a vertex takes the two STRONGEST of its bones, leaving out an arm's on the trunk's side of the armpit
+     and an ear's away from the ear. */
+const _gnSS = (a, b, x) => { const u = x <= a ? 0 : x >= b ? 1 : (x - a) / (b - a); return u * u * (3 - 2 * u); };
+function _gnReskin(a, p16, n8, idx, j8, w8) {
+  const nv = p16.length / 3, ps = a.E / 32767, B = GNOLL_B, R = a.rest, T = a.tails;
+  const b0 = new Uint8Array(nv), b1 = new Uint8Array(nv), wt = new Float32Array(nv), tr = new Uint8Array(nv);
+  const EB = .042, WB = .032, PB = .032;      // half the length the elbow, the wrist and the armpit share their skin over
+  const isArm = b => b >= B.uArmL && b <= B.handL || b >= B.uArmR && b <= B.handR;
+  // the two arms' lines and armpits
+  const arms = [0, 1].map(side => {
+    const sg = side ? -1 : 1, sh = side ? B.shR : B.shL, ua = side ? B.uArmR : B.uArmL, fa = side ? B.fArmR : B.fArmL, hd = side ? B.handR : B.handL;
+    const U = R[ua], E = R[fa], W = R[hd], Tp = T[hd];
+    const seg = [[U, E], [E, W], [W, Tp]].map(([p, q]) => { const d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]], l = Math.hypot(d[0], d[1], d[2]) || 1e-6; return { p, d, l, l2: l * l }; });
+    const th = Math.atan2((E[0] - U[0]) * sg, U[1] - E[1]), nx = Math.cos(th / 2) * sg, ny = Math.sin(th / 2);
+    let tau = -.024;
+    const qa = [], qt = [];
+    for (let i = 0; i < nv; i++) {
+      const x = p16[i * 3] * ps, y = p16[i * 3 + 1] * ps, z = p16[i * 3 + 2] * ps;
+      if (x * sg < .04) continue;
+      const dx = x - U[0], dy = y - U[1], dz = z - U[2]; if (dx * dx + dy * dy + dz * dz > .04) continue;
+      let sa = 0, st = 0, tot = 0;
+      for (let q = 0; q < 4; q++) {
+        const b = j8[i * 4 + q], w = w8[i * 4 + q]; tot += w;
+        if (b === ua || b === fa || b === hd) sa += w;
+        else if (b === B.spine || b === B.chest || b === B.pelvis || b === B.neck || b === B.mChestL || b === B.mChestR || b === B.mBelly) st += w;
+      }
+      const q = dx * nx + dy * ny; if (sa > .6 * tot) qa.push(q); else if (st > .6 * tot) qt.push(q);
+    }
+    if (qa.length > 20 && qt.length > 20) {
+      qa.sort((p, q) => p - q); qt.sort((p, q) => p - q);
+      let be = 1e9, ia = 0, it = 0;
+      for (let t = -.12; t < .1; t += .004) {      // the place that leaves the fewest on the wrong side
+        while (ia < qa.length && qa[ia] < t) ia++; while (it < qt.length && qt[it] <= t) it++;
+        const e = ia / qa.length + (qt.length - it) / qt.length; if (e < be - 1e-9) { be = e; tau = t; }
+      }
+    }
+    // the elbow's and the wrist's planes: each halves its joint's bend (which side of it a vertex lies says which bone it
+    // is on, however far off the arm's line it is: a fist's knuckles, a bracer's flange)
+    const bis = (S0, S1) => { const n = [S0.d[0] / S0.l + S1.d[0] / S1.l, S0.d[1] / S0.l + S1.d[1] / S1.l, S0.d[2] / S0.l + S1.d[2] / S1.l], l = Math.hypot(n[0], n[1], n[2]) || 1; return [n[0] / l, n[1] / l, n[2] / l]; };
+    return { sg, sh, ua, fa, hd, U, E, W, seg, L0: seg[0].l, L1: seg[1].l, nx, ny, tau, nE: bis(seg[0], seg[1]), nW: bis(seg[1], seg[2]) };
+  });
+  // the mesh's joins: vertices at one place are one (the texture's seams split them), and each knows its triangles
+  const weld = new Uint32Array(nv), at = new Map(); let nw = 0;
+  for (let i = 0; i < nv; i++) {
+    const k = ((p16[i * 3] + 32768) * 65536 + (p16[i * 3 + 1] + 32768)) * 65536 + (p16[i * 3 + 2] + 32768);
+    let v = at.get(k); if (v === undefined) { v = nw++; at.set(k, v); } weld[i] = v;
+  }
+  const adjS = new Uint32Array(nw + 1), nt = (idx.length / 3) | 0;
+  for (let i = 0; i < nt * 3; i++) adjS[weld[idx[i]] + 1]++;
+  for (let v = 0; v < nw; v++) adjS[v + 1] += adjS[v];
+  const adjT = new Uint32Array(nt * 3), fill = new Uint32Array(nw);
+  for (let i = 0; i < nt * 3; i++) { const v = weld[idx[i]]; adjT[adjS[v] + fill[v]++] = (i / 3) | 0; }
+  const gate = new Uint8Array(nv), seen = new Uint8Array(nw), queue = new Uint32Array(nw);
+  const dA = new Float32Array(nv), cA = new Float32Array(nv), rA = new Float32Array(nv), oA = new Float32Array(nv);
+
+  // every vertex's bones, of those it may keep: not an arm's on the trunk's side of the armpit (unless the asset gave it
+  // mostly to the arm: a sleeve hanging low), not an ear's away from the ear, not a leg's well above the hip
+  const NB = GNOLL_NB, Wv = new Float32Array(nw * NB), Wn = new Float32Array(nw * NB), cnt = new Uint8Array(nw), noArm = new Uint8Array(nv);
+  const hipY = Math.max(R[B.thighL][1], R[B.thighR][1]) + .12;
+  // which way the skin faces across the armpit (away from the body: flank; towards it: inner arm), evened out over the
+  // mesh so a fold of cloth or a tuft of fur does not flip it from one vertex to the next
+  const face = new Float32Array(nw), faceN = new Float32Array(nw);
+  for (let i = 0; i < nv; i++) {
+    const A = arms[p16[i * 3] >= 0 ? 0 : 1], nX = n8[i * 3], nY = n8[i * 3 + 1], nl = Math.hypot(nX, nY, n8[i * 3 + 2]) || 1;
+    face[weld[i]] = (nX * A.nx + nY * A.ny) / nl;
+  }
+  for (let it = 0; it < 4; it++) {
+    faceN.fill(0); cnt.fill(0);
+    for (let t = 0; t < nt; t++) { const a0 = weld[idx[t * 3]], a1 = weld[idx[t * 3 + 1]], a2 = weld[idx[t * 3 + 2]], sum = face[a0] + face[a1] + face[a2]; faceN[a0] += sum; faceN[a1] += sum; faceN[a2] += sum; if (cnt[a0] < 255) cnt[a0]++; if (cnt[a1] < 255) cnt[a1]++; if (cnt[a2] < 255) cnt[a2]++; }
+    for (let v = 0; v < nw; v++) if (cnt[v] && cnt[v] < 255) face[v] = faceN[v] / (cnt[v] * 3);
+  }
+  cnt.fill(0);
+  for (let i = 0; i < nv; i++) {
+    const o = i * 4, x = p16[i * 3] * ps, y = p16[i * 3 + 1] * ps, z = p16[i * 3 + 2] * ps;
+    const A = arms[x >= 0 ? 0 : 1];
+    const rho = (x - A.U[0]) * A.nx + (y - A.U[1]) * A.ny - A.tau - .03 * face[weld[i]];
+    rA[i] = rho;
+    let sa = 0, tot = 0;
+    for (let q = 0; q < 4; q++) { const w = w8[o + q]; tot += w; if (isArm(j8[o + q])) sa += w; }
+    noArm[i] = (rho <= -PB - .022 || Math.abs(x) < .03) && sa < .6 * tot ? 1 : 0;
+    const v = weld[i]; if (cnt[v]) continue; cnt[v] = 1;
+    for (let q = 0; q < 4; q++) {
+      const b = j8[o + q], w = w8[o + q]; if (w <= 0) continue;
+      if (noArm[i] && isArm(b)) continue;
+      if (b === B.earL || b === B.earR) { const e = R[b], dx = x - e[0], dy = y - e[1], dz = z - e[2]; if (dy < -.05 || dx * dx + dy * dy + dz * dz > .0256) continue; }
+      if (y > hipY && (b >= B.thighL && b <= B.footR || b === 25 || b === 26)) continue;
+      Wv[v * NB + b] += w;
+    }
+  }
+  // smoothed over the mesh, three times with each vertex's neighbours: the asset's weights jump from one bone to another
+  // across single edges (a kilt's hem to a thigh, a shin to a foot), and with two bones a vertex a jump is a tear when
+  // the joint turns. Spread over a few rings of vertices the same turn is a bend.
+  for (let it = 0; it < 3; it++) {
+    Wn.fill(0);
+    for (let t = 0; t < nt; t++) {
+      const a0 = weld[idx[t * 3]] * NB, a1 = weld[idx[t * 3 + 1]] * NB, a2 = weld[idx[t * 3 + 2]] * NB;
+      for (let b = 0; b < NB; b++) { const sum = Wv[a0 + b] + Wv[a1 + b] + Wv[a2 + b]; if (sum > 0) { Wn[a0 + b] += sum; Wn[a1 + b] += sum; Wn[a2 + b] += sum; } }
+    }
+    for (let v = 0; v < nw; v++) {
+      const o = v * NB; let tot = 0, old = 0;
+      for (let b = 0; b < NB; b++) { tot += Wn[o + b]; old += Wv[o + b]; }
+      if (tot > 0) for (let b = 0; b < NB; b++) Wv[o + b] = Wn[o + b] / tot;      // (a vertex in no triangle keeps its own)
+      else if (old > 0) for (let b = 0; b < NB; b++) Wv[o + b] /= old;
+    }
+  }
+  // its two strongest
+  for (let i = 0; i < nv; i++) {
+    const o = weld[i] * NB, x = p16[i * 3] * ps, A = arms[x >= 0 ? 0 : 1];
+    let i0 = -1, i1 = -1, t0 = -1;
+    for (let b = 0; b < NB; b++) {
+      const w = Wv[o + b]; if (w <= 0) continue;
+      const arm = isArm(b);
+      if (!arm && (t0 < 0 || w > Wv[o + t0])) t0 = b;
+      if (arm && noArm[i]) continue;
+      if (i0 < 0 || w > Wv[o + i0]) { i1 = i0; i0 = b; } else if (i1 < 0 || w > Wv[o + i1]) i1 = b;
+    }
+    if (i0 < 0) {      // nothing it may keep: the shoulder it is by, or the head
+      const y = p16[i * 3 + 1] * ps, z = p16[i * 3 + 2] * ps, dx = x - A.U[0], dy = y - A.U[1], dz = z - A.U[2];
+      b0[i] = b1[i] = tr[i] = dx * dx + dy * dy + dz * dz < .05 ? A.sh : B.head; wt[i] = 1;
+    } else {
+      const w0 = Wv[o + i0], w1 = i1 < 0 ? 0 : Wv[o + i1];
+      b0[i] = i0; b1[i] = w1 > 0 ? i1 : i0; wt[i] = w0 / (w0 + w1);
+      tr[i] = t0 < 0 ? A.sh : t0;      // its trunk bone: the strongest that is no arm's
+    }
+  }
+
+  const cand = new Float32Array(5), cb = [0, 0, 0, 0, 0];
+  for (const A of arms) {
+    const { sg, sh, ua, fa, hd, U, E, W, seg, L0, L1, nE, nW } = A;
+    // each vertex's place by the arm: how far off its line (dA), how far along it (cA, 0 the shoulder joint, less behind
+    // it), and how much of it the (smoothed) asset gives this arm (oA)
+    for (let i = 0; i < nv; i++) {
+      gate[i] = 0;
+      const x = p16[i * 3] * ps; if (x * sg < .03) continue;
+      const y = p16[i * 3 + 1] * ps, z = p16[i * 3 + 2] * ps;
+      let best = 1e9, c = 0, acc = 0;
+      for (let k = 0; k < 3; k++) {
+        const S = seg[k], qx = x - S.p[0], qy = y - S.p[1], qz = z - S.p[2];
+        const tu = (qx * S.d[0] + qy * S.d[1] + qz * S.d[2]) / S.l2, t = tu < 0 ? 0 : tu > 1 ? 1 : tu;
+        const ex = qx - S.d[0] * t, ey = qy - S.d[1] * t, ez = qz - S.d[2] * t, d2 = ex * ex + ey * ey + ez * ez;
+        if (d2 < best) { best = d2; c = acc + t * S.l; }
+        acc += S.l;
+      }
+      const d = Math.sqrt(best), o = weld[i] * NB, own = Wv[o + ua] + Wv[o + fa] + Wv[o + hd];
+      // (the armpit's plane counts for less the more the asset has it the arm's, well below the armpit: a sleeve's hang)
+      const pb = PB + .022 * (1 - _gnSS(.02, L0 * .7, c));      // (wider at the shoulder, where the arm turns furthest)
+      const side = Math.max(_gnSS(-pb, pb, rA[i]), _gnSS(.5, .7, own) * _gnSS(L0 * .5, L0 * .7, c));
+      // within the arm's reach it is the arm's; past it, only as far as the asset has it so
+      const reach = .135 - .03 * _gnSS(L0 * .5, L0 + L1, c), far = _gnSS(reach * .78, reach, d);
+      const mu = side * (1 - far + far * _gnSS(.35, .65, own));
+      dA[i] = d; cA[i] = c; oA[i] = mu;
+      if (mu < .004) continue;
+      // (2: the arm's for certain, deep inside its reach, however the asset joined or weighted it: a tuft of fur modelled
+      // apart on the back of an upper arm is the arm's)
+      gate[i] = rA[i] > 0 && (c > .04 && c < L0 + L1 ? d < .075 : c >= L0 + L1 && d < .05) ? 2 : 1;
+    }
+    // the arm's skin is what joins on to the arm THROUGH the mesh: a kilt's edge or a thigh the hand hangs beside is near
+    // the arm's line but not joined to it there
+    let qn = 0;
+    for (let v = 0; v < nw; v++) seen[v] = 0;
+    for (let i = 0; i < nv; i++) { const v = weld[i]; if (gate[i] === 2 && !seen[v]) { seen[v] = 1; queue[qn++] = v; } }
+    for (let i = 0; i < nv; i++) if (gate[i] && seen[weld[i]] !== 1) seen[weld[i]] = 2;      // 2: may be reached
+    for (let qi = 0; qi < qn; qi++) {
+      const v = queue[qi];
+      for (let e = adjS[v]; e < adjS[v + 1]; e++) { const t = adjT[e] * 3; for (let k = 0; k < 3; k++) { const u = weld[idx[t + k]]; if (seen[u] === 2) { seen[u] = 1; queue[qn++] = u; } } }
+    }
+    const d0 = seg[0].d;
+    for (let i = 0; i < nv; i++) {
+      const x = p16[i * 3] * ps; if (x * sg < .03) continue;
+      const y = p16[i * 3 + 1] * ps, z = p16[i * 3 + 2] * ps;
+      // the arm's share (mu) and, of the rest, the shoulder bone's (sig)
+      let mu = 0;
+      if (gate[i] && seen[weld[i]] === 1) {
+        // (behind the shoulder joint, on the trunk's side of it, the arm lets go: the shoulder bone's)
+        const back = -((x - U[0]) * d0[0] + (y - U[1]) * d0[1] + (z - U[2]) * d0[2]) / L0;
+        mu = oA[i] * (1 - _gnSS(.02, .09, back));
+      }
+      const sig = 1 - _gnSS(.08, .15, Math.hypot(x - U[0], y - U[1], z - U[2]));
+      if (mu < .004 && sig < .004) {
+        // not the arm's: no arm's bone has a hold on it
+        if (isArm(b0[i]) || isArm(b1[i])) { b0[i] = b1[i] = tr[i]; wt[i] = 1; }
+        continue;
+      }
+      const sE = _gnSS(-EB, EB, (x - E[0]) * nE[0] + (y - E[1]) * nE[1] + (z - E[2]) * nE[2]), sW = _gnSS(-WB, WB, (x - W[0]) * nW[0] + (y - W[1]) * nW[1] + (z - W[2]) * nW[2]);
+      const tb = tr[i];
+      cb[0] = tb; cand[0] = tb === sh ? 0 : (1 - mu) * (1 - sig); cb[1] = sh; cand[1] = tb === sh ? 1 - mu : (1 - mu) * sig;
+      cb[2] = ua; cand[2] = mu * (1 - sE); cb[3] = fa; cand[3] = mu * sE * (1 - sW); cb[4] = hd; cand[4] = mu * sE * sW;
+      let i0 = 0, i1 = -1;
+      for (let q = 1; q < 5; q++) if (cand[q] > cand[i0]) i0 = q;
+      for (let q = 0; q < 5; q++) if (q !== i0 && (i1 < 0 || cand[q] > cand[i1])) i1 = q;
+      b0[i] = cb[i0]; b1[i] = cand[i1] > 0 ? cb[i1] : cb[i0]; wt[i] = cand[i0] / (cand[i0] + cand[i1]);
+    }
+  }
+  return { b0, b1, w: wt };
+}
 
 function getGnollMesh(assetKey) {
   if (_GNOLL_MESH[assetKey]) return _GNOLL_MESH[assetKey];
@@ -104791,6 +105027,7 @@ function getGnollMesh(assetKey) {
   const ext  = new Float32Array(nc * 2);
   const bone = new Float32Array(nc * 2);
   const bw   = new Float32Array(nc);
+  const sk   = _gnReskin(a, p16, n8, idx, j8, w8);      // (each vertex's two bones and the first's share)
 
   const minY = a.min[1], spanY = Math.max(.2, a.max[1] - a.min[1]);
   for (let k = 0; k < nc; k++) {
@@ -104808,9 +105045,7 @@ function getGnollMesh(assetKey) {
     const hemiAO = .80 + .20 * clamp(ny * .5 + .5, 0, 1);
     const ao = footAO * hemiAO;
     col[k3] = ao; col[k3 + 1] = ao * .98; col[k3 + 2] = ao * .95;
-    const b0 = j8[v4], b1 = j8[v4 + 1], w0 = w8[v4], w1 = w8[v4 + 1], ws = w0 + w1;
-    if (ws > 0) { bone[k2] = b0; bone[k2 + 1] = b1; bw[k] = w0 / ws; }
-    else { bone[k2] = 0; bone[k2 + 1] = 0; bw[k] = 1; }
+    bone[k2] = sk.b0[v]; bone[k2 + 1] = sk.b1[v]; bw[k] = sk.w[v];
   }
 
   // Precompute local bone offsets AND exact per-model rest arm outward/forward angles!
@@ -105114,18 +105349,21 @@ function _gnEvalToe(u, duty, S, lift, pawK) {
     const s = u / duty;
     _gnS[0] = S * (.5 - s); _gnS[1] = 0; _gnS[2] = Math.sin(s * Math.PI);
   } else {
-    const w = (u - duty) / (1 - duty), w2 = w * w, w3 = w2 * w;
-    // leaves and lands moving back at (most of) the ground's pace
-    const m = -S * (1 - duty) / duty * .6;
-    _gnS[0] = (2 * w3 - 3 * w2 + 1) * (-S * .5) + (w3 - 2 * w2 + w) * m + (-2 * w3 + 3 * w2) * (S * .5) + (w3 - w2) * m;
-    const b = Math.sin(Math.PI * w * (1.28 - .28 * w));      // (peaks a little early: the foot is picked up quickly and set down gently)
-    _gnS[1] = lift * b * b; _gnS[2] = 0;
+    _gnSwing((u - duty) / (1 - duty), -S * .5, S * .5, -S * (1 - duty) / duty * .6, lift);
   }
   _gnS[3] = _gnFootPitch(u, duty, pawK);
 }
+// a swing from z0 to z1 (w 0 .. 1), leaving and landing at the pace m (a swing's length of the ground's, most of it)
+function _gnSwing(w, z0, z1, m, lift) {
+  // (it leaves the ground coming forward nearly at once: carried on back at the ground's pace, as it lands, the leg trailed)
+  const w2 = w * w, w3 = w2 * w;
+  _gnS[0] = (2 * w3 - 3 * w2 + 1) * z0 + (w3 - 2 * w2 + w) * m * .2 + (-2 * w3 + 3 * w2) * z1 + (w3 - w2) * m;
+  const b = Math.sin(Math.PI * w * (1.28 - .28 * w));      // (peaks a little early: the foot is picked up quickly and set down gently)
+  _gnS[1] = lift * b * b; _gnS[2] = 0;
+}
 
 const _GN_LEGS = [[GNOLL_B.thighL, GNOLL_B.shinL, GNOLL_B.footL], [GNOLL_B.thighR, GNOLL_B.shinR, GNOLL_B.footR]];
-const _gnFitOpts = { move: 1, speed: 1, yaw: 0, cast: 0, lunge: 0, hit: 0, hitRx: null, relHit: Math.PI, dizzy: 0, enraged: 0, seed: 0, phys: null };
+const _gnFitOpts = { pace: 1, move: 1, speed: 1, yaw: 0, cast: 0, lunge: 0, hit: 0, hitRx: null, relHit: Math.PI, dizzy: 0, enraged: 0, seed: 0, phys: null };
 
 // what a kind's legs measure and the stride they can reach: once a kind on a mesh
 function _gnGait(mesh, type, st) {
@@ -105147,18 +105385,36 @@ function _gnGait(mesh, type, st) {
     legs.push(L);
   }
   const mode = st.mode, walk = mode === 'caster' || mode === 'necro' || mode === 'shamble';
-  // runners leave the ground between steps (each foot down under half the cycle); casters and the dead walk
-  const duty = st.duty != null ? st.duty : mode === 'shamble' ? .60 : walk ? .56 : mode === 'sprint' ? .40 : .45;
   // the stride asked for is the kind's own (st.stride, the old thigh swing): as far as the leg's length carries it
   const len = legs[0].l1 + legs[0].l2 + Math.hypot(legs[0].d3[1], legs[0].d3[2]) * .5;
-  const Gt = all[type] = { legs, duty, run: !walk, S: 2 * len * Math.sin(st.stride) * .86, crouch: walk ? .016 : .034,
-    lift: st.knee * (walk ? .11 : .15), pawK: walk ? .7 : 1, offR: .5 + (mode === 'shamble' ? .06 : 0) };
-  // walked through once: the body rides lower, then the stride is shortened, until no planted leg is asked for more than
-  // its length (and raised again if one is folded tighter than it can go)
+  // S: the longest a planted foot sweeps the ground (at the kind's full pace and over; shorter when slower: _gnPace)
+  const Gt = all[type] = { legs, runBack: 0, S: 2 * len * Math.sin(st.stride) * .86, crouch: walk ? .018 : .028, offR: .5 + (mode === 'shamble' ? .06 : 0) };
+  // walked through once at its own pace and once flat out: the body rides lower, then the stride is shortened, until no
+  // planted leg is asked for more than its length (and raised again if one is folded tighter than it can go)
+  // ... and the step is laid where the eye wants it, by the ANKLE (a gnoll stands on its toes: its hock is a foot's length
+  // behind the toe, so a stride centred by the toe has the whole leg trailing out behind the body): the ankle comes down
+  // ahead of the hip and leaves no further behind it than that, and sweeps no more than `reach` of the leg's length.
+  // (owner, of the stride centred by the toe and a fifth longer: "looks like legs are dragging behind")
+  const leg = legs[0].l1 + legs[0].l2, reach = (mode === 'sprint' ? .96 : walk ? .76 : .84) * leg, ahead = 0;
   let sunk = 0, tight = false;
-  for (let tries = 0; tries < 24; tries++) {
+  for (let tries = 0; tries < 30; tries++) {
     _gnStrain = 0; _gnSquash = 0;
-    for (let i = 0; i < 48; i++) poseGnollLive(mesh, type, i / 48 * TAU, 0, _gnFitOpts);
+    let lo = 9, hi = -9, lo0 = 9, hi0 = -9;      // the ankle from the hip, furthest behind and ahead: flat out, and at its own pace
+    for (let q = 0; q < 2; q++) {
+      _gnFitOpts.pace = q ? 9 : (st.v0 || 1);
+      for (let i = 0; i < 48; i++) {
+        poseGnollLive(mesh, type, i / 48 * TAU, 0, _gnFitOpts);
+        const L = legs[0]; _gFKOne(mesh, L.up); _gFKOne(mesh, L.lo); _gFKOne(mesh, L.paw); const a = _gWorld[L.paw][14] - _gWorld[L.up][14];
+        if (q) { if (a < lo) lo = a; if (a > hi) hi = a; } else { if (a < lo0) lo0 = a; if (a > hi0) hi0 = a; }
+      }
+    }
+    if (tries < 12) {
+      const off = ahead - (hi0 + lo0) * .5, over = (hi - lo) / reach;
+      if (over > 1.02) Gt.S /= over;
+      if (Math.abs(off) > .004) { legs[0].zc += off; legs[1].zc += off; }
+      if (over > 1.02 || Math.abs(off) > .004) continue;
+    }
+    Gt.runBack = (hi + lo) * .5 - ahead;      // (how far ahead of the hip the same stride sits flat out: a run lands nearer under the body, so it is taken back)
     if (_gnSquash > 1) { Gt.crouch -= .006; tight = true; if (_gnStrain > .985) Gt.S *= .94; continue; }
     if (_gnStrain <= .985) break;
     if (!tight && sunk < .04) { Gt.crouch += .008; sunk += .008; } else Gt.S *= .94;
@@ -105166,10 +105422,58 @@ function _gnGait(mesh, type, st) {
   _gnPlanted = false;
   return Gt;
 }
-// the ground one cycle covers, in the model's units (x the creep's scale in the world)
-function _gnCycle(Gt) { return Gt.S / Gt.duty; }
-// (for sim/gnoll_gait_audit.js)
-function gnollGaitInfo(mesh, type) { const Gt = _gnGait(mesh, type, GNOLL_STYLE[type] || GNOLL_STYLE.gnoll); return { cycle: _gnCycle(Gt), stance: Gt.duty, offR: Gt.offR, S: Gt.S, crouch: Gt.crouch }; }
+/* The gait at a pace (v: the ground covered a second, in the model's units, about its own height). A gnoll does not have
+   one stride played faster or slower: slowed, it takes shorter steps and keeps both feet down longer; at its own pace it
+   walks out with a full stride; hurried past the pace its legs can walk (st.vT) it breaks into a run, each foot down
+   under half the cycle with the body in the air between. (Before: one stride and one share of the cycle a kind, a run's
+   for most of them, so a slowed gnoll ran in slow motion, hanging in the air, and the casters and the dead pattered
+   along on steps a third the length their legs could take.) */
+const _gnP = { v: 0, S: 0, duty: .5, C: 1, lift: 0, pawK: 1, runK: 0, amp: 1, go: 1 };
+function _gnPace(Gt, st, v) {
+  const P = _gnP, vn = Math.max(0, v) / (st.vT || 1.1);
+  P.v = v;
+  P.duty = vn <= 1 ? .62 - .14 * vn : .48 - .08 * _gnsm01((vn - 1) / .6);
+  P.S = Gt.S * (.52 + .48 * _gnsm01(Math.max(0, v) / (.9 * (st.v0 || 1))));      // (its full stride at its own pace)
+  P.C = P.S / P.duty;                       // the ground one cycle covers
+  P.runK = _gnsm01((.50 - P.duty) / .08);   // 0 walking .. 1 running (a flight between steps)
+  P.amp = .45 + .55 * P.S / Gt.S;           // how far the body's own motion goes with the step
+  P.lift = st.knee * (.135 + .04 * P.runK) * (.6 + .4 * P.S / Gt.S);
+  P.pawK = .7 + .3 * P.runK;
+  P.go = Math.min(1, vn * 5);               // (a foot swung with the body at rest lifts and lands without the ground's pace)
+  return P;
+}
+// (for sim/gnoll_gait_audit.js: the gait at a pace, the kind's own if none is given)
+function gnollGaitInfo(mesh, type, v) {
+  const st = GNOLL_STYLE[type] || GNOLL_STYLE.gnoll, Gt = _gnGait(mesh, type, st), P = _gnPace(Gt, st, v != null ? v : st.v0 || 1);
+  return { cycle: P.C, stance: P.duty, offR: Gt.offR, S: P.S, Smax: Gt.S, crouch: Gt.crouch, runK: P.runK, v0: st.v0 || 1 };
+}
+
+/* The feet of one living gnoll, kept from frame to frame: a planted foot stays on the spot of ground it landed on (kept
+   in the world, and brought into the body's frame each frame through the creep's own matrix) for as long as it is down,
+   whatever the body does over it: speeds up, slows, turns a corner, is knocked aside. A swinging foot goes from where it
+   left the ground to where the stride now wants it. So the feet cannot slide, at any pace or change of pace. */
+function newGnollFeet() { return { on: 0, pl: new Uint8Array(2), rev: new Uint8Array(2), pw: new Float32Array(2), em: new Float32Array(2), dx: 0, dz: 1, hurry: 0, wx: new Float32Array(2), wz: new Float32Array(2), ax: new Float32Array(2), az: new Float32Array(2), bx: new Float32Array(2), bz: new Float32Array(2) }; }
+const _gnF = { tx: 0, ty: 0, tz: 0, rx: 1, rz: 0, fx: 0, fz: 1, sc: 1, i0: 1, i1: 1, i2: 1 };
+// the ground's frame under a creep's matrix: its origin, its right and forward along the ground, its scale
+function _gnFrame(M) {
+  const F = _gnF, sc = Math.hypot(M[8], M[9], M[10]) || 1;
+  let fx = M[8], fz = M[10], l = Math.hypot(fx, fz);
+  if (l < 1e-6) { fx = 0; fz = 1; l = 1; }
+  F.fx = fx / l; F.fz = fz / l; F.rx = F.fz; F.rz = -F.fx;      // (right = forward turned a quarter: the model's +x)
+  F.tx = M[12]; F.ty = M[13]; F.tz = M[14]; F.sc = sc;
+  F.i0 = 1 / (M[0] * M[0] + M[1] * M[1] + M[2] * M[2] || 1); F.i1 = 1 / (M[4] * M[4] + M[5] * M[5] + M[6] * M[6] || 1); F.i2 = 1 / (M[8] * M[8] + M[9] * M[9] + M[10] * M[10] || 1);
+  return F;
+}
+const _gnT = [0, 0, 0];
+// the stride's middle for a leg, along the body: under the hips at a walk, taken back a little for a run (which lands
+// nearer under the body), and carried to where the creep's matrix has tipped the hips (a haste's lean, a stagger: the
+// hips of a body leant forward about its feet are ahead of them)
+function _gnMid(mesh, L, Gt, P, M, F) { return L.zc - Gt.runBack * P.runK + (M ? (M[4] * F.fx + M[6] * F.fz) / F.sc * mesh.rest[L.up][1] * .5 : 0); }
+// a point of the ground's frame (gx right, h up, gz forward: the model's units) in the model's own space, under matrix M
+function _gnGroundToModel(M, F, gx, h, gz) {
+  const dx = (gx * F.rx + gz * F.fx) * F.sc, dy = h * F.sc, dz = (gx * F.rz + gz * F.fz) * F.sc;
+  _gnT[0] = (M[0] * dx + M[1] * dy + M[2] * dz) * F.i0; _gnT[1] = (M[4] * dx + M[5] * dy + M[6] * dz) * F.i1; _gnT[2] = (M[8] * dx + M[9] * dy + M[10] * dz) * F.i2;
+}
 
 // one leg solved so its toe is at (tx, ty, tz) in model space, the foot pitched by pawRx: the shin bends (rx) until the leg
 // is the right length, the thigh takes the turn that lays it on the target with the knee's hinge kept level (written out
@@ -105216,13 +105520,29 @@ function _gnLegIK(mesh, L, tx, ty, tz, pawRx) {
   _setR(L.up, Math.asin(clamp(-R[5], -1, 1)), Math.atan2(R[2], R[8]), Math.atan2(R[3], R[4]));
   _setR(L.lo, b, 0, 0); _setR(L.paw, c, 0, 0);
 }
+// the same, then put right: the solve above takes the knee's hinge as square to the body, which under a rolling, twisting
+// pelvis leaves the toe out sideways by up to a fiftieth of the gnoll's height (a planted foot seen to creep). The leg is
+// run forward, the toe's miss measured, and the leg solved once more for a target moved by the miss.
+function _gnLegIK2(mesh, L, tx, ty, tz, pawRx) {
+  _gnLegIK(mesh, L, tx, ty, tz, pawRx);
+  const pl = _gnPlanted; _gnPlanted = false;
+  for (let it = 0, ax = tx, ay = ty, az = tz; it < 2; it++) {
+    _gFKOne(mesh, L.up); _gFKOne(mesh, L.lo); _gFKOne(mesh, L.paw);
+    const W = _gWorld[L.paw], d = L.d3;
+    const ex = tx - (W[0] * d[0] + W[4] * d[1] + W[8] * d[2] + W[12]), ey = ty - (W[1] * d[0] + W[5] * d[1] + W[9] * d[2] + W[13]), ez = tz - (W[2] * d[0] + W[6] * d[1] + W[10] * d[2] + W[14]);
+    if (ex * ex + ey * ey + ez * ez < 1e-7) break;
+    ax += ex; ay += ey; az += ez;
+    _gnLegIK(mesh, L, ax, ay, az, pawRx);
+  }
+  _gnPlanted = pl;
+}
 
 
 function poseGnollLive(mesh, type, ph, dt, opts) {
   const B = GNOLL_B;
   const st = GNOLL_STYLE[type] || GNOLL_STYLE.gnoll;
   const ag = mesh.armGeom || { outL: .62, outR: .62, fOutL: .58, fOutR: .58, fwdL: 0, fwdR: 0 };
-  const move = opts.move != null ? opts.move : 1;
+  const moveIn = opts.move != null ? opts.move : 1;
   const cast = opts.cast || 0;
   const lunge = opts.lunge || 0;
   const hit = opts.hit || 0;
@@ -105231,6 +105551,8 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
   const speed = opts.speed || 1;
   const wt = st.weight || 1.0;
   const Gt = _gnGait(mesh, type, st);      // (first: measuring a kind's stride poses it)
+  const P = _gnPace(Gt, st, opts.pace != null ? opts.pace : st.v0 || 1), duty = P.duty;
+  const move = moveIn * P.amp;             // (the body's own motion goes with the length of the step)
 
   clearGnollPose();
 
@@ -105241,8 +105563,9 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
   // 1. Pelvis — Carrying Real Weight!
   // Asymmetric gravity-driven bounce: sharp weight-absorption DROP at u=0.11 & 0.61, smooth buoyant crest at u=0.34 & 0.84!
   // (a runner is lowest in the middle of each stance and highest in the air between steps; a walker vaults over its planted leg)
-  const dropWave = Gt.run ? Math.sin(ph * 2 - TAU * Gt.duty - Math.PI * .5) * .72
-                          : Math.sin(ph * 2 - 2.35) * .64 - Math.cos(ph * 4 - 4.70) * .16;
+  const wkA = TAU * duty - 1.17;
+  const dropWalk = Math.sin(ph * 2 - wkA) * .64 - Math.cos(ph * 4 - wkA * 2) * .16;
+  const dropWave = dropWalk + (Math.sin(ph * 2 - TAU * duty - Math.PI * .5) * .72 - dropWalk) * P.runK;
   const idleBreath = Math.sin(vt * 2.8 + (opts.seed || 0)) * (1 - move * .65);
   const pelvisY = (dropWave - .14) * st.bob * move + idleBreath * .008;
   // Lateral weight shift directly OVER the planted foot (+X Left stance, -X Right stance)!
@@ -105293,9 +105616,11 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
   _setR(B.earR, earPin,  .10,  .06);
 
   // 4. Arms — Tucked Naturally Along Ribs with Overlapping Shoulder -> Forearm -> Weapon Inertia Lag!
-  const clear = st.clear || .18;
-  const tuckUL = -Math.max(.14, ag.outL - clear);
-  const tuckUR =  Math.max(.14, ag.outR - clear);
+  // (held off the body: the upper arm hangs `hold` out from straight down, so there is air between the arm and the ribs;
+  // the heavy carry their elbows wider)
+  const hold = st.hold != null ? st.hold : (st.clear || .18) + .23 + .08 * clamp(wt - 1, 0, .6);
+  const tuckUL = -clamp(ag.outL - hold, -.2, 1);
+  const tuckUR =  clamp(ag.outR - hold, -.2, 1);
   const fFixL = -clamp(ag.fOutL - ag.outL + .10, -.12, .24);
   const fFixR =  clamp(ag.fOutR - ag.outR + .10, -.12, .24);
   const fwdFixL = clamp(ag.fwdL, -.42, .22);
@@ -105303,9 +105628,11 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
 
   // Phase-lagged swing oscillators:
   // swArm > 0 when Right arm swings forward (in opposition to Left leg contacting at uL=0, cos(ph)=+1!)
-  const swArm   = Math.cos(ph - .52) * move;
-  const swFore  = Math.cos(ph - 1.06) * move; // forearm lags upper arm by -0.54 rad!
-  const swWrist = Math.cos(ph - 1.56) * move; // wrist & heavy weapon lag forearm by -0.50 rad!
+  // (a walker's arms swing easily; a runner's pump)
+  const armK = move * (.66 + .34 * P.runK);
+  const swArm   = Math.cos(ph - .52) * armK;
+  const swFore  = Math.cos(ph - 1.06) * armK; // forearm lags upper arm by -0.54 rad!
+  const swWrist = Math.cos(ph - 1.56) * armK; // wrist & heavy weapon lag forearm by -0.50 rad!
   const heave   = Math.sin(ph * 2 - 2.90) * .045 * wt * move; // subtle vertical shoulder heave from footsteps
 
   let flexL = 0, flexR = 0;
@@ -105314,50 +105641,50 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
     const heavyW = st.mode === 'chief' ? 1.35 : 1.0;
     // Right weapon arm: natural front-to-back athletic swing with forearm & heavy blade inertia lag!
     _setR(B.shR, -.04 - swArm * .14 + heave, swArm * .18, .05 * heavyW + heave * .8);
-    _setR(B.uArmR, fwdFixR - .24 - swArm * .42 - lunge * .85 - cast * 1.15, .14 + cast * .18, tuckUR + .04 - cast * .18);
-    _setR(B.fArmR, -.64 - Math.max(0, swFore) * .28 + Math.max(0, -swFore) * .18 + lunge * .32 - cast * .20, .28, fFixR);
+    _setR(B.uArmR, fwdFixR - .24 - swArm * .42 - lunge * .85 - cast * 1.15, .04 + cast * .18, tuckUR + .04 - cast * .18);
+    _setR(B.fArmR, -.46 - Math.max(0, swFore) * .30 + Math.max(0, -swFore) * .14 + lunge * .32 - cast * .20, .07, fFixR);
     _setR(B.handR, -.08 - swWrist * .18 * heavyW, .08, -.06);
     // Left free arm: fluid opposite pump with overlapping elbow fold!
     _setR(B.shL, -.04 + swArm * .14 + heave, swArm * .18, -.04 - heave * .8);
-    _setR(B.uArmL, fwdFixL - .18 + swArm * .48 - cast * .68, -.12 - cast * .16, tuckUL - .04 + cast * .14);
-    _setR(B.fArmL, -.70 - Math.max(0, -swFore) * .32 + Math.max(0, swFore) * .16, -.26, fFixL);
+    _setR(B.uArmL, fwdFixL - .18 + swArm * .48 - cast * .68, -.04 - cast * .16, tuckUL - .04 + cast * .14);
+    _setR(B.fArmL, -.40 - Math.max(0, -swFore) * .36 + Math.max(0, swFore) * .14, -.07, fFixL);
     _setR(B.handL, -.06 + swWrist * .14, -.08, .06);
     flexR = .34 + Math.max(0, swArm) * .65 + lunge * .8 + cast * .85;
     flexL = .26 + Math.max(0, -swArm) * .55 + cast * .55;
   } else if (st.mode === 'sprint') {
     // Gnoll Skirmisher: low crouched fluid bounding sprint with crisp runner arm drive & wrist follow-through!
     _setR(B.shR, .08 - swArm * .16 + heave, swArm * .24, .06);
-    _setR(B.uArmR, fwdFixR - .16 - swArm * .58, .12, tuckUR + .06);
-    _setR(B.fArmR, -1.02 - Math.max(0, swFore) * .30 + Math.max(0, -swFore) * .16, .26, fFixR);
+    _setR(B.uArmR, fwdFixR - .16 - swArm * .58, .04, tuckUR + .06);
+    _setR(B.fArmR, -1.02 - Math.max(0, swFore) * .30 + Math.max(0, -swFore) * .16, .07, fFixR);
     _setR(B.handR, .14 - swWrist * .16, .10, -.06);
     _setR(B.shL, .08 + swArm * .16 + heave, swArm * .24, -.06);
-    _setR(B.uArmL, fwdFixL - .16 + swArm * .58, -.12, tuckUL - .06);
-    _setR(B.fArmL, -1.02 - Math.max(0, -swFore) * .30 + Math.max(0, swFore) * .16, -.26, fFixL);
+    _setR(B.uArmL, fwdFixL - .16 + swArm * .58, -.04, tuckUL - .06);
+    _setR(B.fArmL, -1.02 - Math.max(0, -swFore) * .30 + Math.max(0, swFore) * .16, -.07, fFixL);
     _setR(B.handL, .14 + swWrist * .16, -.10, .06);
     flexR = .44 + Math.abs(swArm) * .48;
     flexL = .44 + Math.abs(swArm) * .48;
   } else if (st.mode === 'sapper') {
     // Gnoll Sapper: heavy Stone Maul drags the right shoulder down & swings with weighty pendulum lag!
     _setR(B.shR, .10 - swArm * .10 + heave * 1.4, swArm * .14, .14 + heave);
-    _setR(B.uArmR, fwdFixR - .16 - swArm * .30 - lunge * .95, .10, tuckUR + .04 - lunge * .16);
-    _setR(B.fArmR, -.46 - Math.max(0, swFore) * .16 + Math.max(0, -swFore) * .14 - lunge * .22, .22, fFixR);
+    _setR(B.uArmR, fwdFixR - .16 - swArm * .30 - lunge * .95, .03, tuckUR + .04 - lunge * .16);
+    _setR(B.fArmR, -.46 - Math.max(0, swFore) * .16 + Math.max(0, -swFore) * .14 - lunge * .22, .06, fFixR);
     _setR(B.handR, .10 - swWrist * .22, .06, -.08);
     // Left arm carries Ember Torch steady & cushioned against torso bounce!
     _setR(B.shL, -.06 + heave * .6, -.08, -.04);
-    _setR(B.uArmL, fwdFixL - .46 + swArm * .16 - heave * 1.1 - lunge * .32, -.16, tuckUL + .04);
-    _setR(B.fArmL, -.86 - swFore * .10 + heave * 1.2, -.24, fFixL);
+    _setR(B.uArmL, fwdFixL - .46 + swArm * .16 - heave * 1.1 - lunge * .32, -.05, tuckUL + .04);
+    _setR(B.fArmL, -.86 - swFore * .10 + heave * 1.2, -.06, fFixL);
     _setR(B.handL, .24 + swWrist * .08, -.06, .04);
     flexR = .58 + Math.abs(swArm) * .55 + lunge * .85;
     flexL = .28 + Math.abs(swArm) * .28;
   } else if (st.mode === 'torch') {
     // Gnoll Torchbearer: right arm cushions Ember Torch forward & high with fluid bounce; left arm swings cleaver!
     _setR(B.shR, -.12 + heave * .8, .08, .04);
-    _setR(B.uArmR, fwdFixR - 1.04 - swArm * .08 - heave * 1.1, .16, tuckUR + .02);
-    _setR(B.fArmR, -.60 + swFore * .08 + heave * 1.0, .18, fFixR);
+    _setR(B.uArmR, fwdFixR - .58 - swArm * .08 - heave * 1.1, -.10, tuckUR - .12);
+    _setR(B.fArmR, -.98 + swFore * .08 + heave * 1.0, -.10, fFixR);
     _setR(B.handR, .36 - swWrist * .08, .06, -.05);
     _setR(B.shL, -.04 + swArm * .12 + heave, swArm * .18, -.04);
-    _setR(B.uArmL, fwdFixL - .20 + swArm * .40, -.12, tuckUL - .04);
-    _setR(B.fArmL, -.66 - Math.max(0, -swFore) * .26, -.24, fFixL);
+    _setR(B.uArmL, fwdFixL - .20 + swArm * .40, -.04, tuckUL - .04);
+    _setR(B.fArmL, -.52 - Math.max(0, -swFore) * .30, -.06, fFixL);
     _setR(B.handL, -.06 + swWrist * .14, -.06, .05);
     flexR = .46 + Math.abs(swArm) * .22;
     flexL = .28 + Math.max(0, -swArm) * .45;
@@ -105365,12 +105692,12 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
     // Gnoll Warcaller: left arm bears the heavy Pack Standard upright with subtle weighty sway; right arm swings cleaver!
     const shake = cast > 0 ? Math.sin(vt * 22) * .10 * cast : 0;
     _setR(B.shL, -.08 + heave * .9 - cast * .10, -.08, -.05);
-    _setR(B.uArmL, fwdFixL - .72 + swArm * .08 - heave * .9 - cast * .55, -.18 - cast * .12, tuckUL + .04 + shake);
-    _setR(B.fArmL, -.72 - swFore * .08 + heave * .9 - cast * .14, -.20, fFixL);
+    _setR(B.uArmL, fwdFixL - .72 + swArm * .08 - heave * .9 - cast * .55, -.05 - cast * .12, tuckUL + .04 + shake);
+    _setR(B.fArmL, -.72 - swFore * .08 + heave * .9 - cast * .14, -.05, fFixL);
     _setR(B.handL, .34 + swWrist * .09 + cast * .22, -.04, .04);
     _setR(B.shR, -.04 - swArm * .12 + heave, swArm * .18, .04);
-    _setR(B.uArmR, fwdFixR - .24 - swArm * .38 - cast * .95, .16 + cast * .16, tuckUR + .04 - cast * .12);
-    _setR(B.fArmR, -.62 - Math.max(0, swFore) * .22 - cast * .22, .24, fFixR);
+    _setR(B.uArmR, fwdFixR - .24 - swArm * .38 - cast * .95, .05 + cast * .16, tuckUR + .04 - cast * .12);
+    _setR(B.fArmR, -.50 - Math.max(0, swFore) * .26 - cast * .22, .06, fFixR);
     _setR(B.handR, -.08 - swWrist * .14, .06, -.06);
     flexL = .44 + cast * .80;
     flexR = .34 + Math.abs(swArm) * .48 + cast * .75;
@@ -105379,24 +105706,24 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
     const isNecro = st.mode === 'necro';
     const plant = Math.max(0, Math.cos(ph - .15)) * move;
     _setR(B.shR, -.04 + heave * .8 - cast * .10, .06 + swArm * .08, .04);
-    _setR(B.uArmR, fwdFixR - .38 - swArm * .22 - cast * (isNecro ? .78 : .92), .18 + cast * .20, tuckUR + .02);
-    _setR(B.fArmR, -.62 + plant * .16 - swFore * .10 - cast * .18, .22, fFixR);
+    _setR(B.uArmR, fwdFixR - .38 - swArm * .22 - cast * (isNecro ? .78 : .92), .05 + cast * .20, tuckUR + .02);
+    _setR(B.fArmR, -.62 + plant * .16 - swFore * .10 - cast * .18, .06, fFixR);
     _setR(B.handR, .26 - plant * .12 + cast * (isNecro ? .42 : .30), .06, -.04);
     _setR(B.shL, -.04 + heave * .7 - cast * .10, -.08 + swArm * .08, -.04);
-    _setR(B.uArmL, fwdFixL - .26 + swArm * .20 - cast * .96, -.20 - cast * .22, tuckUL - .02);
-    _setR(B.fArmL, -.80 - swFore * .14 - cast * .20, -.32 + cast * .12, fFixL);
+    _setR(B.uArmL, fwdFixL - .26 + swArm * .20 - cast * .96, -.06 - cast * .22, tuckUL - .02);
+    _setR(B.fArmL, -.60 - swFore * .16 - cast * .20, -.08 + cast * .12, fFixL);
     _setR(B.handL, -.04 + swWrist * .10 - cast * .24, -.08, .06);
     flexR = .18 + cast * .70;
     flexL = .14 + cast * .65;
   } else {
     // Undead Ghoul / Risen Dead: lurching asymmetric shamble with hanging forearms lagging behind each step!
     _setR(B.shR, .08 - swArm * .12 + heave * 1.2, swArm * .16, .06);
-    _setR(B.uArmR, fwdFixR - .80 - swArm * .28, .18, tuckUR + .02);
-    _setR(B.fArmR, -.52 + swFore * .20, .20, fFixR);
+    _setR(B.uArmR, fwdFixR - .80 - swArm * .28, .05, tuckUR + .02);
+    _setR(B.fArmR, -.52 + swFore * .20, .05, fFixR);
     _setR(B.handR, .14 - swWrist * .18, 0, 0);
     _setR(B.shL, .06 + swArm * .12 + heave * 1.2, swArm * .16, -.06);
-    _setR(B.uArmL, fwdFixL - .74 + swArm * .30, -.18, tuckUL - .02);
-    _setR(B.fArmL, -.56 - swFore * .20, -.20, fFixL);
+    _setR(B.uArmL, fwdFixL - .74 + swArm * .30, -.05, tuckUL - .02);
+    _setR(B.fArmL, -.56 - swFore * .20, -.05, fFixL);
     _setR(B.handL, .14 + swWrist * .18, 0, 0);
     flexR = .22; flexL = .22;
   }
@@ -105515,9 +105842,65 @@ function poseGnollLive(mesh, type, ph, dt, opts) {
   _gFKOne(mesh, B.pelvis);
   for (let k = 0; k < 2; k++) {
     const L = Gt.legs[k], drag = k && st.mode === 'shamble' ? .55 : 1;      // (the dead drag one foot)
-    _gnEvalToe(k ? uR : uL, Gt.duty, Gt.S, Gt.lift * drag, Gt.pawK);
-    _gnPlanted = _gnS[1] === 0;
-    _gnLegIK(mesh, L, L.tx, L.gy + _gnS[1] * move, L.tz + (L.zc - L.tz + _gnS[0]) * move, _gnS[3] * move);
+    const u = k ? uR : uL, fs = opts.feet;
+    if (!fs || !opts.base) {
+      // no creep on the ground (a portrait, the stride's measuring): the toe where its place in the cycle puts it
+      _gnEvalToe(u, duty, P.S, P.lift * drag, P.pawK);
+      _gnPlanted = _gnS[1] === 0;
+      _gnLegIK(mesh, L, L.tx, L.gy + _gnS[1] * moveIn, L.tz + (_gnMid(mesh, L, Gt, P, null, null) - L.tz + _gnS[0]) * moveIn, _gnS[3] * moveIn);
+      continue;
+    }
+    const M = opts.base, F = _gnFrame(M), down = u < duty, w = down ? -1 : (u - duty) / (1 - duty);
+    let gx, gz, h = 0;
+    const hS = P.S * .5, sx = fs.dx * hS, sz = fs.dz * hS;      // half the stride, laid the way the body is going
+    const zc = _gnMid(mesh, L, Gt, P, M, F);
+    if (!fs.on) {      // first seen: put where the cycle has it
+      fs.pl[k] = down ? 1 : 0; fs.rev[k] = 0; fs.em[k] = 0;
+      if (down) { const q = 1 - 2 * u / duty; gx = L.tx + sx * q; gz = zc + sz * q; fs.wx[k] = F.tx + (gx * F.rx + gz * F.fx) * F.sc; fs.wz[k] = F.tz + (gx * F.rz + gz * F.fz) * F.sc; }
+      else { fs.ax[k] = L.tx - sx; fs.az[k] = zc - sz; }
+    } else if (fs.em[k] > 0) {
+      // a quick step to get back under the body (below): from where it was to where the cycle has the foot now
+      if (!down) { fs.em[k] = 0; fs.rev[k] = 0; }      // (its swing has come round meanwhile: that carries on from here)
+      else {
+        const e = fs.em[k] = Math.min(1, fs.em[k] + dt / .15), q = _gnsm01(e), q1 = 1 - 2 * u / duty, z1 = zc + sz * q1, b = Math.sin(Math.PI * e);
+        gx = fs.ax[k] + (L.tx + sx * q1 - fs.ax[k]) * q; gz = fs.az[k] + (z1 - fs.az[k]) * q; h = P.lift * .55 * b * b;
+        if (e >= 1) { fs.em[k] = 0; fs.pl[k] = 1; fs.wx[k] = F.tx + (gx * F.rx + gz * F.fx) * F.sc; fs.wz[k] = F.tz + (gx * F.rz + gz * F.fz) * F.sc; h = 0; }
+      }
+    } else if (down && !fs.pl[k]) {      // lands: where its swing ended
+      const end = fs.pw[k] > .5;
+      gx = end ? (fs.rev[k] ? fs.bx[k] : L.tx + sx) : fs.ax[k]; gz = end ? (fs.rev[k] ? fs.bz[k] : zc + sz) : fs.az[k];
+      fs.wx[k] = F.tx + (gx * F.rx + gz * F.fx) * F.sc; fs.wz[k] = F.tz + (gx * F.rz + gz * F.fz) * F.sc;
+      fs.pl[k] = 1;
+    }
+    if (fs.pl[k]) {
+      // its spot of ground, seen from the body now
+      const dx = fs.wx[k] - F.tx, dz = fs.wz[k] - F.tz;
+      gx = (dx * F.rx + dz * F.rz) / F.sc; gz = (dx * F.fx + dz * F.fz) / F.sc;
+      // out of the leg's reach (a shove, a turn on the spot, a sudden change of pace): with the other foot down it is
+      // picked up and set under the body again in a quick step; otherwise it is dragged along at the edge
+      // (behind, no further than this pace's own stride ends: a foot left out behind a body that has gone on is what
+      //  reads as dragged legs. With the other foot in the air its swing is hurried home, gnollStepGait, so this one can go.)
+      const zr = Gt.S * .54 + .02, zb = Math.min(zr, hS + .05), xr = .13 + Math.abs(sx), cx = clamp(gx, L.tx - xr, L.tx + xr), cz = clamp(gz, zc - zb, zc + zr);
+      if (cx !== gx || cz !== gz) {
+        gx = cx; gz = cz;
+        if (down && dt > 0 && fs.pl[1 - k] && !(fs.em[1 - k] > 0)) { fs.pl[k] = 0; fs.em[k] = 1e-4; fs.ax[k] = gx; fs.az[k] = gz; }
+        else { fs.hurry = 1; fs.wx[k] = F.tx + (gx * F.rx + gz * F.fx) * F.sc; fs.wz[k] = F.tz + (gx * F.rz + gz * F.fz) * F.sc; }
+      }
+      if (!down && fs.pl[k]) {      // leaves: from here (or, the cycle run backwards, to here)
+        fs.pl[k] = 0;
+        if (w < .5) { fs.rev[k] = 0; fs.ax[k] = gx; fs.az[k] = gz; } else { fs.rev[k] = 1; fs.bx[k] = gx; fs.bz[k] = gz; }
+      }
+    }
+    if (!fs.pl[k] && !(fs.em[k] > 0)) {
+      const rev = fs.rev[k], x0 = rev ? L.tx - sx : fs.ax[k], z0 = rev ? zc - sz : fs.az[k], x1 = rev ? fs.bx[k] : L.tx + sx, z1 = rev ? fs.bz[k] : zc + sz;
+      _gnSwing(w, z0, z1, -P.S * (1 - duty) / duty * .6 * P.go, P.lift * drag * (.6 + .4 * P.go));
+      gx = x0 + (x1 - x0) * _gnsm01(w); gz = _gnS[0]; h = _gnS[1];
+    }
+    fs.pw[k] = w;
+    _gnPlanted = false;
+    _gnGroundToModel(M, F, gx, L.gy + h, gz);
+    _gnLegIK2(mesh, L, _gnT[0], _gnT[1], _gnT[2], _gnFootPitch(u, duty, P.pawK) * (fs.pl[k] ? P.go : 1));
+    if (k) fs.on = 1;
   }
 
   // 5. Real-time muscle & soft-tissue physics (footstrike impulses timed to real weight-catch u=0.04 & 0.54!)
@@ -106280,7 +106663,7 @@ function _stepWeaponRigid(dw, h) {
 function _poseWindup(k, u) {
   const B = GNOLL_B, s = k.side;
   const ag = k.mesh.armGeom || { outL: .62, outR: .62 };
-  const tuckUL = -Math.max(.14, ag.outL - .20), tuckUR = Math.max(.14, ag.outR - .20);
+  const tuckUL = -clamp(ag.outL - .38, -.2, 1), tuckUR = clamp(ag.outR - .38, -.2, 1);
   clearGnollPose();
   if (k.mode === 'heavy_stagger') {
     const p1 = clamp(u * 1.35, 0, 1);
@@ -106334,7 +106717,7 @@ function _gnEnsureState(c) {
     st = {
       phys: newGnollPhys(), lastVt: typeof vt !== 'undefined' ? vt : 0,
       tips: {}, weapMats: [], arrows: [], hitRx: null, bleedT: 0, bleedTick: 0,
-      lx: c.x, lz: c.y, ph: c.anim || 0, spd: c.def ? c.def.spd : 1,
+      lx: 0, lz: 0, lyaw: null, seen: 0, ph: c.anim || 0, spd: 1.6, pv: (GNOLL_STYLE[c.type] || GNOLL_STYLE.gnoll).v0 || 1, feet: newGnollFeet(),
       lastRot: Array.from({ length: GNOLL_NB }, () => [0, 0, 0]),
     };
     _GNOLL_STATE.set(c, st);
@@ -106719,6 +107102,59 @@ function drawGnollWeapons(mesh, type, baseMat, o, skipSet, tipsOut, seed, matsOu
   }
 }
 
+/* One living gnoll's gait moved on a frame: its phase counted on the ground its body has really covered (read from its
+   own matrix, so a knock-back or a slide counts and a slow or a haste needs no telling), over the length of the cycle AT
+   THE PACE IT IS GOING (_gnPace). Returns the phase. st: its kept state (ph, pv: its pace in the model's units a second,
+   spd: the same in the world's, feet). held: 1 lifted off the ground (the feet start over when it is set down), 2 frozen
+   (it stands as it was caught, a foot in the air if one was). */
+function gnollStepGait(st, mesh, type, baseMat, dt, yaw, held) {
+  const style = GNOLL_STYLE[type] || GNOLL_STYLE.gnoll, Gt = _gnGait(mesh, type, style), F = _gnFrame(baseMat), fs = st.feet;
+  const dx = F.tx - st.lx, dz = F.tz - st.lz, dw = Math.hypot(dx, dz) / F.sc;
+  let dyaw = st.lyaw == null ? 0 : yaw - st.lyaw; dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
+  st.lx = F.tx; st.lz = F.tz; st.lyaw = yaw;
+  if (st.seen !== 1 || dw > .9 || held === 1) {      // new, or moved in one piece (a teleport, a grip's lift): the feet start over
+    st.seen = 1; fs.on = held === 1 ? -1 : 0;
+    if (held === 1) st.pv += (0 - st.pv) * Math.min(1, dt * 8);
+    return st.ph;
+  }
+  if (fs.on < 0) fs.on = 0;
+  if (dt <= .0005) return st.ph;
+  // the ground covered (backwards plays the stride backwards), and a little for a turn on the spot
+  const fwd = (dx * F.fx + dz * F.fz) / F.sc, side = (dx * F.rx + dz * F.rz) / F.sc, back = fwd < -dw * .5;
+  const adv = (back ? -dw : dw) + Math.abs(dyaw) * .09;
+  // the way it is going, in its own frame: straight ahead but for the moment after a corner, when its facing has yet to come
+  // round (the view eases it) and the feet must step the way the body is really moving
+  if (dw > 1e-5) { const k = Math.min(1, dt * 14), q = back ? -1 : 1; fs.dx += (q * side / dw - fs.dx) * k; fs.dz += (q * fwd / dw - fs.dz) * k; }
+  // (the game played at 2x or 3x runs its sim that many times a frame: the same walk seen twice as fast, not a body
+  //  covering twice the ground a second, which would have every gnoll break into a run when the speed button is pressed)
+  const gs = typeof G !== 'undefined' && G && G.state !== 'demo' && G.speed > 1 ? G.speed : 1;
+  st.pv += (Math.abs(adv) / dt / gs - st.pv) * Math.min(1, dt * 8);
+  st.spd = st.pv * gs * F.sc;
+  const P = _gnPace(Gt, style, st.pv);
+  let dph = adv / P.C * TAU;
+  // the phase kept to the feet: a planted foot further behind than its place in the stride has it (the pace has dropped
+  // and the stride with it, the body was shoved on, a long frame) brings the cycle on until it is due to leave, so it
+  // steps instead of trailing
+  if (fs.on === 1 && st.pv > .12 && held !== 2) {
+    let lead = 0;
+    for (let k = 0; k < 2; k++) {
+      if (!fs.pl[k] || fs.em[k] > 0) continue;
+      const L = Gt.legs[k], ox = fs.wx[k] - F.tx, oz = fs.wz[k] - F.tz, gx = (ox * F.rx + oz * F.rz) / F.sc, gz = (ox * F.fx + oz * F.fz) / F.sc;
+      const along = (gx - L.tx) * fs.dx + (gz - _gnMid(mesh, L, Gt, P, baseMat, F)) * fs.dz;
+      let u = ((st.ph + dph) / TAU + (k ? Gt.offR : 0)) % 1; if (u < 0) u += 1;
+      if (u >= P.duty) continue;
+      const lag = P.S * (.5 - u / P.duty) - along - .08 * P.S;
+      if (lag > lead) lead = lag;
+    }
+    if (lead > 0 && !back) dph += Math.min(.6, lead / P.S * P.duty * TAU);
+  }
+  if (fs.hurry) { fs.hurry = 0; if (!back) dph = Math.max(dph, dt * TAU * (1 - P.duty) / .12); }
+  // come to rest with a foot in the air: it is set down
+  if (st.pv < .12 && held !== 2 && fs.on === 1 && !(fs.pl[0] && fs.pl[1])) dph = Math.max(dph, dt * TAU * (1 - P.duty) / .30);
+  st.ph += dph;
+  return st.ph;
+}
+
 function drawGnollLive(defaultType, baseMat, phIn, o) {
   const c = o && o.c;
   const type = (c && c.type) || defaultType;
@@ -106760,23 +107196,9 @@ function drawGnollLive(defaultType, baseMat, phIn, o) {
       }
     }
 
-    // STRIDE-LOCKED GAIT: advance phase strictly by real distance moved / physical stride length!
-    const dist = Math.hypot(c.x - st.lx, c.y - st.lz);
-    st.lx = c.x; st.lz = c.y;
-    const sc = typeof cscale === 'function' ? cscale(type) * (c.elite ? ELITE_SC : 1) * (c.grow || 1) : 1.5;
-    // (a cycle's length is what the planted feet sweep, measured from the kind's own legs: _gnGait. Before, a set length
-    //  a kind, strideC, that the legs' swing did not match)
-    const strideWorld = _gnCycle(_gnGait(mesh, type, style)) * sc;
-    if (dist < 1.5) {
-      st.ph += (dist / Math.max(.08, strideWorld)) * TAU;
-      if (dt > .001) {
-        const instV = dist / dt;
-        st.spd += (instV - st.spd) * Math.min(1, dt * 10);
-      }
-    }
-    ph = st.ph;
-    realSpd = st.spd;
     const frozen = (c.stunT > 0 && c.frostT > 0) || !!(c.ccCoffin && c.ccCoffin.until > G.time && G.time >= (c.ccCoffin.visAt || 0));
+    ph = gnollStepGait(st, mesh, type, baseMat, dt, yaw, c.liftT > G.time ? 1 : frozen ? 2 : 0);
+    realSpd = st.spd;
     const rooted = c.rootT > G.time;
     const baseSpd = Math.max(.4, c.def ? c.def.spd : 1);
     // (the stride keeps its full length down to a fifth of the kind's pace: shortened under a slow, as it was from 65%, the
@@ -106800,6 +107222,7 @@ function drawGnollLive(defaultType, baseMat, phIn, o) {
     lunge: c ? (c.lunge || 0) : 0,
     hit: c ? (c.hit || 0) : 0,
     hitRx: st ? st.hitRx : null,
+    pace: st ? st.pv : null, feet: st && st.feet.on >= 0 ? st.feet : null, base: baseMat,
     relHit,
     dizzy: dizzy ? 1 : 0,
     enraged: c && (c.rageT > 0 || c.enraged) ? 1 : 0,
@@ -116442,7 +116865,7 @@ function bindKeys() {
     }
     if (G.state !== 'play' || e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    if (!G.paused && PAN_K[k] && CAM.zoom.z > 1.01 && !(e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) && (k.startsWith('Arrow') || (typeof TR !== 'undefined' && TR.on) || !(G.sel && (G.sel.kind === 'tower' || G.sel.kind === 'box')))) {
+    if (!G.paused && PAN_K[k] && CAM.zoom.z > 1.01 && !(e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) && (k.startsWith('Arrow') || !(G.sel && (G.sel.kind === 'tower' || G.sel.kind === 'box')))) {
       e.preventDefault(); panHeld.add(k); if (!panRaf) { panLast = 0; panRaf = requestAnimationFrame(panStep); } return;
     }
     if (k === 'Escape') { if (G.paused) resumeGame(); else if (G.cast) { G.cast = null; toast('Spell cancelled.'); markDirty(); } else if (G.sel && G.sel.page) { G.sel.page = G.sel.page.startsWith('lore:') ? 'lore' : null; sfx('click'); markDirty(); } else if (G.buildType || G.sel) deselect(); else if (TW && TW.menu) twMenu(false); else if (TW && TW.view === 'E') twView('P'); else pauseMenu(); return; }
@@ -124718,6 +125141,10 @@ function auCtl(t, live, M) {
   const now = G.time, A = UNIT_MDL[M.S.mdl].anim.clips;
   if (t._auCast && t._auCastAt != null) {
     const u = now - t._auCastAt;
+    if (t._auRunLoop && t._auCast === 'due' && A.due) {
+      const spd = t._auRunSpd || 1.55;
+      return { f: auClip(M, 'due', (Math.max(0, u) * 30 * spd) % A.due[1]), rate: AU.RATE.move };
+    }
     if (aukOn(M)) { const f = u >= 0 ? aukF(t._auCast, u) : null; if (f != null) return { f, k: 1, rate: AU.RATE.move }; }
     else if (u >= 0 && u < auLen(M, t._auCast)) return { f: auClip(M, t._auCast, u * 30), rate: AU.RATE.move };
   }
@@ -124756,12 +125183,19 @@ function auDraw(t, u, tr, K, B, x, z, ang, yaw, wob, sx, sy, sz, opts, L, full) 
   const icon = typeof inIcon !== 'undefined' && inIcon, live = typeof G !== 'undefined' && G && G.time != null && !icon;
   const base = L && L.base && L.base.count ? L.base : null;
   if (base) { M4.trs(_auA, t.x, 0, t.y, ang + wob, 0, 0, sx, sy, sz); item(base, _auA, opts); }
+  if (live && t._auPos) { x = t._auPos.x; z = t._auPos.z; if (t._auPos.ang != null) ang = t._auPos.ang; }
   const refH = Math.max(.3, full.max[1] - (base ? base.max[1] * .4 : 0)), s = refH / M.h * M.S.k * (1 + .025 * Math.max(0, tr - 2)), lift = base ? base.max[1] * (1 - M.S.sink) : 0;
   M4.trs(_auA, x, lift * sy, z, ang + wob, 0, 0, sx, sy, sz); M4.trs(_auB, 0, 0, 0, 0, 0, 0, s, s, s); M4.mul(_auC, _auA, _auB);
   const P = auCtl(t, live, M), o = auPose(M, t, P, live);
   const it = item(M.mesh, _auC, opts); it.sec = [0, 0]; it.bones = o.slice();
   FX_PM.root = FX_PM.torso = _auC;
-  if (live) { const mk = UNIT_MDL[M.S.mdl].marks, p = mk && mk.SwordTip ? umXf(o, mk.gunBone, mk.SwordTip) : [0, .8, .3]; t.tipW = M4.xf(_auC, p[0], p[1], p[2]); t.tipYaw = ang; t.tipAt = G.time; }
+  if (live) {
+    const mk = UNIT_MDL[M.S.mdl].marks, p = mk && mk.SwordTip ? umXf(o, mk.gunBone, mk.SwordTip) : [0, .8, .3];
+    t.tipW = M4.xf(_auC, p[0], p[1], p[2]); t.tipYaw = ang; t.tipAt = G.time;
+    const shB = M.R.bix.Shield != null ? M.R.bix.Shield : 27;
+    const sf = mk && mk.ShieldFace ? umXf(o, shB, mk.ShieldFace) : [.2, .75, .35];
+    t.shieldW = M4.xf(_auC, sf[0], sf[1], sf[2]);
+  }
   return true;
 }
 if (typeof umDraw === 'function') {
@@ -129544,7 +129978,7 @@ const SB2 = (() => {
   function load(data) {
     const R_ = MOBRIG.decode(data, 'sb2', ['body']), nb = R_.bones.length;
     if (nb > (typeof SKIN_MAX !== 'undefined' ? SKIN_MAX : 40)) throw new Error('sb2: too many bones');
-    const bi = {}; for (const nm of ['hips', 'head', 'sword', 'handL']) { if (R_.bix[nm] == null) throw new Error('sb2: no ' + nm); bi[nm] = R_.bix[nm]; }
+    const bi = {}; for (const nm of ['hips', 'head', 'sword', 'handL', 'handR']) { if (R_.bix[nm] == null) throw new Error('sb2: no ' + nm); bi[nm] = R_.bix[nm]; }
     const mk = data.marks; for (const nm of ['grip', 'tip', 'grd', 'palmL']) if (!mk || !mk[nm]) throw new Error('sb2: no mark ' + nm);
     const cl = {};
     for (const nm of NAMES) {
@@ -129585,7 +130019,8 @@ const SB2 = (() => {
     if (A && A.last && A.lastAt != null && now >= A.lastAt) {
       const u = now - A.lastAt, m = MV[A.last] || 'cast';
       const c0 = CL[m], s0 = START[m] || 0;
-      if (c0 && u < (c0.len - s0) / SPD[m]) return { c: m, s: s0 + u * SPD[m], rate: 40, mv: 'ab' + A.lastAt, cut: m !== 'cast' && u < .4 ? 1 : 0 };
+      const isCut = m === 'lunge' ? (u >= .09 && u <= .24) : (m !== 'cast' && u < .35);
+      if (c0 && u < (c0.len - s0) / SPD[m]) return { c: m, s: s0 + u * SPD[m], rate: 40, mv: 'ab' + A.lastAt, cut: isCut ? 1 : 0 };
     }
     // the strikes: how fast he really strikes (the time between his last two blows) quickens the cuts with him
     if (t.shots && t._sbShots !== t.shots) { if (t._sbAt != null && now - t._sbAt < 2) t._sbIv = now - t._sbAt; t._sbAt = now - (t.shotT || 0); t._sbShots = t.shots; }
@@ -129684,61 +130119,116 @@ const SB2 = (() => {
       follow(t._sbP, PT, k); pose = t._sbP;
     }
     toBones(pose, OUT);
+    // Thrown Riftblade: physically hide the sword from his hand from release (frame 6) until the blade returns!
+    const nowG = live ? G.time : 0;
+    const swordOut = !!(live && (t._sbThrowBack || 0) > nowG && nowG >= (t._sbThrowOut || 0));
+    if (swordOut && BI.sword != null) {
+      const o = BI.sword * 12;
+      for (let i = 0; i < 12; i++) OUT[o + i] = 0;
+    }
     const bonesCopy = OUT.slice();
-    // Rift Lunge spectral amethyst motion-blur: while moving off his podium, phase into a grounded translucent blur + 4 tight trailing ghost silhouettes!
-    let dashBlur = 0, dashBackX = 0, dashBackZ = 0;
-    if (live && t.chg) {
-      const u = (G.time - t.chg.at) / Math.max(.05, t.chg.T || .3);
-      if (u > 0 && u < .36) {
-        dashBlur = Math.sin((u / .36) * Math.PI);
-        dashBackX = t.x - x; dashBackZ = t.y - z;
-      } else if (u > .52 && u < 1) {
-        dashBlur = Math.sin(((u - .52) / .48) * Math.PI);
-        dashBackX = t.chg.x - x; dashBackZ = t.chg.z - z;
+    // Rift Lunge trailing spectral version of himself: 5 crisp posed spectral clones of his actual 3D body streaming
+    // strictly along his lunge path (never past his podium!), dissolving smoothly tail-to-head as he strikes and returns.
+    let lungePhase = 0;
+    if (live) {
+      const tr = t._sbTrail || (t._sbTrail = []);
+      if (t.chg) {
+        const dur = Math.max(.05, t.chg.T || .42);
+        const u = (nowG - t.chg.at) / dur;
+        if (u > 0 && u < 1) {
+          if (t._sbChgAt !== t.chg.at) { t._sbChgAt = t.chg.at; tr.length = 0; t._sbLungeEnd = null; }
+          const outPhase = u < .54;
+          lungePhase = u < .38 ? Math.sin((u / .38) * Math.PI) : (u > .54 ? Math.sin(((u - .54) / .46) * Math.PI) : .35);
+          // Record real posed bone frames along the outbound dash
+          if (u < .48 && (!tr.length || nowG - tr[tr.length - 1].at >= .015)) {
+            tr.push({ bones: bonesCopy, yaw: yaw + wob, at: nowG });
+            if (tr.length > 14) tr.shift();
+          }
+          if (outPhase) {
+            // Outbound lunge & strike hold: 5 staggered spectral copies strictly between his podium (t.x,t.y) and his lunging body (x,z)
+            const dx = t.x - x, dz = t.y - z, dLen = Math.hypot(dx, dz);
+            if (dLen > .12) {
+              // Tail dissolves progressively from back-to-front during the strike hold (u = 0.36..0.54)
+              const holdP = u > .36 ? (u - .36) / .20 : 0;
+              const nG = Math.min(5, Math.max(3, Math.round(dLen * 3.0)));
+              const gm = new Float32Array(16), ga = new Float32Array(16), gb = new Float32Array(16);
+              for (let k = 1; k <= nG; k++) {
+                const frac = (k / nG) * .92;
+                if (frac * dLen < .14) continue;
+                // Further-back clones (larger k/nG) fade out slightly sooner during the hold so the trail visibly catches up!
+                const tailFade = Math.max(0, 1 - holdP * (.45 + .85 * (k / nG)));
+                if (tailFade <= .05) continue;
+                const gx = x + dx * frac, gz = z + dz * frac;
+                const hi = tr.length ? Math.max(0, Math.min(tr.length - 1, Math.round((1 - k / nG) * (tr.length - 1)))) : -1;
+                const gBones = hi >= 0 ? tr[hi].bones : bonesCopy;
+                const gYaw = hi >= 0 ? tr[hi].yaw : (yaw + wob);
+                M4.trs(ga, gx, lift, gz, gYaw, 0, 0, sx, sy, sz);
+                M4.trs(gb, 0, 0, 0, 0, 0, 0, s, s, s);
+                M4.mul(gm, ga, gb);
+                const baseA = .64 - (k - 1) * (.50 / Math.max(1, nG - 1));
+                const git = item(MESH_, gm, {
+                  alpha: Math.max(.08, baseA * tailFade),
+                  tint: [.66, .32, 1.55, .28],
+                  shadow: false,
+                });
+                git.sec = [0, 0]; git.bones = gBones;
+              }
+            }
+          } else {
+            // Return glide: 3 crisp fading spectral copies trailing behind him from the target back toward his podium
+            const dx = t.chg.x - x, dz = t.chg.z - z, dLen = Math.hypot(dx, dz);
+            const retFade = Math.max(0, Math.min(1, (1 - u) / .38));
+            if (dLen > .12 && retFade > .05) {
+              const nG = 3;
+              const gm = new Float32Array(16), ga = new Float32Array(16), gb = new Float32Array(16);
+              for (let k = 1; k <= nG; k++) {
+                const frac = (k / nG) * .78;
+                if (frac * dLen < .14) continue;
+                const gx = x + dx * frac, gz = z + dz * frac;
+                M4.trs(ga, gx, lift, gz, yaw + wob, 0, 0, sx, sy, sz);
+                M4.trs(gb, 0, 0, 0, 0, 0, 0, s, s, s);
+                M4.mul(gm, ga, gb);
+                const baseA = (.40 - (k - 1) * .12) * retFade;
+                const git = item(MESH_, gm, {
+                  alpha: Math.max(.06, baseA),
+                  tint: [.66, .32, 1.55, .26],
+                  shadow: false,
+                });
+                git.sec = [0, 0]; git.bones = bonesCopy;
+              }
+            }
+          }
+        }
+      } else if (tr.length) {
+        tr.length = 0;
       }
     }
-    if (dashBlur > .06) {
-      const mOpts = Object.assign({}, opts || {}, {
-        alpha: Math.max(.36, 1 - .58 * dashBlur),
-        tint: [.80, .58, 1.38, .42 * dashBlur],
-        shadow: dashBlur < .25,
-      });
-      const it = item(MESH_, _c, mOpts); it.sec = [0, 0]; it.bones = bonesCopy;
-      const dLen = Math.hypot(dashBackX, dashBackZ);
-      if (dLen > .06) {
-        const gm = new Float32Array(16), ga = new Float32Array(16);
-        for (let k = 1; k <= 4; k++) {
-          const f = (k / 4) * .58;
-          M4.trs(ga, x + dashBackX * f, lift, z + dashBackZ * f, yaw + wob, 0, 0, sx, sy, sz);
-          M4.mul(gm, ga, _b);
-          const git = item(MESH_, gm, {
-            alpha: Math.max(.04, (.38 - k * .075) * dashBlur),
-            tint: [.68, .30, 1.38, .62],
-            shadow: false,
-          });
-          git.sec = [0, 0]; git.bones = bonesCopy;
-        }
-      }
+    if (lungePhase > .08) {
+      const it = item(MESH_, _c, Object.assign({}, opts || {}, {
+        tint: [.92, .84, 1.16, .10 * lungePhase],
+      }));
+      it.sec = [0, 0]; it.bones = bonesCopy;
     } else {
       const it = item(MESH_, _c, opts); it.sec = [0, 0]; it.bones = bonesCopy;
     }
     if (typeof FX_PM !== 'undefined') FX_PM.root = FX_PM.torso = _c;
     S.scale = s; S.lift = lift; S.headY = HEADY * s + lift;
     const w = m => { const q = at(OUT, BI.sword, m); return M4.xf(_c, q[0], q[1], q[2]); };
-    const g = w(MK.grd), p = w(MK.tip);
+    const g = swordOut ? null : w(MK.grd), p = swordOut ? null : w(MK.tip);
     const liveWgpu = live && typeof CONCLAVE_WGPU !== 'undefined' && CONCLAVE_WGPU && CONCLAVE_WGPU.enabled();
     if (live) {
-      t.tipW = p; t.tipYaw = yaw; t.tipAt = G.time; t._sbDrawn = G.time; t._sbClip = P.c;
-      t._sbMid = [(g[0] + p[0]) / 2, (g[1] + p[1]) / 2, (g[2] + p[2]) / 2];
       const hq = at(OUT, BI.handL, MK.palmL); t._sbPalmL = M4.xf(_c, hq[0], hq[1], hq[2]);
-      t._sbGrip = w(MK.grip); (t._sbMat || (t._sbMat = new Float32Array(16))).set(_c);
+      const rq = at(OUT, BI.handR, MK.grip); t._sbGrip = M4.xf(_c, rq[0], rq[1], rq[2]);
+      t.tipW = p || t._sbGrip; t.tipYaw = yaw; t.tipAt = G.time; t._sbDrawn = G.time; t._sbClip = P.c;
+      t._sbMid = g && p ? [(g[0] + p[0]) / 2, (g[1] + p[1]) / 2, (g[2] + p[2]) / 2] : t._sbGrip;
+      (t._sbMat || (t._sbMat = new Float32Array(16))).set(_c);
       if (liveWgpu) {
-        CONCLAVE_WGPU.registerSpellblade(t, { t, guardW: g, tipW: p, yaw, clip: P.c, cut: P.cut ? 1 : 0, scale: s, homeW: [t.x, 0, t.y], posW: [x, lift, z], chg: t.chg || null });
+        CONCLAVE_WGPU.registerSpellblade(t, { t, guardW: g, tipW: p, gripW: t._sbGrip, swordOut: swordOut ? 1 : 0, yaw, clip: P.c, cut: P.cut ? 1 : 0, scale: s, homeW: [t.x, 0, t.y], posW: [x, lift, z], chg: t.chg || null });
       }
     }
     const wgpuActive = liveWgpu && CONCLAVE_WGPU.active();
-    // the blade's soft purple halo along it (classic fallback when WebGPU 3D VFX is off; WebGPU renders volumetric crystal blade aura & swept crescents when active!)
-    if (live && !wgpuActive && typeof QADD !== 'undefined' && typeof RD !== 'undefined' && RD) {
+    // the blade's soft purple halo along it (classic fallback when WebGPU 3D VFX is off; suppressed when sword is thrown!)
+    if (live && !wgpuActive && !swordOut && g && p && typeof QADD !== 'undefined' && typeof RD !== 'undefined' && RD) {
       const now = G.time, kk = t._sbGl = (t._sbGl || 0) + ((P.cut ? 1 : 0) - (t._sbGl || 0)) * .25;
       const gp = S.gp ? 0 : .32,   // (the Amethyst Spellblade, 19 Nov 2026: its colour and light are in its own texture, so only a faint violet halo is left on the map, and none in the Gear sheet)
       _was = 1, a = (.8 + .12 * Math.sin(now * 2.3 + (t.anim || 0)) + .2 * kk) * gp,   // (gp: the Gear sheet, close up on black: the glow kept low so the crystal itself shows, not a white bar)
@@ -129762,7 +130252,7 @@ const SB2 = (() => {
 
       } catch (e) {}
     }
-    if (live && !wgpuActive) { try { arc(t, g, p, P, s); } catch (e) { S.err = S.err || ('arc: ' + e.message); } }
+    if (live && !wgpuActive && !swordOut && g && p) { try { arc(t, g, p, P, s); } catch (e) { S.err = S.err || ('arc: ' + e.message); } }
     return true;
   }
   // his size and crown by the shared rule (unitmodels_size.js: towerTop over his head; the slate fitted to a unit's base)
@@ -129822,6 +130312,27 @@ const SB2 = (() => {
   }
   if (MESH_ && typeof gpDraw === 'function') { const _gp = gpDraw; gpDraw = function () { S.gp = 1; try { return _gp.apply(this, arguments); } finally { S.gp = 0; } }; }
   if (MESH_ && typeof ccHand === 'function') { const _hand = ccHand; ccHand = function (t) { if (t && t.def && t.def.unit === U && mine(t) && t._sbMid) return t._sbMid.slice(); return _hand.apply(this, arguments); }; }
+  // Spellblade spell VFX: crisp in-air slashes, wisps & crystal shards with ZERO ground rune decals or shockwave rings!
+  const patchSbSfx = () => {
+    if (typeof SFX_V2 === 'undefined' || typeof vHit !== 'function' || typeof v2Spray !== 'function') return;
+    SFX_V2.cc_blinkstrike = vHit({ wind: 0, steps: 2, minorK: .7, s: .85, hit: 0,
+      fx: (C, x, z, h, ux, uz, k) => {
+        if (typeof v2Slash === 'function') v2Slash(C, x, z, h, ux, uz, (k ? .34 : .44) * C.S, { flip: k ? 1 : -1, col: vfxC('#8424ff'), hot: vfxC('#b878ff', 1.1) });
+        v2Spray(C, 'wisp', x, z, h, k ? 3 : 5, { ux, uz, sp: .95 });
+      } });
+    SFX_V2.cc_sigilcleave = vHit({ wind: 0, s: .88, hit: 0,
+      fx: (C, x, z, h, ux, uz) => {
+        if (typeof v2Slash === 'function') v2Slash(C, x, z, h, ux, uz, .68 * C.S, { flip: 1, col: vfxC('#8424ff'), hot: vfxC('#c288ff', 1.15) });
+        v2Spray(C, 'crys', x, z, h, 6, { ux, uz, sp: 1.15 });
+        v2Spray(C, 'wisp', x, z, h, 4, { ux, uz, sp: .9 });
+      } });
+    SFX_V2.cc_spectral = vHit({ wind: 0, s: .7, hit: 0,
+      fx: (C, x, z, h, ux, uz) => {
+        v2Spray(C, 'wisp', x, z, h, 4, { ux, uz, sp: .85 });
+      } });
+  };
+  patchSbSfx();
+  if (typeof SFX_V2_DEF !== 'undefined' && Array.isArray(SFX_V2_DEF)) SFX_V2_DEF.push(patchSbSfx);
   if (MESH_ && typeof window !== 'undefined' && typeof renderView === 'function') {
     let lab = false; try { lab = new URLSearchParams(location.search).get('lab') === '1'; } catch (e) {}
     if (lab) { const rv0 = renderView; renderView = function () { try { const L = window.MODELLAB; if (L && L.ready && document.getElementById('mlab') && (L.unit === U) !== !!document.getElementById('sb2Row')) labRow(); } catch (e) {} return rv0.apply(this, arguments); }; }
@@ -160391,9 +160902,9 @@ const SPELL_HELP = {
     cc_grandorb: { when: "Any foe within {reach+0.5} cells.", aim: "Itself while it gathers; then the orb is hurled at the thickest knot of foes in reach.", tips: ["Stand Magelings together: every Mageling within 2 cells feeds its missiles into the orb.", "Their strikes stop landing while the orb gathers: cast it as a crowd comes, not as one foe slips past.", "Cast it where the other Magelings' missiles fly, so the orb stores more."] },
 
     // Frostweavers (cc_rimeweaver)
-    cc_glacialglyph: { when: "Any foe within {reach} cells, air or ground.", aim: "The toughest foe in reach.", tips: ["A foe stunned in ice is where Frost Spear lands hardest: with Cold Eye or Frozen Lance it crits.", "Its slow holds a foe in the Pyroclasts' fire and the Golem Wardens' reach."] },
+    cc_glacialglyph: { when: "Any foe within {reach} cells, air or ground.", aim: "The toughest foe in reach.", tips: ["A foe stunned in ice is where Frost Orb lands hardest: with Cold Eye or Frozen Lance it crits.", "Its AoE chill holds packs in the Pyroclasts' fire and the Golem Wardens' reach."] },
     cc_rimelance: { when: "A foe within {reach} cells that is not already stunned in ice; a boss or elite first.", aim: "The toughest such foe: a boss or elite before the rest.", tips: ["Lock the boss, then let the whole Conclave crit it while it is stunned in ice.", "Bosses are held for less than half as long, so time it for their worst moment."] },
-    cc_hoarbloom: { when: "A foe within {reach} cells without a bloom, with other foes near it, or a boss or elite.", aim: "The toughest such foe.", tips: ["Bloom the toughest foe at the front of a crowd: when it falls, or the bloom runs out, the burst freezes the pack behind it.", "The burst stuns the pack round it in ice, ready for crits on the stunned."] },
+    cc_hoarbloom: { when: "Any foe within {reach} cells.", aim: "The toughest foe in reach; the piercing cryogenic beam hits and slows foes behind it too.", tips: ["Aim Shatterbloom down a crowded lane: the piercing Frost Beam continuously damages and slows every foe in line without shattering.", "Use Ice Coffin to lock a boss, then Frost Orb and Shatterbloom to control the pack behind it."] },
 
     // Chronomancers (cc_chronomancer)
     cc_dilation: { when: "Two or more foes, flyers too, within 1 cell of one foe in {reach} cells, or a boss or elite at the centre.", aim: "The densest spot: on the foe with the most others within 1 cell.", tips: ["Drop it on corners and switchbacks where foes slow down and bunch anyway.", "Lay it where the other schools already strike, so the slowed foes stay in their fire.", "Slowed foes stay longer in Pyre Sigil and under Grand Orrery's planets."] },
@@ -176616,1158 +177127,5 @@ if (typeof hud === 'function' && !hud._ft) {
   };
   hud._ft = 1;
 }
-
-/* ================= DUNGEON TRIALS (prototype v3, loadouts, 19 Dec 2026) =================
-   A test of another way to play: no maze and no waves. A set encounter stands on the field; you build the party's
-   loadout (each unit takes 3 spells from its pool of 5–6) and watch. Formation is automatic and there is no input
-   in the fight. Every spell carries its own trigger ("when a foe attacks an ally", "holds until the target is below
-   25%"), so the spells you pick decide what the party does. Foes attack whoever has the most threat on them.
-   Basic attacks still go through the game's own attack code (updateTowers, fire); the trial runs the spells, the
-   foes and everyone's feet. Plan: docs/design/dungeon_trials_plan.md.
-   Open with ?trials=1 (Silver Order, Frostgap Pass: ?trymap=snowpass&go=1&hero=so_lion&trials=1), or trialsOpen().
-   Loaded last, so its wrappers sit outside every other file's. */
-const TR_PARTY = [
-  { u: 'oathsworn', cls: 'Warrior', role: 'warrior', hpK: 3, spd: 1.7, at: [5.5, 10.2], thrK: 2, mp: 120, regen: 4,
-    pool: ['taunt', 'cleave', 'execute', 'shieldwall', 'sunder', 'rally', 'secondwind'], def: ['sunder', 'cleave', 'rally'] },
-  { u: 'silverbolt', cls: 'Archer', role: 'ranged', spd: 1.7, at: [7.6, 12.0], mp: 200, regen: 4,
-    pool: ['aimed', 'volley', 'bane', 'mark', 'pin', 'siphon'], def: ['aimed', 'volley', 'mark'] },
-  { u: 'lightbinder', cls: 'Controller', role: 'ranged', spd: 1.6, at: [3.4, 12.0], mp: 260, regen: 5,
-    pool: ['bind', 'shackle', 'flare', 'smite', 'manaburn', 'unveil'], def: ['smite', 'flare', 'shackle'] },
-  { u: 'censer', cls: 'Healer', role: 'ranged', hpK: 1.2, spd: 1.6, at: [5.5, 13.2], mp: 420, regen: 5,
-    pool: ['mend', 'renew', 'ward', 'smoke', 'embers', 'clarity', 'purify'], def: ['mend', 'renew', 'embers'] },
-];
-// foes' own rules here (their defs keep only the look; model: the game's foe it wears)
-const TR_BRAKKA = { name: 'Brakka', hp: 30000, dmg: 90, rate: 2.0, reach: .55, spd: .9, kind: 'brute',
-  blow: { every: 9, first: 6, warn: 1.5, dmg: 380, splash: .9 }, enrage: { at: .3, k: 1.8 } };
-const TR_FOE = {
-  ogre: { name: 'The Sparring Ogre', model: 'ogre', hp: 18000, dmg: 80, rate: 3, hateRanged: 4, reach: .55, spd: 1, kind: 'brute', enrage: { at: .5, k: 1.7 },
-    shove: { every: 10, first: 6, warn: 1.2, dmg: 60, k: .35 }, charge: { spd: 8, dmg: 260 } },
-  pitbrute: { name: 'The Pit Brute', model: 'troll', hp: 22000, dmg: 45, rate: 1.8, reach: .55, spd: .95, kind: 'brute',
-    blow: { every: 8, first: 5, warn: 1.8, dmg: 300, splash: .9, grow: .5, alt: 1, backK: .6 } },
-  siege: { name: 'The Siege Hulk', model: 'gravelmaw', hp: 27000, dmg: 65, rate: 1.3, reach: .6, spd: .7, kind: 'brute',
-    brood: { every: 15, first: 8, warn: 1.2, n: 2, add: 'sapper', name: 'Sappers' } },
-  sapper: { name: 'Sapper', hp: 420, dmg: 14, rate: 1.0, reach: .3, spd: 2.0, kind: 'add', drain: 40 },
-  hedgebrute: { name: 'The Hedge-Brute', model: 'ogre', hp: 30000, dmg: 130, rate: 1.9, reach: .55, spd: .95, kind: 'brute' },
-  brakka: TR_BRAKKA,
-  // the packs between the bosses: each wants its own loadout
-  scout: { name: 'Gnoll Scout', model: 'gnoll', hp: 1300, dmg: 16, rate: 1.2, reach: .4, spd: 1.4, kind: 'brute' },
-  slinger: { name: 'Gnoll Skirmisher', model: 'skirmisher', hp: 1100, dmg: 20, rate: 1.6, reach: 4.6, spd: 1.2, kind: 'brute', ranged: 1 },
-  raider: { name: 'Gnoll Raider', model: 'gnoll', hp: 3300, dmg: 36, rate: 1.2, reach: .4, spd: 1.4, kind: 'brute' },
-  packlead: { name: 'Pack Alpha', model: 'alpha', hp: 6000, dmg: 55, rate: 1.5, reach: .5, spd: 1.3, kind: 'brute' },
-  axer: { name: 'Axethrower', model: 'axe', hp: 2100, dmg: 30, rate: 1.8, reach: 5.2, spd: 1.1, kind: 'brute', ranged: 1 },
-  guard: { name: 'Troll Shieldbearer', model: 'shieldbearer', hp: 7000, dmg: 40, rate: 1.6, reach: .5, spd: .9, kind: 'brute' },
-  ironclad: { name: 'Ironclad Trooper', model: 'ironclad', hp: 6000, dmg: 48, rate: 1.6, reach: .5, spd: .9, kind: 'brute', hide: { plates: 3, k: .3, regrow: 8 } },
-  brakka2: Object.assign({}, TR_BRAKKA, { model: 'brakka', hp: 24000, dmg: 80, charge: { every: 18, first: 10, warn: 2, dmg: 330, spd: 8 } }),
-  mender: { name: 'Mend-Priest', hp: 1400, spd: 1.1, kind: 'healer', mp: 300, regen: 10, mend: { every: 6, cast: 1.6, k: .10, pow: .15, mp: 60 } },
-  broodmother: { name: 'Brood Mother', hp: 18000, dmg: 55, rate: 1.6, reach: .6, spd: .8, kind: 'brute',
-    brood: { every: 18, first: 7, warn: 1.2, n: 3 }, blight: { every: 9, first: 4, dps: 22, dur: 10, spread: 2.2 } },
-  broodling: { name: 'Broodling', model: 'spider', hp: 320, dmg: 18, rate: .9, reach: .3, spd: 2.4, kind: 'add' },
-  warden: { name: 'Mirror Warden', model: 'colossus', hp: 26000, dmg: 120, rate: 2.0, reach: .6, spd: .75, kind: 'brute', mp: 240, regen: 6,
-    shell: { every: 13, first: 5, cast: 1.4, dur: 6, mp: 60 }, hide: { plates: 4, k: .3, regrow: 9 } },
-  kesh: { name: 'Warlord Kesh', model: 'grakk', hp: 24000, dmg: 80, rate: 2.0, reach: .6, spd: .95, kind: 'brute',
-    charge: { every: 14, first: 8, warn: 2, dmg: 330, spd: 8 }, frenzy: { k: .15, max: 10 }, cone: { every: 11, first: 5, warn: 1.5, dmg: 170, r: 2.8, arc: .55 } },
-};
-const TR_L_THREAT = 'Attacks whoever has the most threat on it.';
-const TR_ENC = [
-  { id: 'ambush', name: 'Road Ambush', title: 'Ambush on the Road', size: 2, limit: 120, mob: 1,
-    blurb: 'Gnolls in the snow, and more behind them.',
-    foes: [['scout', 4.8, 4.2], ['scout', 6.2, 4.2]],
-    waves: [{ at: 16, foes: [['scout', 4.2, -.8], ['scout', 5.5, -1.2], ['scout', 6.8, -.8]] }, { at: 34, foes: [['scout', 4.6, -.8], ['scout', 6.4, -.8], ['slinger', 5.5, -1.4]] }],
-    cards: [['Gnolls', [TR_L_THREAT, 'Three waves.']]] },
-  { id: 'ogre', name: 'Sparring Ogre', title: 'The Sparring Ogre', size: 3, limit: 90, open: 0,
-    blurb: 'A pit fighter who has never lost a bout.',
-    foes: [['ogre', 5.5, 4.6]],
-    cards: [['The Sparring Ogre', [TR_L_THREAT, 'Hates being shot: hits from afar make it far angrier.', '<b>Shove</b> every 10s: knocks its foe back, forgets most of its anger at him, and charges the next one.', 'Goes wild at half health.', 'Leaves the pit after 90s.']]] },
-  { id: 'brute', name: 'Pit Brute', title: 'The Pit Brute', size: 3, limit: 120,
-    blurb: 'Every blow it lands clean, it swings harder.',
-    foes: [['pitbrute', 5.5, 4.6]],
-    cards: [['The Pit Brute', [TR_L_THREAT, '<b>Crushing Blow</b> every 8s: a ring marks its target, then a huge hit.', 'Every other blow goes for your farthest unit.', 'Each Crushing Blow that lands in full makes the next one bigger.']]] },
-  { id: 'raiders', name: 'Raider Pack', title: 'The Raider Pack', size: 3, limit: 130, mob: 1,
-    blurb: 'Gnoll raiders, and their Pack Alpha close behind.',
-    foes: [['raider', 4.6, 4.4], ['raider', 6.4, 4.4]],
-    waves: [{ at: 18, foes: [['packlead', 5.5, -1], ['raider', 4.2, -.8], ['raider', 6.8, -.8]] }],
-    cards: [['Gnoll Raiders', [TR_L_THREAT + ' Each one keeps its own.', 'Two waves; the Pack Alpha comes with the second.']]] },
-  { id: 'siege', name: 'Long Siege', title: 'The Long Siege', size: 3, limit: 150,
-    blurb: 'It will not fall quickly, and it never tires.',
-    foes: [['siege', 5.5, 4.6]],
-    cards: [['The Siege Hulk', [TR_L_THREAT, '<b>Sappers</b> every 15s: two crawl out and go for your Healer. Each bite eats its mana.']], ['Sapper', ['Small. Goes for the Healer until something draws it off.']]] },
-  { id: 'axes', name: 'Axe Nest', title: 'The Axe Nest', size: 3, limit: 120, mob: 1,
-    blurb: 'A shield in front, and axes flying over it.',
-    foes: [['guard', 5.5, 4.8], ['axer', 3.6, 2.6], ['axer', 5.5, 2.2], ['axer', 7.4, 2.6]],
-    cards: [['Axethrowers', [TR_L_THREAT, 'Throw from far back, over the fight.']], ['Troll Shieldbearer', [TR_L_THREAT, 'Holds the front.']]] },
-  { id: 'hedge', name: 'Hedge-Priest', title: 'The Hedge-Priest', size: 4, limit: 150,
-    blurb: 'A brute, and a priest who keeps it fighting.',
-    foes: [['hedgebrute', 5.5, 4.6], ['mender', 5.5, 2.4]],
-    cards: [['The Hedge-Brute', [TR_L_THREAT]], ['Mend-Priest', ['Stays behind the brute. 300 mana.', '<b>Mend</b> every 6s: a cast that heals the brute 10% and makes it hit 15% harder, stacking. Costs 60 mana.']]] },
-  { id: 'irons', name: 'Ironclad Line', title: 'The Ironclad Line', size: 4, limit: 130, mob: 1,
-    blurb: 'Three troopers in plate, shoulder to shoulder.',
-    foes: [['ironclad', 4.4, 4.6], ['ironclad', 5.5, 4.2], ['ironclad', 6.6, 4.6]],
-    cards: [['Ironclad Troopers', [TR_L_THREAT, '<b>Plate</b>: 3 plates cut the damage each takes by 70%. Crack Armour and Long Draw crack a plate; one grows back every 8s.']]] },
-  { id: 'gate', name: 'Gatekeeper', title: 'The Gatekeeper',
-    blurb: 'Brakka holds the gate. His Mend-Priest keeps him standing.',
-    foes: [['brakka', 5.5, 4.6], ['mender', 5.5, 2.4]],
-    cards: [
-      ['Brakka', [TR_L_THREAT, '<b>Crushing Blow</b> every 9s: a ring marks his target, then a huge hit.', '<b>Enrage</b> below 30% health: attacks much faster.']],
-      ['Mend-Priest', ['Stays behind Brakka. 300 mana.', '<b>Mend</b> every 6s: a cast that heals Brakka 10% and makes him hit 15% harder, stacking. Costs 60 mana.']],
-    ] },
-  { id: 'brood', name: 'Brood Mother', title: 'The Brood Mother',
-    blurb: 'Her nest is full, and her spit festers.',
-    foes: [['broodmother', 5.5, 4.4]],
-    cards: [
-      ['Brood Mother', [TR_L_THREAT, '<b>Brood Call</b> every 18s: she shrieks, then 3 broodlings rush your Healer.', '<b>Blight Spit</b> every 9s: poisons one of your back line for 10s. The poison spreads to anyone standing near.']],
-      ['Broodling', ['Small and fast. Goes for the Healer until something draws it off.']],
-    ] },
-  { id: 'warden', name: 'Mirror Warden', title: 'The Mirror Warden',
-    blurb: 'Stone plates over a heart of glass.',
-    foes: [['warden', 5.5, 4.4]],
-    cards: [
-      ['Mirror Warden', [TR_L_THREAT + ' 240 mana.', '<b>Ironhide</b>: 4 plates cut the damage he takes by 70%. Crack Armour and Long Draw crack a plate; one grows back every 9s.', '<b>Mirror Shell</b> every 13s: a cast, then 6s in which magic damage bounces back at its caster. Costs 60 mana.']],
-    ] },
-  { id: 'kesh', name: 'Warlord Kesh', title: 'Warlord Kesh',
-    blurb: 'He picks his prey, and he does not stop.',
-    foes: [['kesh', 5.5, 4.4]],
-    cards: [
-      ['Warlord Kesh', [TR_L_THREAT, '<b>Frenzy</b>: each hit makes him attack 15% faster, until he is stunned.', '<b>Fixate Charge</b> every 14s: a line marks your farthest unit, then he charges it, ignoring threat.', '<b>Frontal Cleave</b> every 11s: a red cone ahead, then a sweeping hit.']],
-    ] },
-  { id: 'brakka2', name: 'Brakka Returns', title: 'Brakka Returns',
-    blurb: 'He has learned to charge. His priest has not left him.',
-    foes: [['brakka2', 5.5, 4.6], ['mender', 5.5, 2.4]],
-    cards: [
-      ['Brakka', [TR_L_THREAT, '<b>Crushing Blow</b> every 9s: a ring marks his target, then a huge hit.', '<b>Fixate Charge</b> every 18s: a line marks your farthest unit, then he charges it, ignoring threat.', '<b>Enrage</b> below 30% health.']],
-      ['Mend-Priest', ['Stays behind Brakka. 300 mana.', '<b>Mend</b> every 6s: heals Brakka 10% and makes him hit 15% harder, stacking. Costs 60 mana.']],
-    ] },
-];
-const TR_ORDER = ['ambush', 'raiders', 'axes', 'ogre', 'brute', 'siege', 'hedge', 'irons', 'gate', 'brood', 'warden', 'kesh', 'brakka2'];
-TR_ENC.sort((a, b) => TR_ORDER.indexOf(a.id) - TR_ORDER.indexOf(b.id));
-const TR_TIER = 2, TR_LIMIT = 150, TR_UR = .32;
-/* Spellbooks: each unit's spells in rows. Row I is open from level 1, row II from level 2, row III from level 3.
-   k: known at the start. lesson: opens for the whole roster when that boss is first beaten. A level gives a spell point. */
-const TR_BOOK = {
-  oathsworn: { taunt: { row: 1, k: 1 }, sunder: { row: 1, k: 1 }, cleave: { row: 1, k: 1 }, rally: { row: 1, k: 1 }, shieldwall: { row: 1, k: 1 }, secondwind: { row: 2 }, execute: { row: 3 } },
-  silverbolt: { aimed: { row: 1, k: 1 }, mark: { row: 1, k: 1 }, volley: { row: 1, k: 1 }, bane: { row: 1, k: 1 }, pin: { row: 1, k: 1 }, siphon: { row: 3, lesson: 'kesh' } },
-  lightbinder: { bind: { row: 1, k: 1 }, smite: { row: 1, k: 1 }, flare: { row: 1, k: 1 }, shackle: { row: 1, k: 1 }, unveil: { row: 2, lesson: 'brood' }, manaburn: { row: 3, lesson: 'kesh' } },
-  censer: { mend: { row: 1, k: 1 }, renew: { row: 1, k: 1 }, embers: { row: 1, k: 1 }, ward: { row: 1, k: 1 }, smoke: { row: 1, k: 1 }, clarity: { row: 2 }, purify: { row: 2, lesson: 'gate' } },
-};
-const TR_ROWLV = [0, 1, 2, 3], TR_PRICE = [150, 250, 400, 600, 800], TR_START = ['oathsworn', 'silverbolt'], TR_SAVE = 'rk_trials_v1';
-const trCamp0 = () => ({ own: TR_START.slice(), bench: [], know: Object.fromEntries(Object.entries(TR_BOOK).map(([u, B]) => [u, Object.keys(B).filter(id => B[id].k)])), pts: {}, bought: 0 });
-const TR = { camp: trCamp0(), dev: false, prog: {}, on: false, enc: 0, stage: 'off', att: {}, best: {}, load: {}, units: [], foes: [], stones: [], t: 0, log: [], st: {}, last: {}, cur: null };
-
-/* ---------------- the spells: each carries its own trigger ----------------
-   trig(t) returns what to cast on (or null: hold). cast(t, tg) does it. anim: the unit's own spell whose cast pose and look it borrows. */
-const trFoesUp = () => TR.foes.filter(c => trAlive(c) && !c.trSleep);
-const trAllies = () => TR.units.filter(trUnitAlive);
-const trWar = () => TR.units.find(t => t.trP.role === 'warrior' && trUnitAlive(t));
-const trRng = t => Math.max(2.2, (t.st || effStats(t)).range || 2) * 1.15;
-const trIn = (t, c, r) => trD(t, c) <= (r || trRng(t)) + ((c.def && c.def.r) || .34);
-const trBlowOn = c => c.trWind && !c.trWind.done && c.trWind.tg ? c.trWind : null;   // a big blow winding up on one of the party (Crushing Blow, a cleave, a charge)
-const trHealer = () => TR.units.find(t => t.trP.cls === 'Healer' && trUnitAlive(t));
-const TR_SP = {
-  // Warrior
-  taunt: { name: 'Call Out', cd: 8, mp: 15, anim: 'so_rebuke', when: 'A foe near him attacks an ally', what: 'It turns on him for 4s; he takes the top of its threat',
-    trig: t => trFoesUp().find(c => c.trTg && c.trTg !== t && trD(t, c) < 4.5),
-    cast: (t, c) => { const top = Math.max(0, ...[...c.trThr.values()]); c.trThr.set(t, top * 1.1 + 50); c.trTaunt = { by: t, until: TR.t + 4 }; trSay(c, 'Taunted', '#ffd36a'); trStat(TR.cur).tnt++; } },
-  cleave: { name: 'Wide Arc', cd: 6, mp: 20, anim: 'so_bash', when: '2 or more foes in his reach', what: 'A heavy hit on each of them',
-    trig: t => trFoesUp().filter(c => trD(t, c) < 1.7).length >= 2 ? t.trTg : null,
-    cast: t => { for (const c of trFoesUp()) if (trD(t, c) < 1.7) trHit(t, c, 150, 'phys'); } },
-  execute: { name: 'End It', cd: 10, mp: 30, anim: 'so_bash', when: 'Holds until his target is below 25%', what: 'A huge strike',
-    trig: t => t.trTg && trAlive(t.trTg) && t.trTg.hp < t.trTg.maxHp * .25 && trD(t, t.trTg) < 1.6 ? t.trTg : null,
-    cast: (t, c) => trHit(t, c, 650, 'phys') },
-  shieldwall: { name: 'Hold the Line', cd: 14, mp: 25, anim: 'so_aegis', when: 'A big blow winds up on him', what: 'He takes 70% less for 4s',
-    trig: t => trFoesUp().some(c => trBlowOn(c) && trBlowOn(c).tg === t) ? t : null,
-    cast: t => { t.trDR = { k: .7, until: TR.t + 4 }; trSay(t, 'Shield Wall', '#bfe0ff'); } },
-  sunder: { name: 'Crack Armour', cd: 4, mp: 10, anim: 'so_bash', when: 'His target, whenever ready', what: 'Cracks a plate of armour; each stack: the target takes 8% more from everyone (5 max)',
-    trig: t => t.trTg && trAlive(t.trTg) && trD(t, t.trTg) < 1.6 ? t.trTg : null,
-    cast: (t, c) => { c.trSund = Math.min(5, (c.trSund || 0) + 1); trCrack(c); trHit(t, c, 50, 'phys'); } },
-  secondwind: { name: 'Spare Flask', cd: 999, mp: 0, anim: 'so_rebuke', when: 'The Healer is out of mana', what: 'Refills its mana, once a fight',
-    trig: t => { const h = trHealer(); return h && h.trMp < h.trMpMax * .12 ? h : null; },
-    cast: (t, o) => { o.trMp = o.trMpMax; trSay(o, 'Spare Flask', '#8ab8ff'); trLog('Spare Flask refills the Healer', 'good'); } },
-  rally: { name: 'Form Up', cd: 16, mp: 40, anim: 'so_rebuke', when: '2 or more allies below half health', what: 'Heals the party 15%',
-    trig: t => trAllies().filter(o => o.hp < o.maxHp * .5).length >= 2 ? t : null,
-    cast: t => { for (const o of trAllies()) trHeal(t, o, o.maxHp * .15); } },
-  // Archer
-  aimed: { name: 'Long Draw', cd: 6, mp: 25, anim: 'so_witness', when: 'Its target, whenever ready', what: 'A heavy shot that cracks a plate of armour',
-    trig: t => t.trTg && trAlive(t.trTg) && trIn(t, t.trTg) ? t.trTg : null,
-    cast: (t, c) => { trCrack(c); trHit(t, c, 240, 'phys'); } },
-  volley: { name: 'Bolt Storm', cd: 8, mp: 30, anim: 'so_hail', when: '2 or more foes close together', what: 'Hits all of them',
-    trig: t => trFoesUp().find(c => trIn(t, c) && trFoesUp().filter(o => trD(o, c) < 1.8).length >= 2) || null,
-    cast: (t, c) => { for (const o of trFoesUp()) if (trD(o, c) < 1.8) trHit(t, o, 120, 'phys'); } },
-  bane: { name: "Healer's Bane", cd: 10, mp: 25, anim: 'so_sanct', when: 'A foe healer in range', what: 'A shot at the healer; its shots stay on the healer', sticky: 1,
-    trig: t => trFoesUp().find(c => c.trF.kind === 'healer' && trIn(t, c, trRng(t) + 1.5)) || null,
-    cast: (t, c) => { trHit(t, c, 180, 'phys'); t.trStick = c; } },
-  mark: { name: 'Marked Quarry', cd: 12, mp: 20, anim: 'so_witness', when: 'The toughest foe, whenever ready', what: 'The party deals 20% more to it for 8s',
-    trig: t => trFoesUp().sort((a, b) => b.maxHp - a.maxHp)[0] || null,
-    cast: (t, c) => { c.trMarkT = TR.t + 8; trSay(c, 'Marked', '#ffd36a'); } },
-  pin: { name: 'Pinning Shot', cd: 9, mp: 20, anim: 'so_sanct', when: 'Holds until a foe in range starts a cast', what: 'Stops the cast',
-    trig: t => trFoesUp().find(c => c.trCast && trIn(t, c, trRng(t) + 1.5)) || null,
-    cast: (t, c) => { trStop(c); trHit(t, c, 60, 'phys'); } },
-  siphon: { name: 'Drain Bolt', cd: 10, mp: 10, anim: 'so_sanct', when: 'A foe caster is casting', what: 'Steals 80 of its mana for your Healer',
-    trig: t => trFoesUp().find(c => c.trCast && c.trMpMax && trIn(t, c, trRng(t) + 1.5)) || null,
-    cast: (t, c) => { const m = Math.min(80, c.trMp); c.trMp -= m; const h = trHealer() || t; h.trMp = Math.min(h.trMpMax, h.trMp + m); trEv('drained', m); trSay(c, '−' + Math.round(m) + ' mana', '#8ab8ff'); } },
-  // Controller
-  bind: { name: 'Binding Light', cd: 10, mp: 35, anim: 'so_bind', when: 'Holds until a foe starts a cast or reaches 5 Frenzy', what: 'Stuns it for 2s, which stops the cast and breaks the Frenzy',
-    trig: t => trFoesUp().find(c => (c.trCast || (c.trFrz || 0) >= 5) && trIn(t, c, trRng(t) + 1.5)) || null,
-    cast: (t, c) => { trStop(c); c.stunT = Math.max(c.stunT || 0, 2); } },
-  shackle: { name: 'Dawn Shackles', cd: 14, mp: 40, anim: 'so_shackle', when: 'A big blow winds up on an ally', what: 'Stuns the attacker for 1.5s, which cancels the blow',
-    trig: t => trFoesUp().find(c => trBlowOn(c) && trIn(t, c, trRng(t) + 1.5)) || null,
-    cast: (t, c) => { c.stunT = Math.max(c.stunT || 0, 1.5); } },
-  flare: { name: 'Blinding Flare', cd: 10, mp: 25, anim: 'so_flare', when: "The Warrior's foe, whenever ready", what: 'Its attacks are 40% slower for 6s',
-    trig: t => { const w = trWar(), c = w && w.trTg; return c && trAlive(c) && trIn(t, c) ? c : null; },
-    cast: (t, c) => { c.trBlindT = TR.t + 6; trSay(c, 'Blinded', '#fff3b0'); } },
-  smite: { name: 'Sunspike', cd: 5, mp: 20, anim: 'so_flare', when: 'Its target, whenever ready', what: 'Holy damage',
-    trig: t => t.trTg && trAlive(t.trTg) && trIn(t, t.trTg) ? t.trTg : null,
-    cast: (t, c) => trHit(t, c, 170, 'magic') },
-  manaburn: { name: 'Spellscorch', cd: 12, mp: 30, anim: 'so_flare', when: 'A foe caster is above half mana', what: 'Burns 150 of its mana and deals that much damage',
-    trig: t => trFoesUp().find(c => c.trMpMax && c.trMp > c.trMpMax * .5 && trIn(t, c, trRng(t) + 1.5)) || null,
-    cast: (t, c) => { const m = Math.min(150, c.trMp); c.trMp -= m; trEv('drained', m); trSay(c, '−' + Math.round(m) + ' mana', '#8ab8ff'); trHit(t, c, m, 'magic'); } },
-  unveil: { name: 'Unveil', cd: 8, mp: 30, anim: 'so_bind', when: 'A foe is shielded (Mirror Shell)', what: 'Strips the shield',
-    trig: t => trFoesUp().find(c => c.trShellT > TR.t && trIn(t, c, trRng(t) + 1.5)) || null,
-    cast: (t, c) => { c.trShellT = 0; trEv('unveiled'); trSay(c, 'Unveiled', '#e8f0ff'); trLog('Unveil strips the Mirror Shell', 'good'); } },
-  // Healer
-  mend: { name: 'Bind Wounds', cd: 5, mp: 40, anim: 'so_smoke', when: 'An ally below 70%', what: 'Heals the most hurt ally',
-    trig: t => trAllies().filter(o => o.hp < o.maxHp * .7).sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0] || null,
-    cast: (t, o) => trHeal(t, o, 190) },
-  renew: { name: 'Slow Grace', cd: 10, mp: 55, anim: 'so_smoke', when: 'The ally the boss is attacking', what: 'Heals it over 8s',
-    trig: t => { const b = trFoesUp().find(c => c.trF.kind === 'brute'); return b && b.trTg && trUnitAlive(b.trTg) ? b.trTg : null; },
-    cast: (t, o) => { o.trHot = { per: 36, until: TR.t + 8, by: t, key: TR.cur }; } },
-  ward: { name: 'Ward', cd: 12, mp: 45, anim: 'so_sweep', when: 'A big blow winds up on an ally', what: 'A shield that soaks 300',
-    trig: t => { const c = trFoesUp().find(c => trBlowOn(c)); return c ? trBlowOn(c).tg : null; },
-    cast: (t, o) => { o.trWard = { amt: 300, until: TR.t + 5, key: TR.cur }; trSay(o, 'Ward', '#bfe0ff'); } },
-  smoke: { name: 'Soothing Smoke', cd: 12, mp: 30, anim: 'so_smoke', when: 'A foe is attacking him', what: 'Drops his threat on every foe; a small party heal',
-    trig: t => trFoesUp().some(c => c.trTg === t) ? t : null,
-    cast: t => { for (const c of trFoesUp()) c.trThr.set(t, (c.trThr.get(t) || 0) * .25); for (const o of trAllies()) trHeal(t, o, 50, true); trSay(t, 'Smoke', '#d8d0ff'); } },
-  clarity: { name: 'Clarity', cd: 20, mp: 0, anim: 'so_smoke', when: 'An ally below 30% mana', what: 'Restores 120 of its mana',
-    trig: t => trAllies().filter(o => o.trMp < o.trMpMax * .3).sort((a, b) => a.trMp / a.trMpMax - b.trMp / b.trMpMax)[0] || null,
-    cast: (t, o) => { o.trMp = Math.min(o.trMpMax, o.trMp + 120); trSay(o, '+120 mana', '#8ab8ff'); } },
-  purify: { name: 'Clear the Blood', cd: 6, mp: 25, anim: 'so_sweep', when: 'An ally is poisoned', what: 'Cleanses the poison',
-    trig: t => trAllies().filter(o => o.trPois && o.trPois.until > TR.t).sort((a, b) => b.trPois.until - a.trPois.until)[0] || null,
-    cast: (t, o) => { o.trPois = null; trEv('cleansed'); trSay(o, 'Purified', '#b8ffb0'); trLog(`Purify cleanses the ${o.trP.cls}`, 'good'); } },
-  embers: { name: 'Ember Fall', cd: 8, mp: 35, anim: 'so_embers', when: '2 or more foes awake', what: 'Fire on every foe near its target',
-    trig: t => trFoesUp().length >= 2 && t.trTg && trAlive(t.trTg) && trIn(t, t.trTg) ? t.trTg : null,
-    cast: (t, c) => { for (const o of trFoesUp()) if (trD(o, c) < 2.6) trHit(t, o, 110, 'magic'); } },
-};
-
-/* ---------------- the campaign: buying units, levels, spell points, boss lessons ---------------- */
-const trTierOf = u => (TR.prog[u] && TR.prog[u].tier) || TR_TIER;
-const trLv = u => trTierOf(u) - TR_TIER + 1;
-const trOwns = u => TR.dev || TR.camp.own.includes(u);
-const trKnows = (u, id) => TR.dev || (TR.camp.know[u] || []).includes(id);
-const trPts = u => TR.camp.pts[u] || 0;
-const trPrice = () => TR_PRICE[Math.min(TR.camp.bought, TR_PRICE.length - 1)];
-const trEncById = id => TR_ENC.find(e => e.id === id);
-const trOpenEnc = k => TR.dev || k === 0 || TR.best[TR_ENC[k - 1].id] != null;
-// what a spell in a unit's book is right now: known, learnable (with or without a point), or locked (and why)
-function trSpState(u, id) {
-  if (trKnows(u, id)) return { s: 'known' };
-  const B = (TR_BOOK[u] || {})[id] || { row: 1 };
-  if (B.lesson && TR.best[B.lesson] == null) return { s: 'lock', why: `Beat ${trEncById(B.lesson).title}` };
-  if (trLv(u) < TR_ROWLV[B.row]) return { s: 'lock', why: `Level ${TR_ROWLV[B.row]}` };
-  return { s: trPts(u) > 0 ? 'learn' : 'open', why: trPts(u) > 0 ? 'Learn it with a spell point' : 'Needs a spell point: level up' };
-}
-function trLearn(u, id) {
-  if (trSpState(u, id).s !== 'learn') return false;
-  (TR.camp.know[u] = TR.camp.know[u] || []).push(id); TR.camp.pts[u] = trPts(u) - 1;
-  trSave(); return true;
-}
-function trBuy(u) {
-  if (trOwns(u) || TR.stage === 'fight') return false;
-  const c = trPrice(); if ((G.gold || 0) < c) { onToast(`Needs ${c} gold.`); return false; }
-  G.gold -= c; TR.camp.own.push(u); TR.camp.bought++;
-  if (typeof sfx === 'function') try { sfx('build'); } catch (e) {}
-  trSave(); return true;
-}
-// the party: the units you own and have not benched, in roster order, up to the fight's size (benched ones fill any gap)
-function trPartyFor(E) {
-  const n = E.size || 4, own = TR_PARTY.filter(p => trOwns(p.u)).map(p => p.u);
-  const on = own.filter(u => !TR.camp.bench.includes(u)), off = own.filter(u => TR.camp.bench.includes(u));
-  return on.concat(off).slice(0, n);
-}
-function trSave() {
-  if (TR.dev) return;
-  try { localStorage.setItem(TR_SAVE, JSON.stringify({ camp: TR.camp, prog: TR.prog, best: TR.best, att: TR.att, load: TR.load, gold: G.gold | 0, tp: G.tp | 0, tal: G.tal || {}, loot: G.loot || [] })); } catch (e) {}
-}
-function trRestore() {
-  let d = null; try { d = JSON.parse(localStorage.getItem(TR_SAVE) || 'null'); } catch (e) {}
-  G.gold = 0; G.tp = 0; G.loot = []; G.lootNew = 0; G.tal = {};
-  TR.camp = trCamp0(); TR.prog = {}; TR.best = {}; TR.att = {}; TR.load = {};
-  if (!d || TR.dev) return;
-  Object.assign(TR.camp, d.camp || {}); TR.prog = d.prog || {}; TR.best = d.best || {}; TR.att = d.att || {}; TR.load = d.load || {};
-  G.gold = d.gold || 0; G.tp = d.tp || 0; G.tal = d.tal || {}; G.loot = d.loot || [];
-}
-function trNewCampaign() { try { localStorage.removeItem(TR_SAVE); } catch (e) {} TR.units = []; trRestore(); TR.enc = 0; trSetup(); }
-
-/* ---------------- setting an encounter up ---------------- */
-function trSlotOf(u) { for (const k in TOWERS) if (TOWERS[k] && TOWERS[k].unit === u) return k; return null; }
-function trDefOf(type) {
-  // the foe's own def, with every behaviour the trial runs itself taken off (its look stays)
-  const d = Object.create(CREEPS[type]);
-  for (const k of ['lead', 'fuse', 'fuseEarly', 'atk', 'heal', 'link', 'kit', 'boss', 'cry', 'yell', 'abil', 'egg', 'blink', 'ward', 'regen', 'guard', 'brule', 'phase'])
-    Object.defineProperty(d, k, { value: k === 'boss' ? false : null, writable: true, configurable: true, enumerable: true });
-  return d;
-}
-function trLoad(p) {
-  let L = TR.load[p.u];
-  if (L && L.length === 3 && L.every(id => trKnows(p.u, id))) return L;
-  L = (L || p.def).filter(id => trKnows(p.u, id));
-  for (const id of p.def.concat(p.pool)) if (L.length < 3 && !L.includes(id) && trKnows(p.u, id)) L.push(id);
-  return (TR.load[p.u] = L.slice(0, 3));
-}
-function trKeep() { for (const t of TR.units) TR.prog[t.trP.u] = { tier: t.tier, gear: t.gear ? t.gear.slice() : [], invested: t.invested || 0 }; trSave(); }
-function trClear() {
-  if (G.drops && G.drops.length && typeof collectDrop === 'function') { for (const d of G.drops) try { collectDrop(d); } catch (e) {} G.drops = []; trSave(); }
-  if (TR.units.length) trKeep();
-  for (const c of G.creeps) { c.dead = true; c.noCorpse = true; c.leaked = true; }   // (leaked: the view drops it without a ragdoll)
-  try { if (typeof corpses !== 'undefined' && Array.isArray(corpses)) corpses.length = 0; } catch (e) {}
-  if (G.corpses) G.corpses = []; if (G.decals) G.decals = []; if (G.texts) G.texts = [];
-  G.creeps = []; G.towers = []; G.projs = []; G.eprojs = []; if (G.hazards) G.hazards = []; if (G.delayed) G.delayed = []; if (G.parts) G.parts = [];
-  if (G.blk) G.blk.fill(0); if (G.tAt) G.tAt.fill(null);
-  TR.units = []; TR.foes = []; TR.stones = []; TR.pend = [];
-}
-function trSetup() {
-  const E = TR_ENC[TR.enc];
-  trClear();
-  G.phase = 'build'; G.countdown = 0; G.spawnQ = []; G.speed = TR.speed || 1;
-  const party = trPartyFor(E); TR.short = (E.size || 4) - party.length;
-  TR_PARTY.forEach((p, n) => {
-    if (!party.includes(p.u)) return;
-    const slot = trSlotOf(p.u); if (!slot) return;
-    const t = makeTower(slot, Math.floor(p.at[0]), Math.floor(p.at[1]), TR_TIER);
-    t.build = 0; t.x = p.at[0]; t.y = p.at[1]; t.ang = Math.PI; t.trP = p; t.trN = n;
-    G.towers.push(t);
-    { const st0 = effStats(t); t.trDmg0 = st0.dmg || 1; }   // (spells scale from what the unit hit for at the start)
-    const K = TR.prog[p.u]; if (K) { t.tier = K.tier; t.gear = K.gear.slice(); t.invested = K.invested; }
-    t.st = effStats(t); t.maxHp = towerMaxHp(t, t.st); t.hp = t.maxHp;
-    const kit = typeof abilKit === 'function' && abilKit(t), A = kit && abilEnsure(t, kit);   // (kept only for the cast poses: the trial casts)
-    if (A) { A.learned = kit.abilities.map(a => a.id); A.mana = kit.mana.max; A.auto = {}; }
-    t.trSp = trLoad(p).slice(); t.trCd = {}; t.trLock = 0; t.trMpMax = t.trMp = p.mp || 100; t.trPois = null; t.trOOM = 0;
-    for (const id of t.trSp) t.trCd[id] = 1 + n * .35;   // (a staggered start, so the party does not all cast at once)
-    TR.units.push(t);
-  });
-  for (const [key, x, z] of E.foes) trMakeFoe(key, x, z);
-  TR.waveQ = (E.waves || []).map(w => ({ at: w.at, foes: w.foes }));
-  TR.t = 0; TR.stage = 'form'; TR.log = []; TR.st = {}; TR.cur = null;
-  { const n = G.sel && G.sel.kind === 'tower' && G.sel.ref && G.sel.ref.trP ? G.sel.ref.trN : (TR.selN != null ? TR.selN : 0); const u = TR.units.find(t => t.trN === n); G.sel = u ? { kind: 'tower', ref: u } : null; }
-  trPickClose();
-  TR.last = { mends: 0, stopped: 0, blows: 0, blowsStopped: 0, soaked: 0, switches: 0, lost: [], ev: {}, hurt: {}, oom: {} };
-  trPanel(); if (typeof markDirty === 'function') markDirty();
-}
-function trMakeFoe(key, x, z) {
-  const F = TR_FOE[key], type = F.model || key, c = spawn({ type, hp: F.hp, bounty: 0 });
-  c.def = trDefOf(type); c.x = x; c.y = z; c.ent = null; c.entX = null; c.crest = null; c.remain = 50; c.state = 'walk'; c.atk = null;
-  c.maxHp = c.hp = F.hp; c.armor = 0; c.mres = 0; c.shield = 0;
-  c.ti = Math.floor(x); c.tj = Math.floor(z); c.tx = x; c.ty = z;
-  c.mpMax = 0; c.mp = 0; c.epRot = null; c.epC = null;   // (no spell rotation of its own, enemypools.js)
-  c.trF = F; c.trKey = key; c.trCD = 1.2; c.trCast = null; c.trThr = new Map(); c.trTg = null; c.trWind = null; c.trRush = null;
-  c.trMpMax = c.trMp = F.mp || 0; c.trNx = {}; c.trFrz = 0; c.trShellT = 0;
-  for (const k of ['blow', 'charge', 'cone', 'brood', 'blight', 'shell', 'shove']) if (F[k]) c.trNx[k] = F[k].first;
-  if (F.hide) { c.trPlates = F.hide.plates; c.trPlateT = F.hide.regrow; }
-  if (F.mend) c.trMendT = F.mend.every * .6;
-  G.creeps.push(c); TR.foes.push(c);
-  return c;
-}
-function trFight() {
-  if (TR.stage !== 'form' || TR.short > 0 || !trOpenEnc(TR.enc)) return;
-  const E = TR_ENC[TR.enc];
-  TR.att[E.id] = (TR.att[E.id] || 0) + 1;
-  TR.stage = 'fight'; G.phase = 'wave'; G.waveT = 0; TR.t = 0;
-  for (const t of TR.units) t.cd = .3;
-  trPickClose(); if (typeof markDirty === 'function') markDirty();
-  const w = trWar(), o0 = TR_ENC[TR.enc].open; if (w) for (const c of TR.foes) c.trThr.set(w, o0 != null ? o0 : 300);   // the Warrior opens the fight (a fight can give him less of a head start)
-  trPanel();
-}
-function trEnd(won, why) {
-  if (TR.stage !== 'fight') return;
-  const E = TR_ENC[TR.enc];
-  TR.stage = won ? 'won' : 'lost'; TR.why = why; TR.endT = TR.t; G.phase = 'build';
-  const first = won && TR.best[E.id] == null;
-  if (won && (TR.best[E.id] == null || TR.t < TR.best[E.id])) TR.best[E.id] = TR.t;
-  if (won) trSpoils(first);
-  trPanel(); if (typeof markDirty === 'function') markDirty();
-}
-
-// the boss drops its loot where it fell; it flies to the bag (the game's own drops)
-function trDrop(it, q) {
-  const c = TR.foes.find(f => f.trF && f.trF.kind === 'brute') || TR.foes[0], a = Math.PI * (.3 + .4 * q);
-  const x = c ? c.x : 5.5, z = c ? c.y : 5;
-  if (!G.drops) G.drops = [];
-  G.drops.push({ item: it, x, z, tx: clamp(x + Math.cos(a) * .7, .2, COLS - .2), tz: clamp(z + Math.sin(a) * .5, -1, ROWS - .2), t: 0, life: 3 });
-  if (typeof sfx === 'function') try { sfx('lootDrop', it.rar); } catch (e) {}
-}
-// a boss's first defeat opens its lesson: the spells it unlocks, across the roster
-function trLessonOf(id) { const out = []; for (const u in TR_BOOK) for (const k in TR_BOOK[u]) if (TR_BOOK[u][k].lesson === id) out.push(TR_SP[k].name); return out.length ? out : null; }
-// a win pays: gold to level units, items for the bag, talent points (a first clear pays in full, a repeat a little)
-function trSpoils(first) {
-  const n = TR.enc, gold = first ? 150 + 25 * n : 40 + 10 * n, items = [];
-  G.gold = (G.gold || 0) + gold;
-  const k = first ? 2 : 1;
-  for (let q = 0; q < k; q++) {
-    try {
-      const rar = first ? clamp(2 + Math.floor(n / 3) + (q === 0 && Math.random() < .3 ? 1 : 0), 2, 4) : clamp(2 + Math.floor(n / 5), 2, 3);
-      const it = rollGear(8 + n * 6, true, rar); if (it) { it.isNew = true; items.push(it); trDrop(it, q); }
-    } catch (e) {}
-  }
-  const tp = first ? 2 : 0; G.tp = (G.tp || 0) + tp;
-  TR.spoils = { gold, items, tp, lesson: first ? trLessonOf(TR_ENC[n].id) : null };
-  trSave(); setTimeout(trSave, 3500);
-  trLog(`Spoils: ${gold} gold${items.length ? ', ' + items.map(it => gearName(it)).join(', ') : ''}${tp ? `, ${tp} talent points` : ''}`, 'good');
-}
-
-/* ---------------- geometry ---------------- */
-function trSegCirc(ax, ay, bx, by, cx, cy, r) {
-  const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1e-9;
-  const u = clamp(((cx - ax) * dx + (cy - ay) * dy) / L2, 0, 1), px = ax + dx * u - cx, py = ay + dy * u - cy;
-  return px * px + py * py < r * r;
-}
-const TR_STONE_R = .5;
-function trSees(a, b) { for (const s of TR.stones) if (trSegCirc(a.x, a.y, b.x, b.y, s.x, s.y, TR_STONE_R)) return false; return true; }
-const trAlive = c => c && !c.dead && G.creeps.includes(c);
-const trUnitAlive = t => t && !t.trDead && G.towers.includes(t);
-const trD = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-// step a body toward (gx, gz) at speed sp, round the stones
-function trStep(o, gx, gz, sp, dt) {
-  let dx = gx - o.x, dz = gz - o.y; const L = Math.hypot(dx, dz); if (L < .02) return 0;
-  dx /= L; dz /= L;
-  for (const s of TR.stones) {   // a stone ahead: lean round it on the near side
-    const sx = s.x - o.x, sz = s.y - o.y, along = sx * dx + sz * dz; if (along <= 0 || along > Math.min(L, 1.6)) continue;
-    const side = sx * dz - sz * dx, off = Math.abs(side); if (off > TR_STONE_R + .45) continue;
-    // steer sideways, away from the side the stone is on (side > 0: the stone is to the left of the heading)
-    const k = (TR_STONE_R + .5 - off) * 1.6 / Math.max(.4, along), sg = side >= 0 ? 1 : -1;
-    const px = -dz * sg, pz = dx * sg;   // the perpendicular pointing away from the stone (side = s.x·d.z − s.z·d.x)
-    dx += px * k; dz += pz * k;
-    const ll = Math.hypot(dx, dz) || 1; dx /= ll; dz /= ll;
-  }
-  const m = Math.min(L, sp * dt); o.x += dx * m; o.y += dz * m; return m;
-}
-function trSeparate() {
-  const B = [];
-  for (const t of TR.units) if (trUnitAlive(t)) B.push([t, TR_UR, 1]);
-  for (const c of TR.foes) if (trAlive(c)) B.push([c, (c.def.r || .34) * (c.def.scl || 1), c.trF.kind === 'brute' ? .25 : 1]);
-  for (let i = 0; i < B.length; i++) for (let j = i + 1; j < B.length; j++) {
-    const [a, ra, wa] = B[i], [b, rb, wb] = B[j];
-    const dx = b.x - a.x, dz = b.y - a.y, d = Math.hypot(dx, dz) || 1e-4, o = ra + rb - d; if (o <= 0) continue;
-    const w = wa + wb, nx = dx / d, nz = dz / d;
-    a.x -= nx * o * wa / w; a.y -= nz * o * wa / w; b.x += nx * o * wb / w; b.y += nz * o * wb / w;
-  }
-  for (const [o, r] of B) for (const s of TR.stones) {
-    const dx = o.x - s.x, dz = o.y - s.y, d = Math.hypot(dx, dz) || 1e-4, m = TR_STONE_R + r - d;
-    if (m > 0) { o.x += dx / d * m; o.y += dz / d * m; }
-  }
-  for (const [o] of B) { o.x = clamp(o.x, .3, COLS - .3); o.y = clamp(o.y, .3, ROWS - .3); }
-}
-
-/* ---------------- spells, threat and damage ---------------- */
-function trStat(k) { return TR.st[k || '?'] || (TR.st[k || '?'] = { n: 0, dmg: 0, heal: 0, stop: 0, tnt: 0, soak: 0 }); }
-function trSay(o, s, col) { if (G.texts) G.texts.push({ x: o.x, z: o.y, h: (o.trF ? hitH(o) : 1.1) + .5, s, col: col || '#fff', life: 1.4, max: 1.4 }); }
-function trLog(s, k) { TR.log.push({ t: TR.t, s, k: k || '' }); if (TR.log.length > 60) TR.log.shift(); trLogDraw(); }
-const trNm = o => o.trF ? o.trF.name : (o.trP ? o.trP.cls : '?');
-function trVuln(c) { return (1 + .08 * (c.trSund || 0)) * (c.trMarkT > TR.t ? 1.2 : 1); }
-function trPw(t) { if (!t || !t.trP) return 1; const st = t.st || effStats(t); return clamp((st.dmg || 1) / (t.trDmg0 || st.dmg || 1), .5, 6); }
-function trHit(t, c, amt, type) {
-  if (!trAlive(c)) return;
-  const h0 = c.hp; hurt(c, amt * trPw(t), type || 'phys', t);
-  const d = h0 - Math.max(0, c.hp);
-  if (d >= 1 && G.texts) G.texts.push({ x: c.x + (Math.random() - .5) * .3, z: c.y, h: hitH(c) + .2, s: String(Math.round(d)), col: type === 'magic' ? '#ffd76a' : '#fff1d8', life: 1, max: 1 });
-}
-function trHeal(t, o, amt, quiet) {
-  amt *= trPw(t);
-  if (!trUnitAlive(o)) return 0;
-  const h = Math.max(0, Math.min(o.maxHp - o.hp, amt)); o.hp += h;
-  trStat(TR.cur).heal += h;
-  for (const c of trFoesUp()) c.trThr.set(t, (c.trThr.get(t) || 0) + h * .5);   // healing draws every foe's eye
-  if (h >= 1 && !quiet && G.texts) G.texts.push({ x: o.x, z: o.y, h: 1.3, s: '+' + Math.round(h), col: '#7dff8a', life: 1.1, max: 1.1 });
-  return h;
-}
-function trEv(k, n) { TR.last.ev[k] = (TR.last.ev[k] || 0) + (n == null ? 1 : n); }
-const TR_CASTN = { mend: 'Mend', shell: 'Mirror Shell' };
-// a foe's cast stopped: the mana it spent is gone, and it cannot cast again for 4s
-function trStop(c) {
-  if (!c.trCast) return;
-  const k = c.trCast.k; c.trCast = null; c.trLockT = TR.t + 4; TR.last.stopped++; trStat(TR.cur).stop++;
-  if (c.trMendT != null) c.trMendT = Math.max(c.trMendT, 4);
-  trSay(c, TR_CASTN[k] + ' stopped', '#bfe0ff'); trLog(`${TR.cur ? TR_SP[TR.cur.split(':')[1]].name : 'A stun'} stopped ${TR_CASTN[k]}`, 'good');
-}
-function trCrack(c) {
-  if (!c || !(c.trPlates > 0)) return;
-  c.trPlates--; c.trPlateT = c.trF.hide.regrow; trEv('plates'); trSay(c, c.trPlates ? `Plate cracks (${c.trPlates} left)` : 'Ironhide broken!', '#ffd36a');
-  if (!c.trPlates) trLog('Ironhide is broken', 'good');
-}
-function trPoison(t, c, why) {
-  if (!trUnitAlive(t)) return;
-  const B = c.trF.blight; t.trPois = { dps: B.dps, until: TR.t + B.dur, src: c, spreadT: TR.t + 2 };
-  trEv('poison'); trSay(t, 'Poisoned', '#9dff6a'); trLog(`${why || 'Blight Spit poisons'} the ${t.trP.cls}`, 'bad');
-  fxRing(t.x, t.y, .6, '#8cff5a');
-}
-// a foe's blow on a unit: Shield Wall and a Ward first
-function trDmgUnit(t, dmg, src) {
-  if (!trUnitAlive(t)) return;
-  if (t.trDR && t.trDR.until > TR.t) { const s = dmg * t.trDR.k; dmg -= s; trStat(t.trP.u + ':shieldwall').soak += s; TR.last.soaked += s; }
-  if (t.trWard && t.trWard.until > TR.t && t.trWard.amt > 0) { const s = Math.min(dmg, t.trWard.amt); t.trWard.amt -= s; dmg -= s; trStat(t.trWard.key).soak += s; TR.last.soaked += s; }
-  if (dmg > .5) { const k = src || 'Attacks'; TR.last.hurt[k] = (TR.last.hurt[k] || 0) + dmg; damageTower(t, dmg); }
-}
-// each spell's own effect on the field, borrowed from the game's spells (the cast pose stays the unit's own: S.anim)
-const TR_FX = { taunt: 'so_rebuke', cleave: 'so_crush', execute: 'so_hammerfall', shieldwall: 'wb_shieldwall', sunder: 'ih_breakerblow', rally: 'wb_vow', secondwind: 'wb_rite',
-  aimed: 'aimedshot', volley: 'so_hail', bane: 'ih_slug', mark: 'so_witness', pin: 'wb_pinbolt', siphon: 'ch_unravel',
-  bind: 'so_bind', shackle: 'so_shackle', flare: 'ih_airburst', smite: 'so_sunlance', manaburn: 'so_edict', unveil: 'ch_morningstar',
-  mend: 'so_grail', renew: 'so_halo', ward: 'so_aegis', smoke: 'so_smoke', embers: 'so_embers', clarity: 'wb_censer', purify: 'so_sweep' };
-function trCastSp(t, id, tg) {
-  const S = TR_SP[id];
-  TR.cur = t.trP.u + ':' + id;
-  t.trMp -= S.mp || 0;
-  try { S.cast(t, tg); } finally { TR.cur = null; }
-  trStat(t.trP.u + ':' + id).n++;
-  t.trCd[id] = TR.t + S.cd; t.trLock = TR.t + .6; t.cd = Math.max(t.cd || 0, .45);
-  if (tg && tg !== t && tg.x != null) t.ang = Math.atan2(tg.x - t.x, tg.y - t.y);
-  const A = t.ab; if (A) { A.last = S.anim; A.lastAt = G.time; }   // the unit's own cast pose
-  try { const ab = typeof ABIL !== 'undefined' && (ABIL[TR_FX[id]] || ABIL[S.anim]); if (ab && typeof spellFxPre === 'function') spellFxCast(t, ab, tg, t.st, spellFxPre(t)); } catch (e) {}
-  if (G.texts) G.texts.push({ x: t.x, z: t.y, h: 1.5, s: S.name, col: '#e8dcb8', life: 1, max: 1 });
-  if (G.sel && G.sel.ref === t && typeof markDirty === 'function') markDirty();
-}
-
-/* ---------------- the fight ---------------- */
-function trUnitTarget(t) {
-  if (t.trStick && trAlive(t.trStick)) return t.trStick;   // a sticky spell took its shots there
-  t.trStick = null;
-  const live = trFoesUp(); if (!live.length) return null;
-  const near = L => L.reduce((b, c) => !b || trD(t, c) < trD(t, b) ? c : b, null);
-  if (t.trP.role === 'warrior') { const b = live.filter(c => c.trF.kind === 'brute'); return near(b.length ? b : live); }
-  const w = trWar(); if (w && w.trTg && trAlive(w.trTg)) return w.trTg;   // the party fights what the Warrior holds
-  return near(live);
-}
-function trUnitsTick(dt) {
-  for (const t of TR.units) {
-    if (!trUnitAlive(t)) continue;
-    if (t.trHot && t.trHot.until > TR.t) { TR.cur = t.trHot.key; trHeal(t.trHot.by, t, t.trHot.per * dt, true); TR.cur = null; }
-    t.trMp = Math.min(t.trMpMax, t.trMp + (t.trP.regen || 0) * dt);
-    const P = t.trPois;
-    if (P && P.until > TR.t) {
-      trDmgUnit(t, P.dps * dt, 'Blight Spit'); if (!trUnitAlive(t)) continue;
-      if (TR.t >= P.spreadT) { P.spreadT = TR.t + 2; const o = trAllies().find(o => o !== t && !(o.trPois && o.trPois.until > TR.t) && trD(o, t) < P.src.trF.blight.spread); if (o) { trEv('spread'); trPoison(o, P.src, 'The blight spreads to'); } }
-    } else if (P) t.trPois = null;
-    const tg = t.trTg = trUnitTarget(t);
-    // spells: the first one that is ready and whose trigger is met
-    if (TR.t >= t.trLock && !(t.stunT > 0)) for (const id of t.trSp) {
-      if (TR.t < (t.trCd[id] || 0)) continue;
-      const g = TR_SP[id].trig(t); if (!g) continue;
-      if (t.trMp < (TR_SP[id].mp || 0)) {   // the moment came and the mana was not there
-        if (!t.trOOM) { t.trOOM = TR.t; TR.last.oom[t.trP.cls] = TR.last.oom[t.trP.cls] || TR.t; trSay(t, 'Out of mana', '#8ab8ff'); trLog(`The ${t.trP.cls} is out of mana`, 'bad'); }
-        continue;
-      }
-      t.trOOM = 0; trCastSp(t, id, g); break;
-    }
-    if (!tg) continue;
-    const st = t.st || effStats(t), rng = Math.max(1, st.range || 1.3);
-    const d = trD(t, tg), see = trSees(t, tg), rTg = (tg.def.r || .34) * (tg.def.scl || 1);
-    const want = t.trP.role === 'warrior' ? rTg + TR_UR + .2 : Math.max(2.2, Math.min(rng * .85, 4.2));
-    if (t.stunT > 0) continue;
-    if (d > want || !see) {
-      let gx = tg.x, gz = tg.y;
-      if (t.trP.role === 'warrior') { const a = Math.atan2(t.x - tg.x, t.y - tg.y); gx = tg.x + Math.sin(a) * want * .9; gz = tg.y + Math.cos(a) * want * .9; }
-      else { const w = trWar(), a = Math.atan2((w ? w.x : t.x) - tg.x, (w ? w.y : t.y) - tg.y) + [0, .75, -.75, 1.25][t.trN] , r = want * (t.trN === 3 ? 1.05 : .9); gx = tg.x + Math.sin(a) * r; gz = tg.y + Math.cos(a) * r; }   // the back line fans out behind the Warrior
-      const m = trStep(t, gx, gz, t.trP.spd, dt);
-      if (m > 0 && !t.tg) { const ta = Math.atan2(gx - t.x, gz - t.y); let da = ta - t.ang; da = Math.atan2(Math.sin(da), Math.cos(da)); t.ang += da * Math.min(1, dt * 8); }
-    }
-    t.i = clamp(Math.floor(t.x), 0, COLS - 1); t.j = clamp(Math.floor(t.y), 0, ROWS - 1);
-  }
-}
-// a foe attacks whoever has the most threat on it (a Taunt overrides that while it lasts)
-function trFoeTarget(c) {
-  const U = trAllies(); if (!U.length) return null;
-  if (c.trTaunt && c.trTaunt.until > TR.t && trUnitAlive(c.trTaunt.by)) return c.trTaunt.by;
-  let best = null, bv = 0;
-  for (const t of U) { const v = c.trThr.get(t) || 0; if (v > bv) { bv = v; best = t; } }
-  const cur = c.trTg && trUnitAlive(c.trTg) ? c.trTg : null;
-  if (cur && best && best !== cur && bv < (c.trThr.get(cur) || 0) * 1.15) best = cur;   // (it turns only when another clearly passes it)
-  if (!best) best = cur || U.reduce((b, t) => trD(c, t) < trD(c, b) ? t : b);
-  if (cur && best !== cur) { TR.last.switches++; trLog(`${trNm(c)} turns to the ${trNm(best)}`, best.trP.role === 'warrior' ? '' : 'bad'); }
-  return best;
-}
-function trBlow(c, t, dmg) {
-  if (c.trF.ranged) {
-    c.lunge = .8; c.atkAt = G.time;
-    G.eprojs.push({ k: 'axe', x: c.x, z: c.y, h: hitH(c) + .2, x0: c.x, z0: c.y, h0: hitH(c) + .2, tx: t.x, tz: t.y, th: .7, t: 0, T: .5, tg: t, dmg: 0, spin: 1 });
-    TR.pend.push({ at: TR.t + .5, f: () => { if (trUnitAlive(t) && trAlive(c)) trDmgUnit(t, dmg, 'Axes'); } });
-    return;
-  }
-  c.lunge = 1; c.atkAt = G.time; c.htAtk = { t0: G.time + .22 };
-  const a = Math.atan2(t.x - c.x, t.y - c.y); c.x += Math.sin(a) * .03; c.y += Math.cos(a) * .03;   // (a step into it, so it turns to face its mark)
-  TR.pend.push({ at: TR.t + .22, f: () => { if (trUnitAlive(t) && trAlive(c) && !(c.stunT > 0)) { trDmgUnit(t, dmg, 'Attacks'); if (c.trF.drain && t.trMp > 0) { const m = Math.min(t.trMp, c.trF.drain); t.trMp -= m; trEv('sapped', m); } if (c.trF.frenzy) { c.trFrz = Math.min(c.trF.frenzy.max, c.trFrz + 1); TR.last.ev.frz = Math.max(TR.last.ev.frz || 0, c.trFrz); } } } });
-}
-const TR_WINDN = { blow: 'Crushing Blow', charge: 'Fixate Charge', cone: 'Frontal Cleave', brood: 'Brood Call', shove: 'Shove' };
-const trPow = c => 1 + (c.trPow || 0);
-function trFarthest(c) { const U = trAllies(); return U.length ? U.reduce((b, t) => trD(c, t) > trD(c, b) ? t : b) : null; }
-// a wind-up ends: the blow lands
-function trWindLand(c, W) {
-  const F = c.trF, K = F[W.k];
-  if (W.k === 'blow') {
-    TR.last.blows++; c.lunge = 1; c.atkAt = G.time; c.htAtk = { t0: G.time };
-    const s0 = TR.last.soaked, big = K.dmg * trPow(c) * (1 + (c.trBlowK || 0)) * (W.back ? K.backK || 1 : 1);
-    for (const t of trAllies()) { const d = trD(t, W.tg); if (t === W.tg || d < K.splash) trDmgUnit(t, t === W.tg ? big : big * .5, 'Crushing Blow'); }
-    if (K.grow) { if (TR.last.soaked - s0 < big * .3) { c.trBlowK = (c.trBlowK || 0) + K.grow; trEv('grew'); trSay(c, 'It swings harder', '#ff9a6a'); } else { trEv('blunted'); trSay(c, 'Blunted', '#bfe0ff'); } }
-    fxQuake(W.tg.x, W.tg.y, 1.1, 1); G.shake = Math.max(G.shake || 0, .3);
-    trLog(`Crushing Blow lands on the ${trNm(W.tg)}`, W.tg.trP.role === 'warrior' ? '' : 'bad');
-  } else if (W.k === 'cone') {
-    let n = 0;
-    for (const t of trAllies()) {
-      const dx = t.x - c.x, dz = t.y - c.y, d = Math.hypot(dx, dz); if (d > K.r + TR_UR) continue;
-      let da = Math.atan2(dx, dz) - W.ang; da = Math.atan2(Math.sin(da), Math.cos(da));
-      if (Math.abs(da) > K.arc && d > .6) continue;
-      trDmgUnit(t, K.dmg * trPow(c), 'Frontal Cleave'); n++;
-    }
-    trEv('cones'); c.lunge = 1; c.atkAt = G.time; fxQuake(c.x + Math.sin(W.ang) * 1.3, c.y + Math.cos(W.ang) * 1.3, 1.4, 1); G.shake = Math.max(G.shake || 0, .25);
-    trLog(`Frontal Cleave hits ${n}`, n > 1 ? 'bad' : '');
-  } else if (W.k === 'charge') {
-    c.trRush = { tg: W.tg }; trLog(`${F.name} charges the ${trNm(W.tg)}`, 'bad');
-  } else if (W.k === 'brood') {
-    for (let k = 0; k < K.n; k++) { const a = Math.PI * (.6 + k * .4), o = trMakeFoe(K.add || 'broodling', c.x + Math.sin(a) * .9, c.y + Math.cos(a) * .9); const h = trHealer(); if (h) o.trThr.set(h, 200); trEv('adds'); }
-    trLog(`${K.name || 'Brood Call'}: ${K.n} ${K.add ? TR_FOE[K.add].name.toLowerCase() + 's' : 'broodlings'} come`, 'bad');
-  } else if (W.k === 'shove') {
-    const t = W.tg; c.lunge = 1; c.atkAt = G.time; c.htAtk = { t0: G.time };
-    trDmgUnit(t, K.dmg * trPow(c), 'Shove'); c.trThr.set(t, (c.trThr.get(t) || 0) * K.k);
-    const a = Math.atan2(t.x - c.x, t.y - c.y); t.x = clamp(t.x + Math.sin(a) * 1.1, .4, COLS - .4); t.y = clamp(t.y + Math.cos(a) * 1.1, .4, ROWS - .4);
-    trEv('shoves'); trSay(t, 'Shoved', '#ffb08a'); trLog(`${F.name} shoves the ${trNm(t)}`, 'bad');
-    if (F.charge) { const nx = trFoeTarget(c); if (nx && nx !== t) { c.trRush = { tg: nx }; trLog(`${F.name} charges the ${trNm(nx)}`, 'bad'); } }   // (then it runs at whoever is next: a Call Out stops it)
-  }
-  if (typeof sfx === 'function') try { sfx('wreck'); } catch (e) {}
-}
-function trFoesTick(dt) {
-  for (const c of TR.foes) {
-    if (!trAlive(c)) continue;
-    if (c.lunge > 0) c.lunge = Math.max(0, c.lunge - dt * 4);
-    const F = c.trF;
-    if (c.trMpMax) c.trMp = Math.min(c.trMpMax, c.trMp + (F.regen || 0) * dt);
-    if (F.hide && c.trPlates < F.hide.plates && (c.trPlateT -= dt) <= 0) { c.trPlates++; c.trPlateT = F.hide.regrow; trSay(c, 'A plate grows back', '#d8c8a0'); }
-    if (c.stunT > 0 && c.trFrz) { trEv('frzBroken'); trLog(`${F.name}'s Frenzy is broken`, 'good'); c.trFrz = 0; }
-    c.trCD -= dt * (c.trBlindT > TR.t ? .6 : 1) * (c.trEnr ? F.enrage.k : 1) * (1 + (c.trFrz || 0) * (F.frenzy ? F.frenzy.k : 0));
-    // a cast under way (Mend, Mirror Shell): a stun or a knock-back spoils it
-    if (c.trCast) {
-      if (c.stunT > 0 || Math.hypot(c.kbx || 0, c.kbz || 0) > .08) { trStop(c); continue; }
-      if (TR.t >= c.trCast.end) {
-        const C = c.trCast; c.trCast = null;
-        if (C.k === 'mend') { const o = C.tg; if (trAlive(o)) { const amt = o.maxHp * F.mend.k; o.hp = Math.min(o.maxHp, o.hp + amt); o.trPow = (o.trPow || 0) + F.mend.pow; TR.last.mends++; trLog(`Mend heals ${trNm(o)}`, 'bad'); fxSparkle(o.x, o.y, hitH(o), '#7dff8a'); fxRing(o.x, o.y, .9, '#7dff8a'); if (G.texts) G.texts.push({ x: o.x, z: o.y, h: hitH(o) + .6, s: '+' + Math.round(amt), col: '#7dff8a', life: 1.4, max: 1.4 }); } }
-        else if (C.k === 'shell') { c.trShellT = TR.t + F.shell.dur; trEv('shells'); trSay(c, 'Mirror Shell', '#e8f0ff'); trLog('Mirror Shell is up: magic bounces back', 'bad'); }
-      }
-      continue;
-    }
-    if (F.kind === 'healer') {   // stays behind its charge and mends whoever is hurt most
-      if (c.stunT > 0) continue;
-      const ward = TR.foes.filter(o => trAlive(o) && o !== c).sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0];
-      c.trMendT -= dt;
-      if (ward && c.trMendT <= 0 && ward.hp < ward.maxHp * .97 && trD(c, ward) < 4.5 && !(c.trLockT > TR.t) && c.trMp >= F.mend.mp) {
-        c.trMp -= F.mend.mp; c.trMendT = F.mend.every; c.trCast = { k: 'mend', tg: ward, at: TR.t, end: TR.t + F.mend.cast }; c.lunge = .6;
-        trSay(c, 'Mend…', '#7dff8a');
-        continue;
-      }
-      const U = trAllies(), near = U.length ? U.reduce((b, t) => trD(c, t) < trD(c, b) ? t : b) : null;
-      if (ward) { const a = near ? Math.atan2(ward.x - near.x, ward.y - near.y) : 0; trStep(c, ward.x + Math.sin(a) * 2, ward.y + Math.cos(a) * 2, F.spd, dt); }
-      continue;
-    }
-    if (F.enrage && !c.trEnr && c.hp < c.maxHp * F.enrage.at) { c.trEnr = true; trSay(c, 'Enraged!', '#ff7a5a'); trLog(`${F.name} is enraged`, 'bad'); }
-    // a charge under way: it runs at its mark, whatever the threat; a Taunt or a stun stops it
-    if (c.trRush) {
-      const R = c.trRush, t = R.tg, taunted = c.trTaunt && c.trTaunt.until > TR.t;
-      if (!trUnitAlive(t) || taunted || c.stunT > 0) { c.trRush = null; if (trUnitAlive(t)) { trEv('chargeStop'); trLog(`${taunted ? 'Taunt' : 'A stun'} stops the charge`, 'good'); } continue; }
-      c.trTg = t;
-      if (trD(c, t) > (c.def.r || .34) * (c.def.scl || 1) + TR_UR + .2) trStep(c, t.x, t.y, F.charge.spd, dt);
-      else { c.trRush = null; trEv('charges'); c.lunge = 1; c.atkAt = G.time; c.htAtk = { t0: G.time }; trDmgUnit(t, F.charge.dmg * trPow(c), 'Fixate Charge'); fxQuake(t.x, t.y, 1, 1); trLog(`The charge hits the ${t.trP.cls}`, 'bad'); }
-      continue;
-    }
-    // a big blow winding up: a stun cancels it (a Taunt also stops a charge before it starts)
-    const W = c.trWind;
-    if (W && !W.done) {
-      if (W.tg && !trUnitAlive(W.tg)) { W.done = 1; continue; }
-      if (W.k === 'charge') c.trTg = W.tg;
-      const taunted = W.k === 'charge' && c.trTaunt && c.trTaunt.until > TR.t;
-      if (c.stunT > 0 || taunted) {
-        W.done = 1; c.trNx[W.k] = TR.t + F[W.k].every * .6; trEv('windStop'); if (W.k === 'blow') TR.last.blowsStopped++;
-        trSay(c, TR_WINDN[W.k] + ' cancelled', '#bfe0ff'); trLog(`${TR_WINDN[W.k]} cancelled${taunted ? ' by Taunt' : ''}`, 'good'); continue;
-      }
-      if (TR.t >= W.end) { W.done = 1; c.trNx[W.k] = TR.t + F[W.k].every; trWindLand(c, W); }
-      continue;
-    }
-    if (c.stunT > 0) continue;
-    const tg = c.trTg = trFoeTarget(c); if (!tg) continue;
-    const d = trD(c, tg), reach = (c.def.r || .34) * (c.def.scl || 1) + TR_UR + F.reach, N = c.trNx, due = k => F[k] && TR.t >= N[k];
-    const wind = (k, o) => { c.trWind = Object.assign({ k, at: TR.t, end: TR.t + F[k].warn }, o); c.lunge = .4; if (o.tg) trLog(`${TR_WINDN[k]} winds up on the ${trNm(o.tg)}`); else trSay(c, 'Shriek!', '#ffcf6a'); };
-    if (due('shell') && c.trMp >= F.shell.mp && !(c.trLockT > TR.t)) { c.trMp -= F.shell.mp; N.shell = TR.t + F.shell.every; c.trCast = { k: 'shell', at: TR.t, end: TR.t + F.shell.cast }; trSay(c, 'Mirror Shell…', '#e8f0ff'); continue; }
-    if (due('charge')) { const far = trFarthest(c); if (far) { wind('charge', { tg: far }); continue; } }
-    if (due('brood')) { wind('brood', { tg: null }); continue; }
-    if (due('cone') && d < reach + .5) { wind('cone', { tg, ang: Math.atan2(tg.x - c.x, tg.y - c.y) }); continue; }
-    if (due('shove') && d < reach + .3) { wind('shove', { tg }); continue; }
-    if (due('blow') && d < reach + .3) { const back = F.blow.alt && (c.trBlowN = (c.trBlowN || 0) + 1) % 2 === 0, far = back ? trFarthest(c) : null; wind('blow', far && far !== tg ? { tg: far, back: 1 } : { tg }); continue; }
-    if (due('blight')) {
-      N.blight = TR.t + F.blight.every;
-      const back = trAllies().filter(t => t.trP.role !== 'warrior' && !(t.trPois && t.trPois.until > TR.t));
-      const v = back.length ? back[(TR.last.ev.poison || 0) % back.length] : null;
-      if (v) { c.lunge = .8; G.eprojs.push({ k: 'axe', x: c.x, z: c.y, h: hitH(c) + .2, x0: c.x, z0: c.y, h0: hitH(c) + .2, tx: v.x, tz: v.y, th: .6, t: 0, T: .45, tg: v, dmg: 0, spin: 0 }); TR.pend.push({ at: TR.t + .45, f: () => { if (trAlive(c)) trPoison(v, c); } }); }
-    }
-    if (d > reach) trStep(c, tg.x, tg.y, F.spd * (F.kind === 'add' && c.slowT > 0 ? 1 - (c.slowF || 0) : 1), dt);
-    else if (c.trCD <= 0) { c.trCD = F.rate; trBlow(c, tg, F.dmg * trPow(c)); }
-  }
-}
-function trTick(dt) {
-  TR.t += dt;
-  for (const p of TR.pend) if (TR.t >= p.at) { p.done = 1; p.f(); }
-  TR.pend = TR.pend.filter(p => !p.done);
-  trUnitsTick(dt); trFoesTick(dt); trSeparate();
-  for (const c of TR.foes) if (trAlive(c)) { c.ti = clamp(Math.floor(c.x), 0, COLS - 1); c.tj = clamp(Math.floor(c.y), 0, ROWS - 1); }
-  if (TR.waveQ && TR.waveQ.length) {
-    const W = TR.waveQ[0];
-    if (!TR.foes.some(trAlive) && W.at > TR.t + 3) W.at = TR.t + 3;   // (the field is clear: the next wave comes sooner)
-    if (TR.t >= W.at) {
-      TR.waveQ.shift();
-      for (const [key, x, z] of W.foes) trMakeFoe(key, x, z);
-      const n = (TR_ENC[TR.enc].waves || []).length + 1, k = n - TR.waveQ.length;
-      trLog(`Wave ${k} of ${n}`, 'bad'); if (G.texts) G.texts.push({ x: 5.5, z: 1.5, h: 1.6, s: `Wave ${k} of ${n}`, col: '#ffcf6a', life: 1.8, max: 1.8 });
-    }
-  }
-  if (!TR.foes.some(trAlive) && !(TR.waveQ && TR.waveQ.length)) trEnd(true);
-  else if (!TR.units.some(trUnitAlive)) trEnd(false, 'party');
-  else if (TR.t > (TR_ENC[TR.enc].limit || TR_LIMIT)) trEnd(false, 'time');
-}
-
-/* ---------------- the game's own code, bent for a trial ---------------- */
-(() => {
-  const _up = update;
-  update = function (dt) {
-    if (TR.on && G.state === 'play') {
-      if (TR.stage === 'fight') trTick(dt);
-      else for (const c of TR.foes) if (trAlive(c)) c.trCD = Math.max(c.trCD, .5);
-    }
-    return _up.apply(this, arguments);
-  };
-  const _mc = moveCreep; moveCreep = function (c) { if (TR.on && c.trF) return; return _mc.apply(this, arguments); };
-  const _ct = canTarget;
-  canTarget = function (t, st, c) {
-    if (TR.on && c.trF) { if (c.trSleep || c.dead) return false; if (t.trP && t.trP.role === 'ranged' && !trSees(t, c)) return false; return !c.fly || !!t.def.air; }
-    return _ct.apply(this, arguments);
-  };
-  const _aq = acquire;
-  acquire = function (t, st) {
-    if (TR.on && t.trP) { if (TR.stage !== 'fight') return null; const g = t.trTg; return g && trAlive(g) && canTarget(t, st, g) && inRange(t, st, g) ? g : null; }
-    return _aq.apply(this, arguments);
-  };
-  const _wt = woundTower;
-  woundTower = function (t) {
-    if (!(TR.on && t.trP)) return _wt.apply(this, arguments);
-    t.trDead = true; t.hp = 0;
-    TR.last.lost.push(t.trP.cls);
-    fxSpark(t.x, t.y, .8, '#d04030', 14); fxDust && fxDust(t.x, t.y, 10);
-    trSay(t, t.trP.cls + ' falls', '#ff8a7a'); trLog(`The ${t.trP.cls} falls`, 'bad');
-    G.towers = G.towers.filter(o => o !== t);
-  };
-  if (typeof abilityTick === 'function') { const _at = abilityTick; abilityTick = function (t) { if (TR.on && t.trP) return; return _at.apply(this, arguments); }; }   // (the trial casts their spells)
-  const _mh = towerMaxHp; towerMaxHp = function (t, st) {
-    if (!(TR.on && t && t.trP)) return _mh.apply(this, arguments);
-    const base = TOWER_HP[Math.min(TR_TIER, TOWER_HP.length - 1)], hm = (st && st.hpM) || 1;   // a level adds 20% health, not the game's tier jump
-    return Math.round(base * (1 + .1 * Math.max(0, t.tier - TR_TIER)) * (1 + (hm - 1) * .5) * (t.trP.hpK || 1));
-  };
-  const _es = effStats; effStats = function (t) {
-    const st = _es.apply(this, arguments);
-    if (TR.on && t && t.trP && t.trDmg0 && st && st.dmg) st.dmg = t.trDmg0 * (1 + (st.dmg / t.trDmg0 - 1) * .35);   // (and damage grows about a third as fast as in the main game)
-    return st;
-  };
-  const _wc = waveCleared; waveCleared = function () { if (TR.on) return; return _wc.apply(this, arguments); };
-  const _hu = hurt;
-  hurt = function (c, amt, type, src) {
-    if (!(TR.on && TR.stage === 'fight' && c && c.trF && src && src.trP)) return _hu.apply(this, arguments);
-    if (c.trShellT > TR.t && type === 'magic' && TR.cur) {   // Mirror Shell: a spell's magic bounces back at its caster
-      const back = amt * trVuln(c); trEv('reflected', back); trSay(c, 'Reflected', '#e8f0ff'); const cur = TR.cur; TR.cur = null; trDmgUnit(src, back, 'Mirror Shell'); TR.cur = cur; return;
-    }
-    const a = [...arguments]; a[1] = amt * trVuln(c) * (c.trPlates > 0 ? c.trF.hide.k : 1);
-    const h0 = c.hp, r = _hu.apply(this, a), lost = Math.max(0, h0 - (c.dead ? 0 : c.hp));
-    if (lost > 0) {
-      c.trThr.set(src, (c.trThr.get(src) || 0) + lost * (src.trP.thrK || 1) * (c.trF.hateRanged && src.trP.role !== 'warrior' ? c.trF.hateRanged : 1));
-      trStat(TR.cur || src.trP.u + ':atk').dmg += lost;
-    }
-    return r;
-  };
-  if (typeof drawSelection === 'function') { const _ds = drawSelection; drawSelection = function () { const r = _ds.apply(this, arguments); if (TR.on) try { trGround(); } catch (e) {} return r; }; }
-  if (typeof drawTexts === 'function') { const _dt = drawTexts; drawTexts = function () { const r = _dt.apply(this, arguments); if (TR.on) try { trLabels(); } catch (e) {} return r; }; }
-})();
-
-(() => {
-  if (typeof ageLocked === 'function') { const _al = ageLocked; ageLocked = function (t) { if (TR.on && t && t.trP) return false; return _al.apply(this, arguments); }; }
-  if (typeof talLocked === 'function') { const _tl = talLocked; talLocked = function () { if (TR.on) return false; return _tl.apply(this, arguments); }; }
-  if (typeof onSave === 'function') { const _os = onSave; onSave = function () { if (TR.on) return; return _os.apply(this, arguments); }; }   // (a trial never writes over the real run's save)
-})();
-/* ---------------- drawn on the field ---------------- */
-function trGround() {
-  if (typeof QG === 'undefined') return;
-  const dots = (x0, z0, x1, z1, col, w = .05, gap = .34) => { const L = Math.hypot(x1 - x0, z1 - z0); for (let s = 0; s < L; s += gap) { const u = s / L; QG.ground(x0 + (x1 - x0) * u, z0 + (z1 - z0) * u, .035, w, w, col, 5, 0); } };
-  const ring = (x, z, r, col, w) => { const n = Math.max(16, Math.round(r * 18)); for (let k = 0; k < n; k++) { const a = k / n * Math.PI * 2; QG.ground(x + Math.sin(a) * r, z + Math.cos(a) * r, .035, w || .055, w || .055, col, 5, 0); } };
-  for (const c of TR.foes) {
-    if (!trAlive(c)) continue;
-    const W = c.trWind && !c.trWind.done ? c.trWind : null, k = W ? clamp((TR.t - W.at) / (W.end - W.at), 0, 1) : 0;
-    if (TR.stage === 'fight' && c.trTg && trUnitAlive(c.trTg) && !c.trF.mend && !(W && W.k === 'charge') && !c.trRush) dots(c.x, c.y, c.trTg.x, c.trTg.y, [1, .3, .22, .55], .05, .3);   // whom it attacks
-    if (W && W.k === 'blow' && trUnitAlive(W.tg)) {   // Crushing Blow: the ring closes on its mark
-      const sp = c.trF.blow.splash;
-      QG.ground(W.tg.x, W.tg.y, .03, sp, sp, [.95, .2, .12, .12 + .25 * k], 2, 0);
-      ring(W.tg.x, W.tg.y, sp, [1, .3, .2, .9], .06); ring(W.tg.x, W.tg.y, sp * (1 - k) + .05, [1, .55, .3, .9], .06);
-    }
-    if (W && W.k === 'cone') {   // Frontal Cleave: the cone fills as it comes
-      const K = c.trF.cone, a = .2 + .4 * k;
-      for (let r = .55; r <= K.r; r += .3) { const n = Math.max(3, Math.round(r * K.arc * 2 / .28)); for (let q = 0; q <= n; q++) { const u = -K.arc + 2 * K.arc * q / n; QG.ground(c.x + Math.sin(W.ang + u) * r, c.y + Math.cos(W.ang + u) * r, .03, .2, .2, [.95, .22, .14, a], 2, 0); } }
-      const ec = [1, .35, .25, .9]; dots(c.x, c.y, c.x + Math.sin(W.ang - K.arc) * K.r, c.y + Math.cos(W.ang - K.arc) * K.r, ec); dots(c.x, c.y, c.x + Math.sin(W.ang + K.arc) * K.r, c.y + Math.cos(W.ang + K.arc) * K.r, ec);
-    }
-    if ((W && W.k === 'charge' && trUnitAlive(W.tg)) || (c.trRush && trUnitAlive(c.trRush.tg))) {   // Fixate Charge: a bold line to its mark
-      const t = W && W.k === 'charge' ? W.tg : c.trRush.tg; dots(c.x, c.y, t.x, t.y, [1, .5, .15, .95], .1, .22); ring(t.x, t.y, .55, [1, .5, .15, .95], .07);
-    }
-    if (W && W.k === 'brood') ring(c.x, c.y, .9 + 1.4 * k, [1, .8, .3, .8], .07);
-    if (W && W.k === 'shove' && trUnitAlive(W.tg)) { ring(W.tg.x, W.tg.y, .62, [1, .6, .3, .9], .07); dots(c.x, c.y, W.tg.x, W.tg.y, [1, .6, .3, .9], .08, .2); }
-    if (c.trShellT > TR.t) { ring(c.x, c.y, (c.def.r || .4) * (c.def.scl || 1) + .45, [.9, .95, 1, .95], .08); QG.ground(c.x, c.y, .03, 1.1, 1.1, [.8, .9, 1, .14], 2, 0); }
-    if (c.trCast) { const q = clamp((TR.t - c.trCast.at) / (c.trCast.end - c.trCast.at), 0, 1); ring(c.x, c.y, .9 - .5 * q, c.trCast.k === 'mend' ? [.5, 1, .55, .9] : [.85, .9, 1, .9], .06); }
-  }
-  for (const t of TR.units) if (trUnitAlive(t)) {
-    if (t.trWard && t.trWard.until > TR.t && t.trWard.amt > 0) ring(t.x, t.y, .5, [.6, .85, 1, .8], .05);
-    if (t.trDR && t.trDR.until > TR.t) ring(t.x, t.y, .58, [.9, .95, 1, .9], .07);
-    if (t.trPois && t.trPois.until > TR.t) { QG.ground(t.x, t.y, .03, .55, .55, [.45, 1, .3, .22], 2, 0); ring(t.x, t.y, .45, [.5, 1, .3, .85], .05); }
-  }
-  const S = G.sel && G.sel.ref; if (S && (S.trP || S.trF) && (S.trP ? trUnitAlive(S) : trAlive(S))) ring(S.x, S.y, (S.trF ? (S.def.r || .34) * (S.def.scl || 1) + .3 : .5), [1, .85, .35, .9], .05);   // what is selected
-}
-let TR_LBL = null;
-function trLabels() {
-  if (!TR_LBL) { TR_LBL = document.createElement('div'); TR_LBL.id = 'trLbl'; document.body.appendChild(TR_LBL); }
-  const out = [];
-  const cr = document.getElementById('cv').getBoundingClientRect();   // (the canvas sits right of the panel)
-  const lab = (x, z, h, html, cls) => { const p = toScreen(x, h, z); if (p && p.ok !== false) out.push(`<div class="trL ${cls || ''}" style="left:${(cr.left + p.x).toFixed(1)}px;top:${(cr.top + p.y).toFixed(1)}px">${html}</div>`); };
-  for (const c of TR.foes) {
-    if (!trAlive(c)) continue;
-    const h = (c.def.r || .34) * (c.def.scl || 1) * 1.7 + .2;
-    let s = c.trF.name;
-    const tags = [c.trEnr ? 'Enraged' : '', c.trBlowK ? `Blows +${Math.round(c.trBlowK * 100)}%` : '', c.trPow ? 'Mended ×' + Math.round(c.trPow / .15) : '', c.trPlates > 0 ? `Plates ${c.trPlates}` : '', c.trFrz ? `Frenzy ×${c.trFrz}` : '', c.trShellT > TR.t ? 'Mirror Shell' : ''].filter(Boolean);
-    if (tags.length) s = `<b class="zz">${tags.join(' · ')}</b>` + s;
-    if (c.trMpMax) s += `<i class="mb"><i style="width:${(c.trMp / c.trMpMax * 100).toFixed(0)}%"></i></i>`;
-    if (c.trCast) { const k = clamp((TR.t - c.trCast.at) / (c.trCast.end - c.trCast.at), 0, 1); s += `<i class="cb"><i style="width:${(k * 100).toFixed(0)}%"></i></i>`; }
-    lab(c.x, c.y, h, s, 'foe');
-  }
-  for (const t of TR.units) if (trUnitAlive(t)) lab(t.x, t.y, -.25, `${t.trP.cls}${t.trOOM ? ' <b class="oom">no mana</b>' : ''}${t.trPois && t.trPois.until > TR.t ? ' <b class="pz">poisoned</b>' : ''}<i class="mb"><i style="width:${(t.trMp / t.trMpMax * 100).toFixed(0)}%"></i></i>`, 'ally');
-  TR_LBL.innerHTML = out.join('');
-}
-
-/* ---------------- the panel ---------------- */
-const trEsc = s => String(s).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]);
-function trPanel() {
-  let P = document.getElementById('trPanel');
-  if (!P) { P = document.createElement('aside'); P.id = 'trPanel'; document.body.appendChild(P); P.addEventListener('click', trPanelClick); }
-  const E = TR_ENC[TR.enc], att = TR.att[E.id] || 0, form = TR.stage === 'form';
-  const tabs = TR_ENC.map((e, k) => `<button class="trTab${k === TR.enc ? ' on' : ''}${e.mob ? ' mob' : ''}" data-enc="${k}"${trOpenEnc(k) ? '' : ' disabled'}><b>${['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII', 'XIII'][k] || k + 1}</b>${e.name}${TR.best[e.id] != null ? ' <span class="ok">✓</span>' : ''}</button>`).join('');
-  const cards = E.cards.map(([n, L]) => `<div class="trCard"><b>${n}</b>${L.map(s => `<span>${s}</span>`).join('')}</div>`).join('');
-  const party = TR_PARTY.map(p => {
-    const L = trLoad(p), t = TR.units.find(u => u.trP === p), nm = t ? t.def.name : p.u;
-    const chips = p.pool.map(id => { const S = TR_SP[id], on = L.includes(id); return `<button class="trC${on ? ' on' : ''}" data-u="${p.u}" data-sp="${id}"${form ? '' : ' disabled'} title="${trEsc(S.what)}"><b>${S.name}${S.sticky ? ' <em>sticky</em>' : ''}</b><i>${S.when}</i><u>${S.what}</u></button>`; }).join('');
-    return `<li><div class="trU"><b>${p.cls}</b><span>${nm}</span><small>${L.length}/3</small></div><div class="trCs">${chips}</div></li>`;
-  }).join('');
-  const inP = trPartyFor(E), price = trPrice();
-  const roster = TR_PARTY.map(p => {
-    const nm = trEsc(TOWERS[trSlotOf(p.u)] ? TOWERS[trSlotOf(p.u)].name : p.u);
-    if (!trOwns(p.u)) return `<button class="trR buy" data-buy="${p.u}"${form && (G.gold || 0) >= price ? '' : ' disabled'}><b>${nm}</b><span>${p.cls}</span><small>Buy · ${price} gold</small></button>`;
-    const on = inP.includes(p.u), pts = trPts(p.u);
-    return `<button class="trR${on ? ' on' : ''}" data-bench="${p.u}"${form ? '' : ' disabled'}><b>${nm}</b><span>${p.cls} · level ${trLv(p.u)}</span><small>${on ? 'In the party' : 'Benched'}${pts ? ` · <em>${pts} spell point${pts > 1 ? 's' : ''}</em>` : ''}</small></button>`;
-  }).join('');
-  let res = '';
-  if (TR.stage === 'won') res = `<div class="trRes won"><b>Cleared in ${TR.endT.toFixed(1)}s</b>${trSpoilsHTML()}${trDebrief()}</div>`;
-  else if (TR.stage === 'lost') res = `<div class="trRes lost"><b>${TR.why === 'time' ? 'Out of time' : 'The party fell'}</b> at ${TR.endT.toFixed(1)}s${trDebrief()}</div>`;
-  const btn = form ? (TR.short > 0 ? `<button class="trGo" disabled>Brings ${E.size || 4} units</button>` : `<button class="trGo" data-act="fight">Fight</button>`) : TR.stage === 'fight' ? `<button class="trGo alt" data-act="reset">Stop</button>` : `<button class="trGo" data-act="reset">${TR.stage === 'won' ? 'Again' : 'Try again'}</button>`;
-  P.innerHTML = `<nav class="trTabs">${tabs}</nav>
-    <div class="trHead"><h2>${E.title}</h2><p>${E.blurb}</p><p class="trPurse"><b>${G.gold | 0}</b> gold${G.tp > 0 ? ` · <b>${G.tp}</b> talent points` : ''}${G.loot && G.loot.length ? ` · ${G.loot.length} in the bag` : ''}</p></div>
-    <div class="trCards">${cards}</div>
-    <div class="trRoster">${roster}</div>
-    <div class="trBot">${btn}<button class="trSpd" data-act="speed">${G.speed || 1}×</button>${att ? `<small>Attempt ${att}</small>` : ''}</div>
-    ${TR.stage === 'fight' ? `<div class="trRes"><b>Fighting…</b> <span id="trClock">0.0s</span><ul id="trLog"></ul></div>` : res}
-    <p class="trHint">${form ? 'Click a unit, then a spell on its command card to swap it.' : ''}</p>
-    ${TR.dev ? '' : `<button class="trNew" data-act="new">${TR.newAsk ? 'Start over? Click again' : 'New campaign'}</button>`}`;
-  trLogDraw();
-}
-function trLogDraw() {
-  const el = document.getElementById('trLog'); if (!el) return;
-  el.innerHTML = TR.log.slice(-7).reverse().map(e => `<li class="${e.k}"><i>${e.t.toFixed(0)}s</i>${e.s}</li>`).join('');
-}
-function trDebrief() {
-  const L = TR.last, out = [];
-  const num = v => v >= 1000 ? (v / 1000).toFixed(1) + 'k' : Math.round(v);
-  for (const t of TR.units) {
-    const p = t.trP, row = [];
-    const a = TR.st[p.u + ':atk']; if (a && a.dmg) row.push(`Attacks ${num(a.dmg)}`);
-    for (const id of t.trSp) {
-      const s = TR.st[p.u + ':' + id], S = TR_SP[id];
-      if (!s || !s.n) { row.push(`<span class="nil">${S.name}: never cast</span>`); continue; }
-      const bits = [`×${s.n}`];
-      if (s.dmg) bits.push(num(s.dmg) + ' dmg'); if (s.heal) bits.push(num(s.heal) + ' healed'); if (s.soak) bits.push(num(s.soak) + ' soaked');
-      if (s.stop) bits.push(s.stop + ' stopped'); if (s.tnt) bits.push(s.tnt + ' taunts');
-      row.push(`${S.name} ${bits.join(', ')}`);
-    }
-    out.push(`<li><b>${p.cls}${L.lost.includes(p.cls) ? ' <span class="dead">fell</span>' : ''}</b>${row.join(' · ')}</li>`);
-  }
-  const f = [], E = L.ev, num2 = v => v >= 1000 ? (v / 1000).toFixed(1) + 'k' : Math.round(v);
-  if (L.mends || L.stopped) f.push(`Casts landed ${L.mends + (E.shells || 0)}, stopped ${L.stopped}`);
-  if (L.blows) f.push(`Crushing Blows landed ${L.blows}`);
-  if (E.windStop) f.push(`Big blows cancelled ${E.windStop}`);
-  if (E.adds) f.push(`Adds that came ${E.adds}`);
-  if (E.sapped) f.push(`Healer mana eaten by Sappers ${Math.round(E.sapped)}`);
-  if (E.shoves) f.push(`Shoves ${E.shoves}`);
-  if (E.poison) f.push(`Poisonings ${E.poison}${E.spread ? ` (${E.spread} spread)` : ''}${E.cleansed ? `, cleansed ${E.cleansed}` : ''}`);
-  if (E.plates) f.push(`Plates cracked ${E.plates}`);
-  if (E.reflected) f.push(`Magic reflected back at you ${num2(E.reflected)}`);
-  if (E.charges || E.chargeStop) f.push(`Charges landed ${E.charges || 0}${E.chargeStop ? `, stopped ${E.chargeStop}` : ''}`);
-  if (E.frz) f.push(`Highest Frenzy ×${E.frz}`);
-  if (E.drained) f.push(`Foe mana drained ${num2(E.drained)}`);
-  for (const k in L.oom) f.push(`The ${k} ran out of mana at ${L.oom[k].toFixed(0)}s`);
-  const hurt = Object.entries(L.hurt).sort((a, b) => b[1] - a[1]).slice(0, 3); if (hurt.length) f.push('Damage taken: ' + hurt.map(([k, v]) => `${k} ${num2(v)}`).join(', '));
-  if (L.switches) f.push(`Target switches ${L.switches}`);
-  return (TR.stage === 'lost' ? `<p class="trCause">${trCause()}</p>` : '') + `<ul class="trDb">${out.join('')}</ul><ul>${f.map(s => `<li>${s}</li>`).join('')}</ul>`;
-}
-// the one thing that beat you, so the next loadout has something to answer
-function trSpoilsHTML() {
-  const S = TR.spoils; if (!S || TR.stage !== 'won') return '';
-  return `<div class="trSpoil"><b>Spoils</b> ${S.gold} gold${S.items.map(it => ` · <span class="r${it.rar}">${trEsc(gearName(it))}</span>`).join('')}${S.tp ? ` · ${S.tp} talent points` : ''}${S.lesson ? `<br><b>New spells</b> ${S.lesson.join(', ')}` : ''}</div>`;
-}
-function trCause() {
-  const L = TR.last, E = L.ev, first = L.lost[0], hOOM = L.oom.Healer;
-  if (L.mends >= 3) return `${L.mends} Mends landed unanswered: Brakka hit ${L.mends * 15}% harder by the end.`;
-  if (hOOM != null && hOOM < TR.endT - 3) return `The Healer ran out of mana at ${hOOM.toFixed(0)}s.`;
-  if (TR.why === 'time') return 'Out of time: the party could not bring it down.';
-  const top = Object.entries(L.hurt).filter(([k]) => k !== 'Attacks').sort((a, b) => b[1] - a[1])[0];
-  if (E.reflected > 600) return `Mirror Shell sent ${Math.round(E.reflected)} of your own magic back at you.`;
-  if (top && top[1] > 500) return `${top[0]} did the most harm: ${Math.round(top[1])} damage${first ? `, and the ${first} fell first` : ''}.`;
-  if (first && first !== 'Warrior') return `The ${first} fell first, then the rest.`;
-  return 'The Warrior fell under the blows.';
-}
-function trPanelClick(ev) {
-  const b = ev.target.closest('button'); if (!b || b.disabled) return;
-  if (b.dataset.act !== 'new') TR.newAsk = false;
-  if (b.dataset.enc != null) { if (!trOpenEnc(+b.dataset.enc)) return; TR.enc = +b.dataset.enc; trSetup(); return; }
-  if (b.dataset.buy) { if (trBuy(b.dataset.buy)) trSetup(); return; }
-  if (b.dataset.bench) {
-    if (TR.stage !== 'form') return;
-    const u = b.dataset.bench, B = TR.camp.bench, k = B.indexOf(u);
-    if (k >= 0) { B.splice(k, 1); const E = TR_ENC[TR.enc], on = trPartyFor(E); if (on.length > (E.size || 4)) {} }
-    else B.push(u);
-    // a fight that is full: bringing one benches the last of the others
-    const E = TR_ENC[TR.enc], own = TR_PARTY.filter(p => trOwns(p.u) && !B.includes(p.u)).map(p => p.u);
-    if (k >= 0 && own.length > (E.size || 4)) { const drop = own.filter(x => x !== u).pop(); if (drop) B.push(drop); }
-    trSave(); trSetup(); return;
-  }
-  if (b.dataset.sp) {
-    if (TR.stage !== 'form') return;
-    const p = TR_PARTY.find(q => q.u === b.dataset.u), L = trLoad(p).slice(), id = b.dataset.sp, k = L.indexOf(id);
-    if (k >= 0) { if (L.length > 1) L.splice(k, 1); else return; }
-    else { if (L.length >= 3) L.shift(); L.push(id); }   // (a fourth pick replaces the oldest)
-    TR.load[p.u] = L;
-    if (L.length === 3) trSetup(); else trPanel();
-    return;
-  }
-  const a = b.dataset.act;
-  if (a === 'fight') trFight();
-  else if (a === 'reset') trSetup();
-  else if (a === 'new') { if (TR.newAsk) { TR.newAsk = false; trNewCampaign(); } else { TR.newAsk = true; trPanel(); } }
-  else if (a === 'speed') { G.speed = TR.speed = (G.speed || 1) >= 3 ? 1 : (G.speed || 1) + 1; trPanel(); }
-}
-window.addEventListener('keydown', ev => {
-  if (!TR.on || /INPUT|TEXTAREA/.test((ev.target && ev.target.tagName) || '')) return;
-  const k = ev.key.toLowerCase();
-  if (k === ' ' || k === 'f' || k === 'r' || k === 'x') { ev.stopImmediatePropagation(); ev.preventDefault(); }
-  if (k === ' ' || k === 'f') { if (TR.stage === 'form') trPanelClick({ target: { closest: () => ({ dataset: { act: 'fight' } }) } }); else trSetup(); }
-  else if (k === 'r') trSetup();
-  else if (k === 'x') trPanelClick({ target: { closest: () => ({ dataset: { act: 'speed' } }) } });
-}, true);
-setInterval(() => { if (TR.on && TR.stage === 'fight') { const e = document.getElementById('trClock'); if (e) e.textContent = TR.t.toFixed(1) + 's'; } }, 100);
-
-/* ---------------- the command card: the party, each unit's three spells (Q W E), and the swap picker ---------------- */
-const TR_ICON = { taunt: 'so_rebuke', cleave: 'so_crush', execute: 'ch_headsman', shieldwall: 'so_aegis', sunder: 'sunder', rally: 'rally',
-  aimed: 'aimedshot', volley: 'so_hail', bane: 'wb_oathhunt', mark: 'mark', pin: 'wb_pinbolt',
-  bind: 'so_bind', shackle: 'so_shackle', flare: 'so_flare', smite: 'so_sunlance',
-  mend: 'so_grail', renew: 'renewal', ward: 'wb_wardflare', smoke: 'so_smoke', embers: 'so_embers' };
-const trSpKey = id => typeof UI_ART !== 'undefined' && UI_ART[TR_ICON[id]] ? `a:${TR_ICON[id]}:1` : 'g:gem:b8923e:2';
-const trShort = id => ({ taunt: 'Call Out', shieldwall: 'Hold', sunder: 'Crack', cleave: 'Arc', execute: 'End It', rally: 'Form Up', secondwind: 'Flask', aimed: 'Draw', volley: 'Storm', bane: 'Bane', mark: 'Quarry', pin: 'Pin', siphon: 'Drain', bind: 'Bind', shackle: 'Shackles', flare: 'Flare', smite: 'Spike', manaburn: 'Scorch', mend: 'Wounds', renew: 'Grace', smoke: 'Smoke', embers: 'Embers', purify: 'Clear', clarity: 'Clarity', unveil: 'Unveil', ward: 'Ward' })[id] || TR_SP[id].name;
-const TR_NUM = { cleave: [150, 'damage to each'], execute: [650, 'damage'], sunder: [50, 'damage'], aimed: [240, 'damage'], volley: [120, 'damage to each'],
-  bane: [180, 'damage'], pin: [60, 'damage'], smite: [170, 'holy damage'], embers: [110, 'fire damage to each'], mend: [190, 'healing'],
-  renew: [288, 'healing over 8s'], smoke: [50, 'healing to each'] };
-function trTipHTML(id, foot, t) {
-  const S = TR_SP[id], N = TR_NUM[id], num = N ? ` ${Math.round(N[0] * (t ? trPw(t) : 1))} ${N[1]}.` : '';
-  return spellTipHTML(null, null, { plain: { name: S.name, desc: S.what + '.' + num, cost: S.mp ? `${S.mp} mana` : 'No mana', range: S.sticky ? 'Sticky' : '', cast: '', cd: S.cd + 's cooldown' }, foot: ['When: ' + S.when].concat(foot || []) });
-}
-function trSpSlot(t, n) {
-  const id = t.trSp[n], S = TR_SP[id], form = TR.stage === 'form', fight = TR.stage === 'fight';
-  const left = () => Math.max(0, (t.trCd[id] || 0) - TR.t), cdNow = fight && left() > 0;
-  return { key: trSpKey(id), lbl: trShort(id), on: !t.trDead, auto: fight, hk: 'QWE'[n], trSp: { id, t, n },
-    active: !!(TR.pick && TR.pick.t === t && TR.pick.n === n), pulse: form && ((!TR.picked && t.trN === 0 && n === 0) || (n === 0 && trPts(t.trP.u) > 0 && t.trP.pool.some(k => trSpState(t.trP.u, k).s === 'learn'))),
-    cd: cdNow, cost: cdNow ? Math.ceil(left()) + 's' : S.mp ? S.mp : null, costCls: cdNow ? null : 'mana',
-    cdOf: fight ? () => clamp(left() / S.cd, 0, 1) : null, left: fight ? left : null,
-    name: S.name, act: () => { if (TR.stage === 'form') trPickOpen(t, n); } };
-}
-function trPartySlot(t) {
-  return { key: `t:${t.type}:${t.tier}`, lbl: t.trP.cls, on: !t.trDead, cost: TR.stage === 'form' && trPts(t.trP.u) ? '+' + trPts(t.trP.u) : null, name: `${t.def.name}: ${t.trSp.map(id => TR_SP[id].name).join(', ')}`, act: () => { TR.selN = t.trN; select('tower', t); } };
-}
-function trGoSlot() {
-  const f = TR.stage === 'form', w = TR.stage === 'fight';
-  return { key: 'horn', lbl: f ? 'Fight' : w ? 'Stop' : 'Again', on: true, pulse: f, hk: 'Space', name: f ? 'Start the fight' : w ? 'Stop and reset' : 'Reset for another go',
-    act: () => trPanelClick({ target: { closest: () => ({ dataset: { act: f ? 'fight' : 'reset' } }) } }) };
-}
-(() => {
-  const _sn = slotsNow;
-  slotsNow = function () {
-    if (!(TR.on && G.state === 'play')) return _sn.apply(this, arguments);
-    const s = Array(12).fill(null), sel = G.sel, t = sel && sel.kind === 'tower' && sel.ref && sel.ref.trP ? sel.ref : null;
-    if (t) {
-      for (let n = 0; n < 3; n++) s[n] = trSpSlot(t, n);
-      TR.units.forEach((u, k) => { s[4 + k] = trPartySlot(u); if (u === t) s[4 + k].active = true; });
-      const idle = TR.stage !== 'fight', uc = upgradeCost(t);
-      s[3] = uc ? { key: `u:${t.type}:${t.tier + 1}`, cost: uc, lbl: 'Level', on: idle && G.gold >= uc, pulse: idle && G.gold >= uc, name: `Level ${trLv(t.trP.u) + 1}: more health, harder spells and a spell point`, hk: 'U', act: () => { if (!idle) return onToast('Not during a fight.'); if (upgrade(t)) { t.st = effStats(t); t.hp = t.maxHp; TR.camp.pts[t.trP.u] = trPts(t.trP.u) + 1; trKeep(); trSay(t, '+1 spell point', '#ffe08a'); trPanel(); markDirty(); } } }
-                : { key: 'g:ascend:c9971f:4', lbl: 'Max', on: false, name: 'At its highest tier', act: () => {} };
-      s[8] = { key: typeof UI_ART !== 'undefined' && UI_ART.gear ? 'a:gear:1' : 'g:gem:b8923e:2', lbl: 'Gear', on: idle, pulse: idle && (G.lootNew || 0) > 0, name: 'Gear: its items, stats and spells', hk: 'G', act: () => { if (!idle) return onToast('Not during a fight.'); if (typeof openGearPanel === 'function') openGearPanel(t); } };
-      s[9] = { key: typeof UI_ART !== 'undefined' && UI_ART.crown ? 'a:crown:1' : 'g:star:e8c56a:3', lbl: 'Talents', cost: G.tp > 0 ? G.tp : null, on: idle, pulse: idle && G.tp > 0, name: 'Talents', hk: 'T', act: () => { if (!idle) return onToast('Not during a fight.'); openTalents(t.type); } };
-      s[10] = { key: 'x', lbl: 'Back', on: true, name: 'Deselect', hk: 'Esc', act: deselect };
-    } else TR.units.forEach((u, k) => { s[4 + k] = trPartySlot(u); });
-    s[11] = trGoSlot();
-    return s;
-  };
-  const _sh = showSpellHud;
-  showSpellHud = function (btn, k) {
-    const sl = TR.on && card[k] && card[k].slot;
-    if (sl && sl.trSp) { if (TR.pick) return; const { id, t } = sl.trSp; spellTipShow(btn, trTipHTML(id, TR.stage === 'form' ? ['Click to swap it for another spell.'] : [], t), { k, id: 'tr:' + id, owner: t }); return; }
-    return _sh.apply(this, arguments);
-  };
-})();
-// the picker (as in Diablo IV): it opens above the slot, shows the unit's whole pool, and a pick takes the slot (one already in another slot trades places)
-let TR_PICK = null;
-function trPickClose() { TR.pick = null; if (TR_PICK) TR_PICK.hidden = true; if (typeof markDirty === 'function') try { markDirty(); } catch (e) {} }
-function trPickOpen(t, n) {
-  if (TR.pick && TR.pick.t === t && TR.pick.n === n) { trPickClose(); return; }
-  if (typeof hideSpellHud === 'function') hideSpellHud();
-  TR.pick = { t, n }; TR.picked = true;
-  if (!TR_PICK) {
-    TR_PICK = document.createElement('div'); TR_PICK.id = 'trPick'; document.body.appendChild(TR_PICK);
-    TR_PICK.addEventListener('click', ev => { const b = ev.target.closest('[data-pk]'); if (b) trPickTake(b.dataset.pk); else if (ev.target.closest('.pkX')) trPickClose(); });
-    TR_PICK.addEventListener('pointerover', ev => { const b = ev.target.closest('[data-pk]'), d = TR_PICK.querySelector('.pkD'); if (b && d && TR.pick) { const st = trSpState(TR.pick.t.trP.u, b.dataset.pk); d.innerHTML = trTipHTML(b.dataset.pk, st.why ? [st.why] : [], TR.pick.t); } });
-  }
-  const p = t.trP;
-  const pts = trPts(p.u), book = p.pool.slice().sort((a, b) => ((TR_BOOK[p.u][a] || {}).row || 1) - ((TR_BOOK[p.u][b] || {}).row || 1));
-  TR_PICK.innerHTML = `<div class="pkH"><b>${p.cls}</b> · level ${trLv(p.u)} · slot ${'QWE'[n]}${pts ? ` · <em>${pts} spell point${pts > 1 ? 's' : ''}</em>` : ''}<button class="pkX" aria-label="Close">×</button></div>
-    <div class="pkG">${book.map(id => { const at = t.trSp.indexOf(id), st = trSpState(p.u, id); return `<button data-pk="${id}" class="${at === n ? 'cur' : at >= 0 ? 'eq' : ''} ${st.s}"><canvas width="96" height="96"></canvas><span>${trShort(id)}</span>${at >= 0 ? `<em>${'QWE'[at]}</em>` : st.s === 'lock' ? `<em class="lk">${trEsc(st.why.replace(/^Beat (The )?/, ''))}</em>` : st.s === 'learn' ? '<em class="ln">Learn</em>' : ''}</button>`; }).join('')}</div>
-    <div class="pkD wtip">${trTipHTML(t.trSp[n], [], t)}</div>`;
-  TR_PICK.querySelectorAll('[data-pk]').forEach(b => { try { iconPaint(b.querySelector('canvas'), trSpKey(b.dataset.pk)); } catch (e) {} });
-  TR_PICK.hidden = false;
-  const btn = card[n] && card[n].btn, r = btn ? btn.getBoundingClientRect() : { left: 20, top: innerHeight - 20 };
-  const w = TR_PICK.offsetWidth, h = TR_PICK.offsetHeight;
-  TR_PICK.style.left = clamp(r.left, 8, innerWidth - w - 8) + 'px'; TR_PICK.style.top = Math.max(8, r.top - h - 10) + 'px';
-  if (typeof markDirty === 'function') markDirty();
-}
-function trPickTake(id) {
-  const P = TR.pick; if (!P || TR.stage !== 'form') return;
-  const { t, n } = P, L = t.trSp.slice(), at = L.indexOf(id), st = trSpState(t.trP.u, id);
-  if (st.s === 'lock' || st.s === 'open') { onToast(st.why); return; }
-  if (st.s === 'learn') { trLearn(t.trP.u, id); trSay(t, 'Learned ' + TR_SP[id].name, '#ffe08a'); }
-  if (at === n) { trPickClose(); return; }
-  if (at >= 0) L[at] = L[n];   // already in another slot: the two trade places
-  L[n] = id;
-  TR.load[t.trP.u] = L; t.trSp = L.slice(); for (const k of L) if (t.trCd[k] == null) t.trCd[k] = 1 + t.trN * .35; trSave();
-  if (typeof sfx === 'function') try { sfx('click'); } catch (e) {}
-  trPickClose(); trPanel();
-}
-window.addEventListener('pointerdown', ev => { if (TR.pick && TR_PICK && !TR_PICK.contains(ev.target) && !(ev.target.closest && ev.target.closest('.cmd'))) trPickClose(); }, true);
-window.addEventListener('keydown', ev => { if (TR.pick && ev.key === 'Escape') { ev.stopImmediatePropagation(); trPickClose(); } }, true);
-
-function trPickAt(ev) {
-  if (typeof pickGround !== 'function') return null;
-  const g = pickGround(ev.clientX, ev.clientY); if (!g) return null;
-  let best = null, bd = .75;
-  for (const t of TR.units) if (trUnitAlive(t)) { const d = Math.hypot(t.x - g.x, t.y - g.y); if (d < bd) { bd = d; best = t; } }
-  if (best) return { kind: 'tower', ref: best };
-  for (const c of TR.foes) if (trAlive(c)) { const d = Math.hypot(c.x - g.x, c.y - g.y), r = (c.def.r || .34) * (c.def.scl || 1) + .45; if (d < r && d < bd + r) { bd = d; best = c; } }
-  return best ? { kind: 'creep', ref: best } : null;
-}
-let TR_EAT = false;
-window.addEventListener('pointerdown', ev => {
-  if (!TR.on || !ev.target || ev.target.id !== 'cv' || ev.button !== 0) return;
-  const h = trPickAt(ev); if (!h) return;
-  ev.stopImmediatePropagation(); ev.preventDefault(); TR_EAT = true;
-  if (h.kind === 'tower') TR.selN = h.ref.trN;
-  select(h.kind, h.ref);
-}, true);
-for (const k of ['pointerup', 'click']) window.addEventListener(k, ev => { if (TR_EAT && ev.target && ev.target.id === 'cv') { ev.stopImmediatePropagation(); ev.preventDefault(); if (k === 'click') TR_EAT = false; } }, true);
-const trBar = (f, cls) => `<i class="trBar ${cls}"><i style="width:${(clamp(f, 0, 1) * 100).toFixed(0)}%"></i></i>`;
-function trInfoHTML(o) {
-  if (o.trP) {
-    const t = o, rows = t.trSp.map((id, n) => { const S = TR_SP[id], left = Math.max(0, (t.trCd[id] || 0) - TR.t); return `<li><b>${'QWE'[n]}</b> ${S.name}<span>${S.mp ? S.mp + ' mana' : '—'} · ${TR.stage === 'fight' ? (left > 0 ? left.toFixed(0) + 's' : 'ready') : S.cd + 's'}</span></li>`; }).join('');
-    const st = [t.trPois && t.trPois.until > TR.t ? 'Poisoned' : '', t.trWard && t.trWard.until > TR.t && t.trWard.amt > 0 ? `Ward ${Math.round(t.trWard.amt)}` : '', t.trDR && t.trDR.until > TR.t ? 'Shield Wall' : '', t.trOOM ? 'Out of mana' : ''].filter(Boolean).join(' · ');
-    return `<div class="trInfo"><div class="h"><b>${t.def.name}</b><span>${t.trP.cls}${t.trDead ? ' · fallen' : ''}</span></div>
-      ${trBar(t.hp / t.maxHp, 'hp')}<small>${Math.max(0, Math.round(t.hp))} / ${t.maxHp}</small>${trBar(t.trMp / t.trMpMax, 'mp')}<small>${Math.round(t.trMp)} / ${t.trMpMax} mana · +${t.trP.regen}/s</small>
-      <ul>${rows}</ul>${st ? `<p>${st}</p>` : ''}</div>`;
-  }
-  const c = o, F = c.trF, N = c.trNx || {};
-  const nx = Object.keys(N).map(k => `${({ blow: 'Crushing Blow', charge: 'Fixate Charge', cone: 'Frontal Cleave', brood: 'Brood Call', blight: 'Blight Spit', shell: 'Mirror Shell', shove: 'Shove' })[k]} in ${Math.max(0, N[k] - TR.t).toFixed(0)}s`);
-  if (F.mend) nx.push(`Mend in ${Math.max(0, c.trMendT).toFixed(0)}s`);
-  const st = [c.trCast ? `Casting ${TR_CASTN[c.trCast.k]}` : '', c.trShellT > TR.t ? 'Mirror Shell up' : '', c.trPlates > 0 ? `Ironhide: ${c.trPlates} plates` : '', c.trFrz ? `Frenzy ×${c.trFrz}` : '', c.trEnr ? 'Enraged' : '', c.trPow ? `Hits ${Math.round(c.trPow * 100)}% harder` : '', c.stunT > 0 ? 'Stunned' : '', c.trTg && trUnitAlive(c.trTg) ? `Attacking the ${c.trTg.trP.cls}` : ''].filter(Boolean).join(' · ');
-  return `<div class="trInfo foe"><div class="h"><b>${F.name}</b></div>${trBar(c.hp / c.maxHp, 'hp')}<small>${Math.round(c.hp)} / ${c.maxHp}</small>
-    ${c.trMpMax ? trBar(c.trMp / c.trMpMax, 'mp') + `<small>${Math.round(c.trMp)} / ${c.trMpMax} mana</small>` : ''}
-    ${nx.length ? `<ul>${nx.map(s => `<li>${s}</li>`).join('')}</ul>` : ''}${st ? `<p>${st}</p>` : ''}</div>`;
-}
-(() => {
-  const _ih = infoHTML;
-  infoHTML = function () {
-    const s = G.sel, o = s && s.ref;
-    if (TR.on && o && (o.trP || o.trF)) return trInfoHTML(o);
-    return _ih.apply(this, arguments);
-  };
-  if (typeof deskCardHTML === 'function') { const _dc = deskCardHTML; deskCardHTML = function (S) { const o = S && S.ref; if (TR.on && o && (o.trP || o.trF)) return trInfoHTML(o); return _dc.apply(this, arguments); }; }   // (the desk's unit card, which the pane shows first)
-})();
-setInterval(() => { if (TR.on && G.sel && G.sel.ref && (G.sel.ref.trP || G.sel.ref.trF) && TR.stage === 'fight' && typeof markDirty === 'function') markDirty(); }, 250);
-
-// the Gear sheet shows the trial's spells and mana, not the unit's main-game kit
-(() => {
-  if (typeof gpAbils === 'function') { const _ga = gpAbils; gpAbils = function (t) {
-    if (!(TR.on && t && t.trP)) return _ga.apply(this, arguments);
-    return t.trSp.map((id, n) => { const S = TR_SP[id]; return `<div class="gp-ab" data-tr="${id}"><span class="gp-ic"><canvas width="96" height="96" data-key="${trSpKey(id)}"></canvas></span>
-      <div class="gp-abm"><h4><span>${trEsc(S.name)}</span> <small>${'QWE'[n]}</small></h4>
-      <div class="gp-tags"><span class="mana">${S.mp ? S.mp + ' mana' : 'No mana'}</span><span>${S.cd}s</span><span class="st">${trEsc(S.when)}</span></div><p class="gp-trw">${trEsc(S.what)}.${TR_NUM[id] ? ` <b>${Math.round(TR_NUM[id][0] * trPw(t))} ${TR_NUM[id][1]}.</b>` : ''}</p></div></div>`; }).join('');
-  }; }
-  if (typeof gpMana === 'function') { const _gm = gpMana; gpMana = function (t) {
-    if (!(TR.on && t && t.trP)) return _gm.apply(this, arguments);
-    return `<div class="gp-mana"><b class="gp-ml">Mana</b><div class="gp-mbar"><i style="width:${Math.round(100 * clamp(t.trMp / t.trMpMax, 0, 1))}%"></i><span>${Math.floor(t.trMp)} / ${t.trMpMax} mana</span></div><p>+${t.trP.regen}/s</p></div>`;
-  }; }
-})();
-
-/* ---------------- opening it ---------------- */
-function trialsOpen(enc) {
-  if (!G || G.state !== 'play') { if (typeof console !== 'undefined') console.warn('trials: start a battle first'); return; }
-  if (!G.force || !trSlotOf('oathsworn')) { if (typeof console !== 'undefined') console.warn('trials: needs the Silver Order (hero so_lion)'); return; }
-  TR.on = true; document.body.classList.add('trOn');
-  const ov = document.getElementById('ov'); if (ov) ov.hidden = true;
-  TR.enc = clamp(enc || 0, 0, TR_ENC.length - 1);
-  if (!TR.inited) { TR.inited = true; try { TR.dev = new URLSearchParams(location.search).get('trall') === '1'; } catch (e) {} trRestore(); }   // (the trial keeps its own purse, bag, talents and campaign)
-  if (!trOpenEnc(TR.enc)) TR.enc = 0;
-  trSetup();
-  try { if (typeof needAssets === 'function' && typeof LAZY !== 'undefined' && LAZY.groups) { const gs = Object.keys(LAZY.groups).filter(g => /^foes:hollow|^battle$/.test(g)); if (gs.length) needAssets(gs, { low: true }); } } catch (e) {}
-  try { if (typeof fitCamera === 'function') fitCamera(); } catch (e) {}
-  setTimeout(trZoom, 300);
-}
-// the view closes in on the arena (the wheel still zooms out)
-function trZoom() {
-  try {
-    viewReset(); const Z = CAM.zoom, cv = document.getElementById('cv'), W = cv.clientWidth, H = cv.clientHeight;
-    Z.z = 1.6; Z.cx = 0; Z.cy = 0;
-    for (let k = 0; k < 2; k++) {   // render, see where the arena's middle landed, and move it to the screen's middle
-      frame(performance.now());
-      const p = toScreen(5.5, 0, 7.2); if (!p) break;
-      Z.cx += (p.x - W / 2) / (W * Z.z / 2); Z.cy -= (p.y - H * .45) / (H * Z.z / 2);
-    }
-  } catch (e) {}
-}
-(() => {
-  let q; try { q = new URLSearchParams(location.search); } catch (e) { return; }
-  if (q.get('trials') !== '1') return;
-  let n = 0;
-  const iv = setInterval(() => {
-    n++; if (n > 900) return clearInterval(iv);
-    try {
-      if (typeof LAZY !== 'undefined' && !LAZY.booted) return;
-      if (G && G.state === 'play' && G.force) { clearInterval(iv); setTimeout(() => trialsOpen(+(q.get('enc') || 1) - 1), 400); return; }
-      if (q.get('go') === '1') return;   // (?trymap=…&go=1 starts the battle itself)
-      if (!document.getElementById('oNew') || typeof beginGame !== 'function') return;
-      if (typeof HERO_BY !== 'undefined' && HERO_BY.so_lion) heroPickId = 'so_lion';
-      if (typeof MAPS !== 'undefined' && MAPS.snowpass && typeof mapPick !== 'undefined') try { mapPick = 'snowpass'; } catch (e) {}
-      if (!TR.began) { TR.began = 1; beginGame(); }
-    } catch (e) { clearInterval(iv); if (typeof console !== 'undefined') console.warn('trials: ' + e.message); }
-  }, 200);
-})();
 
 if (typeof LAZY !== 'undefined' && LAZY.bootDone) LAZY.bootDone();   // the asset callbacks held while this script loaded (src/lazyassets.js assetReady)
