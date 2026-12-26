@@ -1,4 +1,4 @@
-const BUILD_TAG = '421f1c0c@2026-12-26';   // the play log's build version (playlog.js)
+const BUILD_TAG = '416c2a31@2026-12-27';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -116484,94 +116484,204 @@ if (typeof window !== 'undefined' && window.addEventListener) window.addEventLis
   dmapToggle();
 });
 
-/* ---------- Top scores: everyone's best wave, signed in with claude.ai ----------
-   Each player's best wave on each difficulty sits in one shared document, scores/<their claude.ai id>. The page's
-   rules let each player write only their own, and the keep's owner tidy any of them. Names come from the claude.ai
-   profile, or a name the player sets for the board. Standard runs count; challenges and Tower Wars don't.
-   Where the page can't reach the store (signed out, opened outside claude.ai, or a viewer who may only read), the
-   board says so, and your best stays on this device as before. */
-const BOARD = { tried: false, db: null, user: null, me: null, rows: null, fresh: false, slow: false, err: '', canPost: null, tab: 'normal', wq: Promise.resolve(), live: null, last: null };
+/* ---------- Top scores, the standalone web version: Discord sign-in through Supabase ----------
+   Used instead of board.js when the game is built for its own website (./build_web.sh). The server does the
+   counting (see web/supabase/schema.sql): a run is opened there when a game starts, each cleared wave is reported as
+   it happens, and the server checks every report against its own clock before a wave counts. The board only shows
+   waves the server counted. Nothing here can write a score directly.
+   Talks to Supabase over plain fetch (its Auth, REST and RPC endpoints), no library: the page's security policy
+   allows scripts from this site only. Works without it all: no config, offline or signed out, the game plays as
+   ever and your best stays on this device. */
+const RKC = (typeof window !== 'undefined' && window.RK_CONFIG) || {};
+const SB = { url: String(RKC.supabaseUrl || '').trim().replace(/\/+$/, ''), key: String(RKC.supabaseAnonKey || '').trim() };
+SB.on = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/.test(SB.url) && SB.key.length > 30;
+const GAME_VERSION = 3;   // raise it when the rules change; the server's min_version setting turns older copies away
+const BOARD = { tried: false, rows: {}, rowsAt: {}, err: '', me: null, tab: 'normal', last: null, back: null };
 const BOARD_NICK_MAX = 20;
+const lsJ = (k, v) => { if (v === undefined) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } } try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+/* the mode a score was set in. 'campaign': a force run (Begin, or a location on the Chronicles map); 'classic': the
+   elemental towers. A score from before the board kept modes (web/supabase/mode.sql) reads its build's force when it has
+   one, else Campaign: the main mode for the whole life of the online board. */
+const BOARD_MODES = { campaign: 'Campaign', classic: 'Classic', chronicles: 'Chronicles' };
+const boardModeNow = () => G && G.force ? 'campaign' : 'classic';
+const lbMode = x => x && BOARD_MODES[x.mode] ? x.mode : x && x.build && x.build.force ? (x.build.force === 'Classic' ? 'classic' : 'campaign') : 'campaign';
+const lbModeTip = (m, r) => BOARD_MODES[m] + (r ? ` · ${riteName(r)}: ${RITES[r - 1].name}` : '');
+const b64u = a => btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+/* --- signing in (Discord, through Supabase Auth with PKCE) --- */
+let SESS = lsJ('rk.auth'), refreshing = null;
+async function sbSignIn() {
+  if (!SB.on) return;
+  const v = b64u(crypto.getRandomValues(new Uint8Array(48)));
+  const ch = b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))));
+  lsJ('rk.pkce', { v, at: Date.now() });
+  const back = location.origin + location.pathname;
+  location.assign(`${SB.url}/auth/v1/authorize?provider=discord&redirect_to=${encodeURIComponent(back)}&code_challenge=${ch}&code_challenge_method=s256&scopes=identify`);
+}
+function sbKeep(s) {
+  if (!s || !s.access_token || !s.refresh_token) return null;
+  SESS = { access_token: s.access_token, refresh_token: s.refresh_token, expires_at: s.expires_at || Math.floor(Date.now() / 1000) + (s.expires_in || 3600), uid: (s.user && s.user.id) || (SESS && SESS.uid) || null };
+  lsJ('rk.auth', SESS); return SESS;
+}
+async function sbAuthPost(grant, body) {
+  const r = await fetch(`${SB.url}/auth/v1/token?grant_type=${grant}`, { method: 'POST', headers: { apikey: SB.key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(j.error_description || j.msg || ('auth ' + r.status)), { status: r.status });
+  return j;
+}
+// back from Discord: swap the one-time code for a session, and tidy the address bar
+async function sbCallback() {
+  const q = new URLSearchParams(location.search), code = q.get('code'), err = q.get('error_description') || q.get('error');
+  if (!code && !err) return;
+  history.replaceState(null, '', location.pathname + location.hash);
+  if (err) { BOARD.signinErr = err; return; }
+  const pk = lsJ('rk.pkce'); lsJ('rk.pkce', null);
+  if (!pk || Date.now() - pk.at > 15 * 60 * 1000) { BOARD.signinErr = 'The sign-in took too long. Please try again.'; return; }
+  try { sbKeep(await sbAuthPost('pkce', { auth_code: code, code_verifier: pk.v })); BOARD.justIn = true; }
+  catch (e) { BOARD.signinErr = 'Sign-in didn’t complete. Please try again.'; }
+}
+// a fresh access token, renewed a minute before it runs out (one renewal at a time)
+async function sbToken() {
+  if (!SESS) return null;
+  if (SESS.expires_at - Date.now() / 1000 > 60) return SESS.access_token;
+  if (!refreshing) refreshing = sbAuthPost('refresh_token', { refresh_token: SESS.refresh_token }).then(sbKeep)
+    .catch(e => { if (e.status >= 400 && e.status < 500) { SESS = null; lsJ('rk.auth', null); BOARD.me = null; } return null; })
+    .finally(() => { refreshing = null; });
+  const s = await refreshing; return s ? s.access_token : null;
+}
+async function sbSignOut() {
+  const t = SESS && SESS.access_token;
+  SESS = null; lsJ('rk.auth', null); BOARD.me = null; RUN = null; lsJ('rk.run', null);
+  if (t) fetch(`${SB.url}/auth/v1/logout`, { method: 'POST', headers: { apikey: SB.key, Authorization: 'Bearer ' + t } }).catch(() => {});
+  boardPaint();
+}
+// the REST and RPC calls: signed in, as the player; otherwise with the public key (reading the board only)
+async function sbCall(path, body, asUser) {
+  const tok = asUser ? await sbToken() : null;
+  if (asUser && !tok) throw Object.assign(new Error('signed out'), { status: 401 });
+  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 12000);
+  try {
+    // the public key goes only in `apikey`: the new sb_publishable_ keys aren't JWTs and are refused as a Bearer token
+    const h = { apikey: SB.key, 'Content-Type': 'application/json' };
+    if (tok) h.Authorization = 'Bearer ' + tok;
+    const r = await fetch(SB.url + path, { method: body ? 'POST' : 'GET', signal: ctl.signal, headers: h, body: body ? JSON.stringify(body) : undefined });
+    if (!r.ok) throw Object.assign(new Error('http ' + r.status), { status: r.status });
+    return r.status === 204 ? null : await r.json();
+  } finally { clearTimeout(tm); }
+}
+const sbRpc = (fn, args) => sbCall('/rest/v1/rpc/' + fn, args || {}, true);
+
+/* --- start-up --- */
 function boardInit() {
   if (BOARD.tried) return BOARD.ready;
   BOARD.tried = true;
   return BOARD.ready = (async () => {
-    const use = window.claude && typeof window.claude.use === 'function' ? n => window.claude.use(n).catch(() => null) : null;
-    if (!use) { BOARD.rows = []; BOARD.err = 'outside'; boardPaint(); return; }
-    const [db, user] = await Promise.all([use('db'), use('user')]);
-    BOARD.db = db; BOARD.user = user;
-    if (user) { try { BOARD.me = await user.me(); } catch (e) {} try { BOARD.canPost = await user.can('data.write'); } catch (e) {} }
-    if (!db) { BOARD.rows = []; BOARD.err = 'nodb'; boardPaint(); return; }
-    const t = setTimeout(() => { BOARD.slow = true; boardPaint(); }, 10000);   // the store not answering yet: say so, keep listening
-    try {
-      db.collection('scores').limit(500).onSnapshot(snap => {
-        BOARD.rows = snap.docs.filter(d => d.exists).map(d => Object.assign({ id: d.id }, d.data()));
-        if (!snap.metadata.fromCache) { BOARD.fresh = true; BOARD.slow = false; clearTimeout(t); }
-        boardPaint();
-      }, e => { clearTimeout(t); BOARD.err = e && e.code === 'revoked' ? 'nodb' : 'down'; if (!BOARD.rows) BOARD.rows = []; boardPaint(); });
-    } catch (e) { clearTimeout(t); BOARD.rows = []; BOARD.err = 'down'; boardPaint(); }
+    if (!SB.on) { BOARD.err = 'off'; boardPaint(); return; }
+    await sbCallback();
+    if (SESS) await boardLoadMe();
+    if (BOARD.signinErr) toast(BOARD.signinErr); else if (BOARD.justIn && BOARD.me) toast(`Signed in as ${BOARD.me.name}. Your runs now count on the scoreboard.`);
+    RUN = lsJ('rk.run'); if (RUN && (!SESS || RUN.uid !== SESS.uid)) RUN = null;
+    if (RUN && RUN.q && RUN.q.length) runFlush();
+    boardFetch(DIFFS[diffPick] ? diffPick : 'normal');
   })();
 }
-const boardMyId = () => (BOARD.me && BOARD.me.id) || null;
-const boardMine = () => { const id = boardMyId(); return id && BOARD.rows ? BOARD.rows.find(r => r.id === id) || null : null; };
-const boardEntry = (r, diff) => { const e = r && r[diff]; return e && typeof e === 'object' && Number.isFinite(+e.w) && +e.w > 0 ? e : null; };
-// the standings: the highest Rite of Passage first, then the best wave, the earlier one ahead on a tie
-const boardKey = e => (e.r | 0) * 100000 + +e.w;
-function boardRank(diff) {
-  return (BOARD.rows || []).map(r => ({ r, e: boardEntry(r, diff) })).filter(x => x.e)
-    .sort((a, b) => (boardKey(b.e) - boardKey(a.e)) || (Date.parse(a.e.at) || 0) - (Date.parse(b.e.at) || 0));
+async function boardLoadMe() {
+  try {
+    const tok = await sbToken(); if (!tok) return;
+    if (!SESS.uid) { const u = await fetch(`${SB.url}/auth/v1/user`, { headers: { apikey: SB.key, Authorization: 'Bearer ' + tok } }).then(r => r.ok ? r.json() : null); if (u && u.id) { SESS.uid = u.id; lsJ('rk.auth', SESS); } }
+    if (!SESS.uid) return;
+    const rows = await sbCall(`/rest/v1/profiles?select=display_name,banned&id=eq.${encodeURIComponent(SESS.uid)}`, null, true);
+    BOARD.me = rows && rows[0] ? { id: SESS.uid, name: rows[0].display_name, banned: !!rows[0].banned } : { id: SESS.uid, name: '', banned: false };
+  } catch (e) { if (SESS) BOARD.me = BOARD.me || { id: SESS.uid, name: '', banned: false }; }
+  boardPaint();
 }
-/* the mode each best was set in (the entry's m): 'campaign', a force run (Begin, or a location on the Chronicles map);
-   'classic', the elemental towers. An entry from before the board kept modes has none and reads as Campaign, the main
-   mode the whole time this board has stood. */
-const BOARD_MODES = { campaign: 'Campaign', classic: 'Classic', chronicles: 'Chronicles' };
-const boardModeNow = () => G && G.force ? 'campaign' : 'classic';
-const lbMode = e => e && BOARD_MODES[e.m] ? e.m : 'campaign';
-const lbModeTip = (m, r) => BOARD_MODES[m] + (r ? ` · ${riteName(r)}: ${RITES[r - 1].name}` : '');
-const boardNick = r => r && typeof r.nick === 'string' ? r.nick.replace(/[\u0000-\u001f]/g, '').trim().slice(0, BOARD_NICK_MAX) : '';
-// write my own document (one write at a time; it is whole, so it carries my other difficulties along)
-function boardWrite(patch) {
-  const id = boardMyId(); if (!BOARD.db || !id) return Promise.resolve(false);
-  return BOARD.wq = BOARD.wq.then(async () => {
-    const cur = boardMine(), body = Object.assign({ v: 1 }, cur ? Object.fromEntries(Object.entries(cur).filter(([k]) => k !== 'id')) : {}, patch);
-    try { await BOARD.db.doc('scores/' + id).set(body); BOARD.canPost = true;
-      if (BOARD.rows) BOARD.rows = BOARD.rows.filter(r => r.id !== id).concat([Object.assign({ id }, body)]);   // ours, right away (the live update follows)
-      boardPaint(); return true; }
-    catch (e) { if (e && e.code === 'invalid_argument') BOARD.canPost = false; else BOARD.err = e && e.code === 'quota_exceeded' ? 'full' : BOARD.err; boardPaint(); return false; }
-  });
-}
-// a run has ended: post it if it beats my best on that difficulty
-async function boardPost(w, won) {
-  if (!(w > 0) || G.chal || (typeof TW !== 'undefined' && TW) || !DIFFS[G.diff]) return { why: 'skip' };
-  await boardInit();
-  if (!BOARD.db || !boardMyId()) return { why: BOARD.err || 'signin' };
-  if (BOARD.canPost === false) return { why: 'readonly' };
-  if (!BOARD.fresh) await new Promise(r => { const t0 = Date.now(), k = setInterval(() => { if (BOARD.fresh || Date.now() - t0 > 6000) { clearInterval(k); r(); } }, 200); });
-  const diff = G.diff, prev = boardEntry(boardMine(), diff), rite = G.rite | 0;
-  if (prev && boardKey(prev) >= boardKey({ r: rite, w })) return { why: 'notbest', best: +prev.w, rite: prev.r | 0, mode: lbMode(prev), rank: boardRank(diff).findIndex(x => x.r.id === boardMyId()) + 1 };
-  const ok = await boardWrite({ [diff]: { w, won: !!won, map: G.map || 'meadow', r: rite, m: boardModeNow(), at: new Date().toISOString() } });
-  if (!ok) return { why: BOARD.canPost === false ? 'readonly' : 'down' };
-  const rank = boardRank(diff).findIndex(x => x.r.id === boardMyId()) + 1;
-  return { why: 'posted', best: w, rank, prev: prev ? +prev.w : 0 };
-}
-// the line under a finished run
-function boardEndLine(res) {
-  if (res.why === 'posted') return res.rank === 1 ? 'New best, and top of the board!' : `New best posted: you're #${res.rank} on the board.`;
-  if (res.why === 'notbest') return `Your best on the board stays wave ${res.best} (${BOARD_MODES[res.mode] || 'Campaign'}${res.rite ? ', ' + riteName(res.rite) : ''})${res.rank ? `, #${res.rank}` : ''}.`;
-  if (res.why === 'skip') return G.chal ? 'Challenge runs keep their own best; the board is for standard runs.' : '';
-  if (res.why === 'readonly') return 'You can see the top scores, but this view can’t post to them.';
-  if (res.why === 'outside' || res.why === 'nodb' || res.why === 'signin') return 'Sign in to claude.ai and open the game there to post your score.';
-  return 'The scoreboard can’t be reached right now.';
-}
-// the leader on a difficulty, for the title screen
-function boardLeader(diff) { const top = boardRank(diff)[0]; return top ? top : null; }
-async function boardNames(ids) {
-  const out = {}; for (const id of ids) out[id] = { name: '', avatarUrl: '' };
-  if (BOARD.user && ids.length) { try { Object.assign(out, await BOARD.user.profiles(ids)); } catch (e) {} }
-  return out;
+// the standings on one difficulty, from the server's public view (kept a minute)
+async function boardFetch(diff, force) {
+  if (!SB.on) return;
+  if (!force && BOARD.rowsAt[diff] && Date.now() - BOARD.rowsAt[diff] < 60000) return;
+  BOARD.rowsAt[diff] = Date.now();
+  try {
+    const q = c => sbCall(`/rest/v1/leaderboard?select=${c}wave,won,map,run_seconds,achieved_at,user_id,display_name,rank&diff=eq.${diff}&order=rank.asc,achieved_at.asc&limit=50`);
+    let rows = null;   // ask for the newest columns first; a server not yet given mode.sql (or the rites) answers 400 to them
+    for (const c of ['mode,rite,', 'rite,', '']) { try { rows = await q(c); break; } catch (e) { if (e.status !== 400 || !c) throw e; } }
+    BOARD.rows[diff] = rows;
+    BOARD.err = '';
+  } catch (e) { BOARD.err = 'down'; BOARD.rowsAt[diff] = 0; if (!BOARD.rows[diff]) BOARD.rows[diff] = null; }
+  boardPaint();
 }
 
-/* the board itself, an overlay like the others */
+/* --- the run: opened on the server at the start, each cleared wave reported as it happens --- */
+let RUN = null, flushing = false, flushWait = 0;
+function runSave() { lsJ('rk.run', RUN); }
+async function boardRunStart() {
+  RUN = null; lsJ('rk.run', null);
+  if (!SB.on || !SESS || G.chal || G.vs || (typeof TW !== 'undefined' && TW) || !DIFFS[G.diff]) return;
+  const mine = RUN = { id: null, uid: SESS.uid, diff: G.diff, ack: 0, q: [], dead: '', best: 0, rank: 0 };
+  try {
+    const args = { p_diff: G.diff, p_map: G.map || 'meadow', p_version: GAME_VERSION };
+    let r; try { r = await sbRpc('run_start', Object.assign({ p_rite: G.rite | 0 }, args)); }
+    catch (e) { if (e.status !== 404 && e.status !== 400) throw e; r = await sbRpc('run_start', args); }   // a server from before the rites: the run counts without one
+    if (RUN !== mine) return;
+    if (r && r.ok) { mine.id = r.run; runSave(); if (mine.q.length) runFlush();
+      sbRpc('run_mode', { p_run: r.run, p_mode: boardModeNow() }).catch(() => {}); }   // (a server without mode.sql says no; the score still counts)
+    else mine.dead = (r && r.why) || 'start';
+  } catch (e) { if (RUN === mine) mine.dead = e.status === 401 ? 'signin' : 'offline'; }
+}
+function boardWaveCleared(ws) {
+  if (!RUN || RUN.dead || !ws || !ws.length) return;
+  RUN.q.push({ first: Math.min.apply(null, ws), last: Math.max.apply(null, ws), kills: G.stats.kills | 0 }); runSave();
+  runFlush();
+}
+// send what's waiting, in order: everything not yet counted goes as one stretch of waves (at most 10 at a time),
+// starting right after the last wave the server counted. A lost connection waits and tries again.
+async function runFlush() {
+  if (flushing || !RUN || !RUN.id || RUN.dead) return;
+  flushing = true; const run = RUN;
+  try {
+    while (run === RUN && run.q.length && !run.dead) {
+      const last = Math.max.apply(null, run.q.map(x => x.last)), kills = run.q[run.q.length - 1].kills, first = run.ack + 1;
+      if (last < first) { run.q = []; break; }
+      const upto = Math.min(last, first + 9);
+      let r;
+      try { r = await sbRpc('run_clear', { p_run: run.id, p_first: first, p_last: upto, p_kills: kills }); }
+      catch (e) { if (e.status === 401) { run.dead = 'signin'; break; } flushWait = Math.min(60000, (flushWait || 2000) * 2); setTimeout(runFlush, flushWait); break; }
+      flushWait = 0;
+      if (r && r.ok) { run.ack = r.wave; if (r.best) { run.best = r.best; run.rank = r.rank; } if (r.new_best) BOARD.rowsAt[run.diff] = 0; run.q = run.q.filter(x => x.last > run.ack); }
+      else { run.dead = (r && (r.reason || r.why)) || 'rejected'; run.q = []; }
+      runSave();
+    }
+  } finally { flushing = false; }
+}
+// a run has ended: send what's left, close it, and say where it stands
+async function boardPost(w, won) {
+  if (!SB.on) return { why: 'off' };
+  if (G.chal || (typeof TW !== 'undefined' && TW)) return { why: 'skip' };
+  if (!SESS) return { why: 'signin' };
+  const run = RUN;
+  if (!run) return { why: 'unranked' };
+  for (let k = 0; k < 20 && (flushing || (run.q.length && !run.dead && run.id)); k++) { if (!flushing) runFlush(); await new Promise(r => setTimeout(r, 300)); }
+  if (run.id && !run.dead) sbRpc('run_end', { p_run: run.id }).catch(() => {});
+  if (RUN === run) { RUN = null; lsJ('rk.run', null); }
+  if (run.dead) return { why: 'dead', reason: run.dead };
+  if (run.q.length) return { why: 'pending' };
+  boardFetch(run.diff, true);
+  return run.ack >= w && run.best ? { why: run.best === run.ack ? 'posted' : 'notbest', best: run.best, rank: run.rank, wave: run.ack } : { why: run.best ? 'notbest' : 'unranked', best: run.best, rank: run.rank };
+}
+function boardEndLine(res) {
+  switch (res.why) {
+    case 'posted': return res.rank === 1 ? `New best, wave ${res.best}, and top of the board!` : `New best: wave ${res.best}, #${res.rank} on the board.`;
+    case 'notbest': return `Your best on the board stays as it was${res.rank ? ` (#${res.rank})` : ''}.`;
+    case 'skip': return G.chal ? 'Challenge runs keep their own best; the board is for standard runs.' : '';
+    case 'signin': return 'Sign in with Discord (Top scores, on the title screen) before your next run to post your score.';
+    case 'pending': return 'Your last waves are still on their way to the scoreboard; they’ll count when the connection is back.';
+    case 'dead': return { offline: 'This run wasn’t counted: the scoreboard couldn’t be reached when it began.', old_version: 'This copy of the game is out of date: refresh the page to post scores again.', banned: 'This account can’t post scores.', rate_limited: 'Too many runs started in the last hour: this one wasn’t counted.', expired: 'This run went on too long (over a day and a half) to count.', signin: 'You were signed out during this run, so it wasn’t counted.' }[res.reason] || 'This run wasn’t counted: it didn’t pass the scoreboard’s checks.';
+    case 'off': return '';
+    default: return 'This run wasn’t counted on the scoreboard.';
+  }
+}
+function boardLeader(diff) { const r = BOARD.rows[diff]; return r && r.length ? r[0] : null; }
+
+/* --- the board itself, an overlay like the others --- */
 function openBoard(back) {
   boardInit(); BOARD.back = back || titleScreen; BOARD.tab = 'normal';
   showOverlay(`
@@ -116580,75 +116690,207 @@ function openBoard(back) {
     <ol class="lb" id="lbList" aria-live="polite"><li class="lb-note">Loading the board…</li></ol>
     <div class="lb-me" id="lbMe"></div>
     <button class="btn ghost" id="lbBack">Back</button>`, 'board');
-  for (const b of ovp.querySelectorAll('[data-lbd]')) b.onclick = () => { BOARD.tab = b.dataset.lbd; for (const o of ovp.querySelectorAll('[data-lbd]')) o.setAttribute('aria-pressed', o === b); sfx('click'); boardPaint(); };
+  for (const b of ovp.querySelectorAll('[data-lbd]')) b.onclick = () => { BOARD.tab = b.dataset.lbd; for (const o of ovp.querySelectorAll('[data-lbd]')) o.setAttribute('aria-pressed', o === b); sfx('click'); boardPaint(); boardFetch(BOARD.tab); };
   $('#lbBack').onclick = () => { sfx('click'); BOARD.back(); };
-  boardPaint();
+  boardPaint(); boardFetch(BOARD.tab, true);
 }
-const lbDate = s => { const t = Date.parse(s); if (!t) return ''; const d = new Date(t); return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }); };
-let lbPaintN = 0;
-async function boardPaint() {
-  const list = document.getElementById('lbList'), meBox = document.getElementById('lbMe');
+const lbDate = s => { const t = Date.parse(s); return t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : ''; };
+const lbDur = s => { s = +s || 0; const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h} h ${m} min` : `${Math.max(1, m)} min`; };
+function boardPaint() {
   titleBoardLine();
+  const list = document.getElementById('lbList'), meBox = document.getElementById('lbMe');
   if (!list || !meBox) return;
-  const n = ++lbPaintN, diff = BOARD.tab, rows = BOARD.rows ? boardRank(diff).slice(0, 25) : null, my = boardMyId();
-  const ids = rows ? rows.map(x => x.r.id) : [];
-  const ps = await boardNames(ids.concat(my ? [my] : []));
-  if (n !== lbPaintN) return;   // a newer paint is on its way
+  const diff = BOARD.tab, rows = BOARD.rows[diff], my = BOARD.me && BOARD.me.id;
   list.textContent = '';
   const note = t => { const li = document.createElement('li'); li.className = 'lb-note'; li.textContent = t; list.appendChild(li); };
-  if (!rows) note(BOARD.slow ? 'The board can’t be reached yet. Still trying…' : 'Loading the board…');
-  else if (!rows.length) note(BOARD.err === 'outside' || BOARD.err === 'nodb' ? 'Top scores are on the online version: godmodenz.github.io/ravenswood-keep-play/online' : 'No scores yet. Hold the keep and claim the top spot.');
-  else rows.forEach((x, i) => {
-    const li = document.createElement('li'); li.className = 'lb-row' + (x.r.id === my ? ' me' : '') + (i < 3 ? ' top' + (i + 1) : '');
-    const p = ps[x.r.id] || {}, nm = boardNick(x.r) || p.name || 'A defender';
-    const rk = document.createElement('b'); rk.className = 'lb-rk'; rk.textContent = i + 1;
-    const av = document.createElement('img'); av.className = 'lb-av'; av.alt = ''; if (p.avatarUrl) av.src = p.avatarUrl; else av.style.visibility = 'hidden';
-    const who = document.createElement('span'); who.className = 'lb-who'; who.textContent = nm + (x.r.id === my ? ' (you)' : '');
-    const sm = document.createElement('small'); sm.textContent = [MAPS[x.e.map] ? MAPS[x.e.map].name : '', lbDate(x.e.at)].filter(Boolean).join(' · '); who.appendChild(sm);
-    const md = lbMode(x.e), rt = document.createElement('span'); rt.className = 'lb-rt'; rt.textContent = BOARD_MODES[md]; rt.title = lbModeTip(md, x.e.r | 0);
-    if (x.e.r) { const rs = document.createElement('small'); rs.textContent = riteName(x.e.r | 0); rt.appendChild(rs); }
-    const wv = document.createElement('span'); wv.className = 'lb-w'; wv.textContent = 'Wave ' + Math.round(+x.e.w); if (x.e.won) { const s = document.createElement('i'); s.textContent = ' ★'; s.title = 'Held all ' + MAX_WAVE + ' waves'; wv.appendChild(s); }
+  if (BOARD.err === 'off') note('Online scores aren’t switched on for this copy of the game.');
+  else if (rows === undefined) note('Loading the board…');
+  else if (rows === null) note('The scoreboard can’t be reached right now.');
+  else if (!rows.length) note('No scores yet. Hold the keep and claim the top spot.');
+  else rows.slice(0, 25).forEach(x => {
+    const li = document.createElement('li'); li.className = 'lb-row' + (x.user_id === my ? ' me' : '') + (x.rank <= 3 ? ' top' + x.rank : '');
+    const rk = document.createElement('b'); rk.className = 'lb-rk'; rk.textContent = x.rank;
+    const av = document.createElement('span'); av.className = 'lb-av lb-ini'; av.textContent = (String(x.display_name || '?').trim()[0] || '?').toUpperCase();
+    const who = document.createElement('span'); who.className = 'lb-who'; who.textContent = (x.display_name || 'A defender') + (x.user_id === my ? ' (you)' : '');
+    const sm = document.createElement('small'); sm.textContent = [MAPS[x.map] ? MAPS[x.map].name : '', lbDate(x.achieved_at), x.run_seconds ? lbDur(x.run_seconds) : ''].filter(Boolean).join(' · '); who.appendChild(sm);
+    const md = lbMode(x), rt = document.createElement('span'); rt.className = 'lb-rt'; rt.textContent = BOARD_MODES[md]; rt.title = lbModeTip(md, x.rite | 0);
+    if (x.rite) { const rs = document.createElement('small'); rs.textContent = riteName(x.rite | 0); rt.appendChild(rs); }
+    const wv = document.createElement('span'); wv.className = 'lb-w'; wv.textContent = 'Wave ' + x.wave; if (x.won) { const s = document.createElement('i'); s.textContent = ' ★'; s.title = 'Held all ' + MAX_WAVE + ' waves'; wv.appendChild(s); }
     li.append(rk, av, who, rt, wv); list.appendChild(li);
   });
-  if (BOARD.slow && rows && rows.length) note('This may be out of date: the board isn’t answering right now.');
-  // who you are on the board
+  if (BOARD.err === 'down' && rows && rows.length) note('This may be out of date: the scoreboard isn’t answering right now.');
   meBox.textContent = '';
-  const p = document.createElement('p'), local = bestWave();
-  if (!my) {
-    p.textContent = BOARD.err === 'outside' ? 'Scores are shared through claude.ai: open the game there, signed in, to post yours.' : 'Sign in to claude.ai to put your name on the board.';
-    meBox.appendChild(p);
-    if (local) { const q = document.createElement('p'); q.className = 'lb-sm'; q.textContent = `Your best on this device: wave ${local}.`; meBox.appendChild(q); }
+  const p = (t, cls) => { const e = document.createElement('p'); if (cls) e.className = cls; e.textContent = t; meBox.appendChild(e); return e; };
+  if (!SB.on) { const local = bestWave(); if (local) p(`Your best on this device: wave ${local}.`, 'lb-sm'); return; }
+  if (!SESS) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'btn lb-discord'; b.textContent = 'Sign in with Discord'; b.onclick = () => { sfx('click'); sbSignIn(); };
+    meBox.appendChild(b);
+    p('Sign in before a run and it counts: the scoreboard only uses your Discord name, and you can change how it shows.', 'lb-sm');
+    const local = bestWave(); if (local) p(`Your best on this device: wave ${local}.`, 'lb-sm');
     return;
   }
-  const mine = boardMine(), shown = boardNick(mine) || (ps[my] && ps[my].name) || '';
-  const av = document.createElement('img'), au = BOARD.me && BOARD.me.avatarUrl; av.className = 'lb-av'; av.alt = ''; if (au) av.src = au; else av.hidden = true;
-  const t = document.createElement('span'); t.textContent = 'Signed in' + (shown ? ' as ' + shown : '');
-  p.className = 'lb-sig'; p.append(av, t); meBox.appendChild(p);
-  const e = boardEntry(mine, diff), rk = e ? boardRank(diff).findIndex(x => x.r.id === my) + 1 : 0;
-  const q = document.createElement('p'); q.className = 'lb-sm';
-  q.textContent = e ? `Your best: wave ${Math.round(+e.w)} (${BOARD_MODES[lbMode(e)]}${e.r ? ', ' + riteName(e.r | 0) : ''}), #${rk}.` : 'No score from you yet: finish a run to post one.';
-  meBox.appendChild(q);
-  if (BOARD.canPost === false) { const r = document.createElement('p'); r.className = 'lb-sm'; r.textContent = 'This view can read the board but not post to it. The keep’s owner can give you access from the Share menu.'; meBox.appendChild(r); return; }
-  // the name shown on the board (yours to choose; blank uses your claude.ai name)
-  const f = document.createElement('form'); f.className = 'lb-nick';
-  const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = BOARD_NICK_MAX; inp.placeholder = (ps[my] && ps[my].name) || 'Name on the board'; inp.value = boardNick(mine); inp.setAttribute('aria-label', 'Name on the board');
-  const bt = document.createElement('button'); bt.type = 'submit'; bt.className = 'btn ghost sm'; bt.textContent = 'Save name';
-  f.append(inp, bt); meBox.appendChild(f);
-  f.onsubmit = async ev => { ev.preventDefault(); const v = inp.value.replace(/[\u0000-\u001f]/g, '').trim().slice(0, BOARD_NICK_MAX); if (v === boardNick(mine)) return; bt.disabled = true; const ok = await boardWrite({ nick: v }); bt.disabled = false; toast(ok ? (v ? `You're "${v}" on the board.` : 'The board shows your claude.ai name.') : 'Couldn’t save your name just now.'); };
+  const me = BOARD.me || { name: '' };
+  p('Signed in' + (me.name ? ' as ' + me.name : ''), 'lb-sig');
+  if (me.banned) { p('This account can’t post scores.', 'lb-sm'); }
+  else {
+    const mine = rows && rows.find(x => x.user_id === my);
+    p(mine ? `Your best: wave ${mine.wave} (${BOARD_MODES[lbMode(mine)]}${mine.rite ? ', ' + riteName(mine.rite | 0) : ''}), #${mine.rank}.` : 'No score from you yet: finish a run to post one.', 'lb-sm');
+    if (RUN && RUN.id && !RUN.dead && G.state === 'play') p(`This run is being counted (wave ${RUN.ack} so far).`, 'lb-sm');
+    const f = document.createElement('form'); f.className = 'lb-nick';
+    const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = BOARD_NICK_MAX; inp.value = me.name || ''; inp.placeholder = 'Name on the board'; inp.setAttribute('aria-label', 'Name on the board');
+    const bt = document.createElement('button'); bt.type = 'submit'; bt.className = 'btn ghost sm'; bt.textContent = 'Save name';
+    f.append(inp, bt); meBox.appendChild(f);
+    f.onsubmit = async ev => {
+      ev.preventDefault(); const v = inp.value.trim(); if (!v || v === me.name) return; bt.disabled = true;
+      try { const r = await sbRpc('set_display_name', { new_name: v });
+        if (r && r.ok) { BOARD.me.name = r.name; BOARD.rowsAt[diff] = 0; boardFetch(diff); toast(`You're "${r.name}" on the board.`); }
+        else toast({ taken: 'That name is taken.', wait: 'Wait a minute before changing your name again.', bad: 'That name can’t be used. Try another (2 to 20 characters).', banned: 'This account can’t change its name.' }[r && r.why] || 'Couldn’t save your name.'); }
+      catch (e) { toast('Couldn’t save your name just now.'); }
+      bt.disabled = false; boardPaint();
+    };
+  }
+  const so = document.createElement('button'); so.type = 'button'; so.className = 'lb-link'; so.textContent = 'Sign out'; so.onclick = () => { sfx('click'); sbSignOut(); };
+  meBox.appendChild(so);
 }
 // the title screen's top scores panel: the first few on the board
 function titleBoardLine() {
-  const el = document.getElementById('tScores'); if (!el) return false;
-  const rows = BOARD.rows ? boardRank('normal').slice(0, 8) : null, my = boardMyId();
-  if (!rows || !rows.length) { el.innerHTML = `<li class="t2-note">${!rows ? (BOARD.slow ? 'The board can’t be reached yet.' : 'Loading…') : BOARD.err === 'outside' || BOARD.err === 'nodb' ? 'Top scores are on the online version: godmodenz.github.io/ravenswood-keep-play/online' : 'No scores yet. Hold the keep and claim the top spot.'}</li>`; return true; }
-  boardNames(rows.map(x => x.r.id)).then(ps => { if (!el.isConnected) return;
-    el.innerHTML = rows.map((x, i) => `<li class="${x.r.id === my ? 'me' : ''}"><b>${i + 1}</b><span class="t2-nm">${esc(boardNick(x.r) || (ps[x.r.id] && ps[x.r.id].name) || 'A defender')}</span><i title="${esc(lbModeTip(lbMode(x.e), x.e.r | 0))}">${BOARD_MODES[lbMode(x.e)]}${x.e.r ? ' · Rite ' + RITE_ROMAN[x.e.r | 0] : ''}</i><em>${Math.round(+x.e.w)}${x.e.won ? '★' : ''}</em></li>`).join(''); });
-  return true;
+  const el = document.getElementById('tScores'); if (!el) return;
+  const rows = BOARD.rows.normal, my = BOARD.me && BOARD.me.id;
+  if (!SB.on) { const b = bestWave(); el.innerHTML = `<li class="t2-note">${b ? `Your best on this device: wave ${b}.` : 'Scores are kept on this device.'}</li>`; return; }
+  if (!rows || !rows.length) el.innerHTML = `<li class="t2-note">${rows === null ? 'The scoreboard can’t be reached right now.' : rows ? 'No scores yet. Hold the keep and claim the top spot.' : 'Loading…'}</li>`;
+  else el.innerHTML = rows.slice(0, 8).map(x => `<li class="${x.user_id === my ? 'me' : ''}"><b>${x.rank}</b><span class="t2-nm">${esc(x.display_name || 'A defender')}</span><i title="${esc(lbModeTip(lbMode(x), x.rite | 0))}">${BOARD_MODES[lbMode(x)]}${x.rite ? ' · Rite ' + RITE_ROMAN[x.rite | 0] : ''}</i><em>${x.wave}${x.won ? '★' : ''}</em></li>`).join('');
+  if (rows === undefined && BOARD.tried) boardFetch('normal');
 }
 
-// (the web version's board counts runs on its server as they go; here a run posts when it ends)
-function boardRunStart() {}
-function boardWaveCleared() {}
+/* --- the owner's private run log (web/supabase/tracking.sql): who plays, with what, where they die. Notes go through
+   run_note on the player's own run; nothing here is readable from the game. A server without tracking.sql just says
+   no and the game carries on. --- */
+const TRK = { notes: [], sending: false, leaks: {}, off: false };
+function trkArmy() {
+  const by = {};
+  for (const t of G.towers || []) { if (!t.def || t.type === 'wall' || t.wrecked) continue; const k = (t.def.name || t.type) + ' ' + (ROMAN[t.tier | 0] || 'I'); by[k] = (by[k] || 0) + 1; }
+  return by;
+}
+function trkNote(kind, wave, data) {
+  if (TRK.off || !SB.on || !SESS || !RUN || RUN.dead) return;
+  TRK.notes.push({ run: RUN, kind, wave: wave | 0, data }); trkSend();
+}
+async function trkSend() {
+  if (TRK.sending) return; TRK.sending = true;
+  try {
+    for (let guard = 0; TRK.notes.length && guard < 60; guard++) {
+      const n = TRK.notes[0];
+      if (!n.run.id) { if (n.run.dead || n.run !== RUN) { TRK.notes.shift(); continue; } await new Promise(r => setTimeout(r, 1500)); continue; }
+      try { const r = await sbRpc('run_note', { p_run: n.run.id, p_kind: n.kind, p_wave: n.wave, p_data: n.data }); if (r && r.why === 'bad') TRK.off = true; }
+      catch (e) { if (e.status === 404) { TRK.off = true; TRK.notes = []; break; } if (e.status !== 400) { await new Promise(r => setTimeout(r, 4000)); continue; } }
+      TRK.notes.shift();
+    }
+  } finally { TRK.sending = false; }
+}
+{
+  const s0 = boardRunStart;
+  boardRunStart = async function () {
+    TRK.leaks = {}; const r = await s0.apply(this, arguments);
+    trkNote('start', G.wave | 0, { force: G.force || 'classic', hero: G.hero || '', map: G.map || '', diff: G.diff, rite: G.rite | 0 });
+    return r;
+  };
+  const c0 = boardWaveCleared;
+  boardWaveCleared = function (ws) {
+    const r = c0.apply(this, arguments);
+    for (const w of ws || []) { const L = TRK.leaks[w]; if (L) { trkNote('leak', w, { foes: L.foes, lives_lost: L.lost, lives_left: G.lives | 0 }); delete TRK.leaks[w]; } }
+    return r;
+  };
+  const p0 = boardPost;
+  boardPost = async function (w, won) {
+    const recent = {}; for (const k of Object.keys(TRK.leaks)) for (const [f, n] of Object.entries(TRK.leaks[k].foes)) recent[f] = (recent[f] || 0) + n;
+    trkNote('end', w | 0, { won: !!won, force: G.force || 'classic', hero: G.hero || '', lives_left: G.lives | 0, killers: recent, army: trkArmy(), kills: (G.stats && G.stats.kills) | 0 });
+    for (let k = 0; k < 15 && TRK.notes.length; k++) { trkSend(); await new Promise(r => setTimeout(r, 300)); }
+    return p0.apply(this, arguments);
+  };
+}
+if (typeof leak === 'function') {
+  const l0 = leak;
+  leak = function (c) {
+    const lives0 = G.lives, r = l0.apply(this, arguments);
+    try {
+      const lost = (lives0 | 0) - (G.lives | 0);
+      if (lost > 0 && RUN && !G.vs) { const w = (c && c.wv) || G.wave, L = TRK.leaks[w] || (TRK.leaks[w] = { foes: {}, lost: 0 }), nm = (c && c.def && c.def.name) || 'foe'; L.foes[nm] = (L.foes[nm] || 0) + 1; L.lost += lost; }
+    } catch (e) { /* never in the way of the game */ }
+    return r;
+  };
+}
+
+/* --- sign in on opening (owner): a player who isn't signed in is asked straight away, before the title. "Play without
+   signing in" is remembered on this device, so they're not asked again (the Top scores panel can still sign them in). --- */
+function signGate() {
+  if (!SB.on || SESS || document.getElementById('signGate')) return;
+  try { if (localStorage.getItem('rk.noSignin') === '1') return; } catch (e) {}
+  const d = document.createElement('div'); d.id = 'signGate';
+  d.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(8,10,16,.82);font-family:inherit';
+  d.innerHTML = `<div style="max-width:360px;margin:16px;padding:26px 24px;border-radius:14px;background:#141a24;border:1px solid #3a4560;color:#e8e2d0;text-align:center;box-shadow:0 10px 40px #000a">
+    <div style="font-size:22px;margin-bottom:8px">Ravenswood Keep</div>
+    <div style="font-size:14px;color:#b8b2a0;margin-bottom:18px">Sign in with Discord so your runs count on the scoreboard.</div>
+    <button id="sgIn" style="width:100%;padding:12px;border:0;border-radius:8px;background:#5865f2;color:#fff;font-size:16px;cursor:pointer">Sign in with Discord</button>
+    <button id="sgSkip" style="width:100%;margin-top:10px;padding:9px;border:0;border-radius:8px;background:transparent;color:#9aa3b8;font-size:13px;cursor:pointer;text-decoration:underline">Play without signing in</button></div>`;
+  document.body.appendChild(d);
+  d.querySelector('#sgIn').onclick = () => { sbSignIn(); };
+  d.querySelector('#sgSkip').onclick = () => { try { localStorage.setItem('rk.noSignin', '1'); } catch (e) {} d.remove(); };
+}
+{
+  const i0 = boardInit;
+  boardInit = function () { const p = i0.apply(this, arguments); Promise.resolve(p).then(signGate, signGate); return p; };
+}
+
+/* --- the build on the board (web/supabase/build.sql): each run tells the server what it plays with (force, commander,
+   its strongest units), and the board shows the build of each player's best run. --- */
+const BLD = { last: '' };
+function bldNow() {
+  const F = G.force && typeof FORCES !== 'undefined' ? FORCES[G.force] : null;
+  let hero = '';
+  try { const h = (typeof FORCE_HEROES !== 'undefined' && FORCE_HEROES.find(x => x.id === G.hero)) || (typeof HEROES !== 'undefined' && (Array.isArray(HEROES) ? HEROES.find(x => x.id === G.hero) : HEROES[G.hero])); hero = (h && h.name) || ''; } catch (e) {}
+  const by = {};
+  for (const t of G.towers || []) { if (!t.def || t.type === 'wall' || t.wrecked) continue; const k = t.def.name || t.type; by[k] = (by[k] || 0) + 1 + (t.tier | 0); }
+  const units = Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 4).map(e => e[0]);
+  return { force: F ? F.name : 'Classic', hero: String(hero).slice(0, 40), units };
+}
+function bldSend() {
+  if (!SB.on || !SESS || !RUN || !RUN.id || RUN.dead) return;
+  const b = bldNow(), s = JSON.stringify(b); if (s === BLD.last) return; BLD.last = s;
+  sbRpc('run_build', { p_run: RUN.id, p_build: b }).catch(() => {});
+}
+{
+  const s1 = boardRunStart;
+  boardRunStart = async function () { BLD.last = ''; const r = await s1.apply(this, arguments); bldSend(); return r; };
+  const c1 = boardWaveCleared;
+  boardWaveCleared = function (ws) { const r = c1.apply(this, arguments); bldSend(); return r; };
+  const f0 = boardFetch;   // ask the board for the build column; a server without build.sql still answers without it
+  boardFetch = async function (diff, force) {
+    const r = await f0.apply(this, arguments);
+    try {
+      const rows = BOARD.rows[diff];
+      if (rows && rows.length && !('build' in rows[0])) {
+        const b = await sbCall(`/rest/v1/leaderboard?select=user_id,build&diff=eq.${diff}&limit=50`);
+        const m = new Map((b || []).map(x => [x.user_id, x.build])); for (const x of rows) x.build = m.get(x.user_id) || null;
+        boardPaint();
+      }
+    } catch (e) { /* no build column yet */ }
+    return r;
+  };
+  const p1 = boardPaint;
+  boardPaint = function () {
+    const r = p1.apply(this, arguments);
+    try {
+      const list = document.getElementById('lbList'), rows = BOARD.rows[BOARD.tab];
+      if (list && rows) [...list.querySelectorAll('li.lb-row')].forEach((li, i) => {
+        const x = rows[i], b = x && x.build; if (!b || li.querySelector('.lb-bld')) return;
+        const e = document.createElement('small'); e.className = 'lb-bld'; e.style.cssText = 'display:block;opacity:.8';
+        e.textContent = [b.force, b.hero].filter(Boolean).join(' · ') + (b.units && b.units.length ? ': ' + b.units.join(', ') : '');
+        const who = li.querySelector('.lb-who'); if (who) who.appendChild(e);
+      });
+    } catch (e) {}
+    return r;
+  };
+}
 
 /* ================= UI: HUD, command card, input, screens ================= */
 const $ = s => document.querySelector(s);
@@ -173029,6 +173271,7 @@ const GV2 = (() => {
       const m = MV[A.last], c = CL[m], win = (c.win || 15) / 30, rel = Math.max(0, ((c.hit != null ? c.hit : c.win) - c.win) / 30), u = now - A.lastAt;
       const seen = t._gvCastEnd != null && Math.abs(t._gvCastEnd - A.lastAt) < .25;
       const s = seen ? win + u : rel > .05 ? (u < rel ? u * (win + rel) / rel : win + u) : Math.max(0, win - 6 / 30) + u;
+      if (m === 'ward' && t._gvHurlOf !== A.lastAt) { t._gvHurlOf = A.lastAt; t._gvHurl = A.lastAt + Math.max(0, (c.hit != null ? c.hit : 15) / 30 - (seen ? win : Math.max(0, win - 6 / 30))); }   // (when it leaves her hand: standing())
       if (c && s < c.len) { if (s < c.hit / 30) t._gvNext = nxt(); own(); return { c: m, s, rate: 40, mv: seen ? t._gvMv : 'ab' + A.lastAt }; }
     }
     // her strikes: each new one counted
@@ -173204,13 +173447,24 @@ const GV2 = (() => {
       if (bt < .1) QADD.bill(RD, B[0], B[1], B[2], .075, .075, wbgA(iv, .6 * (1 - bt / .1), 1.2), 1, 0);
     }
   }
-  // Warding Glaive's planted glaive: her round glaive standing upright in its rune, half sunk in the road, turning slowly
+  // Warding Glaive's planted glaive: her round glaive standing upright in its rune, half sunk in the road, turning slowly.
+  // The spell lands at the cast, a fifth of a second before her clip lets go of it: it is shown only from there, and flies
+  // down from her hand to the rune over PLANT s (it stood in the road while she still held it)
+  const PLANT = .14;
+  function hurler(z) { for (const t of G.towers) if (t._gvHurlOf != null && Math.abs(t._gvHurlOf - z.wbGlv) < .05 && mine(t)) return t; return null; }
   function standing(now) {
     let sc0 = null; for (const t of G.towers) if (mine(t)) { sc0 = t._gvScale; break; }
     if (sc0 == null) return false;
     for (const z of G.hazards) {
       if (z.k !== 'wb_rune' || !z.wbGlv || !(z.wbBeacon > G.time) || !(z.t > 0)) continue;
-      const e = Math.min(1, (G.time - z.wbGlv) / .12, (z.wbBeacon - G.time) / .4), sc = sc0 * FLY_K * Math.max(.05, e), r = .127 * sc;
+      if (z._gvBy == null && G.time - z.wbGlv < .5) z._gvBy = hurler(z);
+      if (!z._gvBy && G.time - z.wbGlv < .08) continue;   // (she has not been drawn since the cast)
+      const t = z._gvBy, t0 = t && Math.abs(t._gvHurlOf - z.wbGlv) < .05 ? t._gvHurl : z._gvT0 != null ? z._gvT0 : z.wbGlv;
+      z._gvT0 = t0; if (G.time < t0) continue;
+      if (z._gvFrom === undefined) z._gvFrom = t && t._gvGR && G.time - t0 < .1 ? t._gvGR.slice() : null;
+      const fr = z._gvFrom, u = fr ? Math.min(1, (G.time - t0) / PLANT) : 1;
+      if (u < 1) { const sc = sc0 * (1 + (FLY_K - 1) * u), y1 = .127 * sc0 * FLY_K * .55; glaiveAt(fr[0] + (z.x - fr[0]) * u, fr[1] + (y1 - fr[1]) * u * u, fr[2] + (z.z - fr[2]) * u, z.seed + now * 14, 0, 0, sc); continue; }
+      const e = Math.min(1, fr ? 1 : (G.time - t0) / .12, (z.wbBeacon - G.time) / .4), sc = sc0 * FLY_K * Math.max(.05, e), r = .127 * sc;
       glaiveAt(z.x, r * .55 + .03 * Math.sin(now * 2 + z.seed), z.z, z.seed + now * 2.2, 0, 0, sc);
       QADD.bill(RD, z.x, .15, z.z, .3, .3, wbgA(WB_COL.teal, .12 * e), 1, 0);
     }
@@ -173238,7 +173492,10 @@ const GV2 = (() => {
       const _gg = wbgGlaive;
       wbgGlaive = function (p) {
         const t = p && p.t;
-        if (S.on && t && p._gvHand && mine(t)) { if (p._gvGone) return; try { flyGlaive(p, t); return; } catch (e) { if (!S.err) { S.err = e.message; if (typeof console !== 'undefined') console.warn('gv2:', e); } } }
+        // (every glaive of hers is the round one. A flight thrown since she was last drawn, or while she was out of view, had not
+        // been marked yet and showed for a frame as the code-built three-bladed glaive)
+        if (S.on && NEWMODELS && t && t.def && t.def.unit === U && !p._gvHand) { mark(t, G.time); const g = t._gvGR; if (p._gvHand && g && mine(t)) p._gvOff = [g[0] - p.x, g[1] - (p.h || .6), g[2] - p.z]; }
+        if (S.on && NEWMODELS && t && p._gvHand) { if (p._gvGone) return; try { flyGlaive(p, t); return; } catch (e) { if (!S.err) { S.err = e.message; if (typeof console !== 'undefined') console.warn('gv2:', e); } } }
         return _gg.apply(this, arguments);
       };
     }
@@ -173270,8 +173527,10 @@ const GV2 = (() => {
      out       the strike's wind-up plays its crouch, then she folds into smoke at her post and steps out of it by her foe
      cutR/L    at her foe's back or flank, over the game's hold (half a second): she draws the dagger back over her shoulder,
                drives it down and in (the game's blow: wbaAt's cut), the other dagger slashed across after it, and holds
-     plunge    Quietus: both daggers lifted and driven down together
-     hopR/L    Sable Step and the Hunt: foe to foe, ending with the next hand's dagger raised
+     outQ, dropQ    Quietus (from the owner's reference video, tools/ok_spells.py): out of the smoke with both arms flung wide, the
+               daggers high over her head, driven down together with all her weight, held low over them
+     outS, stepR, hopSL, stepL, hopSR    Sable Step and the Hunt (the same): the left dagger cut flat across her, then the
+               rising backhand, turn about, foe to foe
      back      into the smoke by her foe and out of it at her post, and five frames settling into her stance
      hit       her health drops;  death  wounded (t.wounded): down on one knee; she rises when she is whole again
    She is drawn where the game has her (wbaAt: at her post or beside a foe, never between; vis, how much of her has
@@ -173280,7 +173539,7 @@ const GV2 = (() => {
    at every tier and grows by UM_TIER.
    Checks: `python -I tools/make_ok.py --check`. Notes: docs/model_pilot/oathknife.md. */
 const OK2 = (() => {
-  const U = 'wb_oathknife', NAMES = ['idle', 'ready', 'out', 'cutR', 'cutL', 'plunge', 'hopR', 'hopL', 'back', 'hit', 'death'];
+  const U = 'wb_oathknife', NAMES = ['idle', 'ready', 'out', 'cutR', 'cutL', 'plunge', 'hopR', 'hopL', 'back', 'hit', 'death', 'outQ', 'dropQ', 'outS', 'stepR', 'stepL', 'hopSR', 'hopSL'];
   const PRE = 6 / 30, AIR = 7 / 30, AIRB = 9 / 30, SETTLE = 5 / 30, EASE = .05, BASE_H = .05;
   const S = { on: true, err: null };
   // the dagger's glint (draw): seconds before and after the blow, the least seconds between two of them on one Nightblade,
@@ -173385,9 +173644,9 @@ const OK2 = (() => {
     // the leap, beat by beat (the game's own: wbaAt)
     const p = typeof wbaAt === 'function' ? wbaAt(t) : null;
     if (p) {
-      const c = t.chg, q = c.kind === 'wb_quietus', id = c.at + ':' + p.k; t._okEnd = c.at + c.T; t._okBeat = p;
-      if (p.ph === 'out') { const hand = (p.k % 2 ? 'L' : 'R'); return p.k === 0 ? { c: 'out', s: PRE + p.u * AIR, rate: 60, mv: 'out' + c.at } : { c: 'hop' + hand, s: p.u * AIR, rate: 60, mv: 'hop' + id }; }
-      if (p.ph === 'hold') return { c: q ? 'plunge' : p.k % 2 ? 'cutL' : 'cutR', s: p.u * CL.cutR.len, rate: 60, mv: 'cut' + id };
+      const c = t.chg, q = c.kind === 'wb_quietus', st = c.kind === 'wb_sablestep' || c.kind === 'wb_oathhunt', id = c.at + ':' + p.k; t._okEnd = c.at + c.T; t._okBeat = p;
+      if (p.ph === 'out') { const hand = (p.k % 2 ? 'L' : 'R'); return p.k === 0 ? { c: q ? 'outQ' : st ? 'outS' : 'out', s: PRE + p.u * AIR, rate: 60, mv: 'out' + c.at } : { c: (st ? 'hopS' : 'hop') + hand, s: p.u * AIR, rate: 60, mv: 'hop' + id }; }
+      if (p.ph === 'hold') return { c: q ? 'dropQ' : (st ? 'step' : 'cut') + (p.k % 2 ? 'L' : 'R'), s: p.u * CL.cutR.len, rate: 60, mv: 'cut' + id };
       return { c: 'back', s: p.u * AIRB, rate: 60, mv: 'back' + c.at };
     }
     t._okBeat = null;
@@ -173459,8 +173718,9 @@ const OK2 = (() => {
               QADD.quad([ax - sx, ay - sy, az - sz], [bx - sx, by - sy, bz - sz], [bx + sx, by + sy, bz + sz], [ax + sx, ay + sy, az + sz], col, 6);
             };
             const one = (g0, g1) => { sliver(g0, g1, GL.at[0], GL.at[1], GL.w * s, [GL.col[0], GL.col[1], GL.col[2], GL.a * fa]); };
-            if (P.c === 'plunge' || P.c !== 'cutL') one(grdR, tipR);
-            if (P.c === 'plunge' || P.c === 'cutL') one(grdL, tipL);
+            const left = P.c === 'cutL' || P.c === 'stepL' || P.c === 'stepR';   // (both blows of her step are the left dagger's)
+            if (!left) one(grdR, tipR);
+            if (P.c === 'dropQ' || left) one(grdL, tipL);
           }
         }
       }
@@ -173784,10 +174044,11 @@ const RC2 = (() => {
   try { S.on = !/[?&]rc=old\b/.test(location.search); } catch (e) {}
 
   let D = null, R = null, MESH_ = null, img = null, NB = 0;
-  let H = null, PAR = null, HIPS = 0, BOOK = -1, HEADY = 0.855, MK = null, BI = null;
+  let H = null, PAR = null, HIPS = 0, BOOK = -1, CK = [], CS = null,   // (CK: the cloak's own bones, which slide as well as turn: tools/rc_cloak.py)
+    HEADY = 0.855, MK = null, BI = null;
   const CL = {};
   const b64 = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u.buffer; };
-  const newPose = () => ({ q: new Float32Array(NB * 4), t: new Float32Array(3), bt: new Float32Array(3) });
+  const newPose = () => ({ q: new Float32Array(NB * 4), t: new Float32Array(3), bt: new Float32Array(3), kt: new Float32Array(CK.length * 3) });
 
   function sample(c, sec, P) {
     const n = c.n; let u = sec * 30, i0, i1, f;
@@ -173806,6 +174067,7 @@ const RC2 = (() => {
       P.t[k] = c.t[i0 * 3 + k] + (c.t[i1 * 3 + k] - c.t[i0 * 3 + k]) * f;
       P.bt[k] = c.bt ? (c.bt[i0 * 3 + k] + (c.bt[i1 * 3 + k] - c.bt[i0 * 3 + k]) * f) : 0;
     }
+    if (c.kt) for (let k = 0, m = P.kt.length; k < m; k++) P.kt[k] = c.kt[i0 * m + k] + (c.kt[i1 * m + k] - c.kt[i0 * m + k]) * f;
     return P;
   }
 
@@ -173823,6 +174085,7 @@ const RC2 = (() => {
       A.t[k] += (B.t[k] - A.t[k]) * w;
       A.bt[k] += (B.bt[k] - A.bt[k]) * w;
     }
+    for (let k = 0; k < A.kt.length; k++) A.kt[k] += (B.kt[k] - A.kt[k]) * w;
   }
 
   const _W = new Float32Array(40 * 9), _O = new Float32Array(40 * 3);
@@ -173837,6 +174100,7 @@ const RC2 = (() => {
       let j0 = h0, j1 = h1, j2 = h2;
       if (b === HIPS) { j0 += P.t[0]; j1 += P.t[1]; j2 += P.t[2]; }
       if (b === BOOK) { j0 += P.bt[0]; j1 += P.bt[1]; j2 += P.bt[2]; }
+      if (CS && CS[b] >= 0) { const g = CS[b] * 3; j0 += P.kt[g]; j1 += P.kt[g + 1]; j2 += P.kt[g + 2]; }
       if (p < 0) {
         _W[o] = r00; _W[o + 1] = r01; _W[o + 2] = r02;
         _W[o + 3] = r10; _W[o + 4] = r11; _W[o + 5] = r12;
@@ -173889,12 +174153,13 @@ const RC2 = (() => {
       const c = data.clips && data.clips[nm]; if (!c) throw new Error('rc2: no clip ' + nm);
       const q16 = new Int16Array(b64(c.q)), q = new Float32Array(q16.length);
       const t = new Float32Array(b64(c.t));
-      const bt = c.bt ? new Float32Array(b64(c.bt)) : null;
+      const bt = c.bt ? new Float32Array(b64(c.bt)) : null; const kt = c.kt ? new Float32Array(b64(c.kt)) : null;
       for (let i = 0; i < q16.length; i++) q[i] = q16[i] / 32767;
-      cl[nm] = Object.assign({}, c, { q, t, bt, len: (c.n - (c.loop ? 0 : 1)) / 30 });
+      cl[nm] = Object.assign({}, c, { q, t, bt, kt, len: (c.n - (c.loop ? 0 : 1)) / 30 });
     }
     D = data; R = R_; NB = nb; MK = data.marks; BI = bi; Object.assign(CL, cl);
     H = new Float32Array(NB * 3); PAR = new Int8Array(NB);
+    CK = (data.clk || []).map(n => R_.bones.findIndex(b => b.n === n)); CS = new Int8Array(NB).fill(-1); CK.forEach((b, i) => { CS[b] = i; });
     HIPS = bi.hips; BOOK = bi.book; HEADY = R.bones[bi.head].h[1];
     R.bones.forEach((b, i) => { H[i * 3] = b.h[0]; H[i * 3 + 1] = b.h[1]; H[i * 3 + 2] = b.h[2]; PAR[i] = b.p; });
     const idx = R.groups.body.idx, nc = idx.length;
@@ -173966,7 +174231,7 @@ const RC2 = (() => {
     if (live) {
       const now = G.time, dt = t._rcT == null ? 1 : Math.max(0, Math.min(0.1, now - t._rcT));
       if (!t._rcP || t._rcP.q.length !== NB * 4) {
-        t._rcP = newPose(); t._rcP.q.set(PT.q); t._rcP.t.set(PT.t); t._rcP.bt.set(PT.bt);
+        t._rcP = newPose(); t._rcP.q.set(PT.q); t._rcP.t.set(PT.t); t._rcP.bt.set(PT.bt); t._rcP.kt.set(PT.kt);
       }
       if (dt > 0 || t._rcT == null) {
         follow(t._rcP, PT, P.rate ? 1 - Math.exp(-dt * P.rate) : 1);
@@ -174037,7 +174302,7 @@ const RC2 = (() => {
    Automatically upgrades all 4 Wardbound animated rigs in live gameplay:
      1) Oathbound (wb_oathbound)      — OB_FLUID_RIG (fluid C2-spline greatsword combo, spells & skirt/boot clearance)
      2) Hero Varic Dunmoor (ch_varic) — VR_FLUID_RIG v8 (razor-edge Warden's Oath, pinned-anchor footwork & Hem cloth spring)
-     3) Nightblades (wb_oathknife)    — NB_BACKSTAB_RIG (low-dagger stealth teleports & controlled underarm backstabs)
+     3) Nightblades (wb_oathknife)    — baked into src/model_ok2.js since 27 Dec 2026 (tools/make_ok_strikes.py)
      4) Sable Lancers (wb_stormward)  — SL_REAR_RIG (48-frame warhorse rearing Runefall & front-hoof slam)
    Opt-out via ?wb_rigs=old. Fully compatible with WebGPU labs and paused-frame stability checks.
    ============================================================================ */
@@ -174742,6 +175007,16 @@ function fixVaricRobe(M) {
       m.pos[k * 3 + 2] *= (1.0 - 0.20 * kS);
     }
   }
+  // The skirt hangs from belt to hem as one cloth: its share of the hem bone grows smoothly downward. (As made, the hem's
+  // points sat on it whole beside points wholly on the hips, and in a crouch the robe broke across the thighs in a hard shelf.)
+  const skirtOf = new Set([bix.Hips, bix.Hem, bix.LeftUpLeg, bix.RightUpLeg]);
+  if (bix.Hem != null) for (let k = 0; k < n; k++) {
+    const b0 = m.bone[k * 2] | 0, b1 = m.bone[k * 2 + 1] | 0, y = m.pos[k * 3 + 1];
+    if (y > 0.60 || !(b0 === bix.Hem || (b1 === bix.Hem && b0 === bix.Hips) || (skirtOf.has(b0) && y > 0.30))) continue;
+    // (the gold hem still goes with the shin behind it, from its foot up, so a stride carries the cloth along)
+    const pull = b0 === bix.Hem && shinSet.has(b1) ? Math.min(0.5, (1 - m.bw[k]) * 1.25) * smoothstep(0.30, 0.18, y) : 0;
+    m.bone[k * 2] = bix.Hem; m.bone[k * 2 + 1] = pull > 0.004 ? b1 : bix.Hips; m.bw[k] = pull > 0.004 ? 1 - pull : smoothstep(0.60, 0.20, y);
+  }
   if (m.gl && m.gl.clear) m.gl.clear();
 }
 
@@ -174832,70 +175107,66 @@ const KEYS_CUT_B = [
   [0.68, GUARD_POSE],
 ];
 
-// Move 1: Warden's Oath — Overhead Heave -> RAZOR-EDGE-FIRST Vertical Greatsword Slam + Deep Forward Lunge-Stomp! (0.28s!)
-// Blade orientation fix: edgeHint stays strictly in the vertical YZ swing plane (cutting edge leads straight DOWN!),
-// NEVER [1, 0, 0] (which slapped flat-side first!).
-// Footwork: Right boot steps back & PINS SOLID [-0.052, 0, -0.112]; Left boot lifts & STOMPS hard forward [+0.082, 0, +0.178]!
+// Warden's Oath and Hold Fast, from the owner's reference videos (Muse, 26 Dec 2026). Both boots stay where his guard has them.
+// Both spells land the moment they are cast, so the Oath's lift is a fifth of a second: the blow meets the road at OATH_HIT.
+const VR_FEET = { lf: GUARD_POSE.lf, lfy: GUARD_POSE.lfy, lfp: 0, rf: GUARD_POSE.rf, rfy: GUARD_POSE.rfy, rfp: 0 };
+const vrKey = o => Object.assign({}, VR_FEET, o);
+const OATH_HIT = 0.20, OATH_END = 1.45, HOLD_SET = 0.86;
+// the great sword straight up over his head, then all of his weight down behind it, edge first, the point at the road
 const KEYS_OATH = [
   [0.00, GUARD_POSE],
-  // Right boot takes a decisive rear anchor step while greatsword raises EDGE-FORWARD overhead!
-  [0.10, { hy: -0.05, tw: -0.03, bend: -0.05, drop: 0.018, hx: -0.014, hz: -0.038, nod: -0.06,
-    hilt: [-0.01, 0.88, 0.22], blade: [ 0.01,  0.92,  0.39], edgeHint: [0.00, -0.39,  0.92],
-    lf: [ 0.024, 0.000,  0.048], lfy:  0.14, lfp:  0.00,
-    rf: [-0.052, 0.024, -0.112], rfy: -0.28, rfp:  0.08 }],
-  // Right boot PINS SOLID at [-0.052, 0, -0.112]; Left boot skims low & coiled ready to lunge!
-  [0.18, { hy:  0.00, tw:  0.00, bend: -0.10, drop: 0.016, hx: -0.012, hz: -0.054, nod: -0.12,
-    hilt: [ 0.00, 0.99, 0.14], blade: [ 0.00,  0.76, -0.65], edgeHint: [0.00,  0.65,  0.76],
-    lf: [ 0.052, 0.026,  0.032], lfy:  0.14, lfp: -0.08,
-    rf: [-0.052, 0.000, -0.112], rfy: -0.32, rfp:  0.00 }],
-  // Explosive EDGE-FIRST downward cleave + forward left-boot drive (rear right STAYS PINNED at z=-0.112!)
-  [0.24, { hy:  0.00, tw:  0.02, bend:  0.07, drop: 0.048, hx:  0.012, hz:  0.040, nod: -0.02,
-    hilt: [ 0.00, 0.78, 0.34], blade: [ 0.00,  0.48,  0.88], edgeHint: [0.00, -0.88,  0.48],
-    lf: [ 0.078, 0.018,  0.148], lfy:  0.16, lfp: -0.12,
-    rf: [-0.052, 0.012, -0.112], rfy: -0.24, rfp:  0.18 }],
-  // IMPACT (0.28s): Greatsword slams low & horizontal straight ahead RAZOR-EDGE DOWN! Left boot STOMPS hard, rear heel rises!
-  [0.28, { hy:  0.02, tw:  0.03, bend:  0.22, drop: 0.080, hx:  0.024, hz:  0.082, nod:  0.10,
-    hilt: [ 0.00, 0.40, 0.36], blade: [ 0.00, -0.22,  0.975], edgeHint: [0.00, -0.975, -0.22],
-    lf: [ 0.084, 0.000,  0.178], lfy:  0.18, lfp:  0.00,
-    rf: [-0.052, 0.024, -0.112], rfy: -0.16, rfp:  0.36 }],
-  [0.36, { hy:  0.02, tw:  0.03, bend:  0.25, drop: 0.086, hx:  0.026, hz:  0.086, nod:  0.12,
-    hilt: [ 0.00, 0.36, 0.37], blade: [ 0.00, -0.26,  0.965], edgeHint: [0.00, -0.965, -0.26],
-    lf: [ 0.084, 0.000,  0.178], lfy:  0.18, lfp:  0.00,
-    rf: [-0.052, 0.026, -0.112], rfy: -0.16, rfp:  0.38 }],
-  // Heroic commanded lunge hold (both boots locked on the dais while the flaming-gold wave surges forward!)
-  [0.72, { hy:  0.01, tw:  0.02, bend:  0.20, drop: 0.074, hx:  0.020, hz:  0.074, nod:  0.08,
-    hilt: [ 0.00, 0.39, 0.36], blade: [ 0.00, -0.22,  0.975], edgeHint: [0.00, -0.975, -0.22],
-    lf: [ 0.084, 0.000,  0.178], lfy:  0.18, lfp:  0.00,
-    rf: [-0.052, 0.022, -0.112], rfy: -0.18, rfp:  0.32 }],
-  // Push off lead boot -> clean visible step back into guard!
-  [0.92, { hy: -0.06, tw:  0.02, bend:  0.06, drop: 0.032, hx: -0.006, hz:  0.022, nod:  0.00,
-    hilt: [-0.04, 0.62, 0.31], blade: [ 0.08,  0.35,  0.93], edgeHint: [-0.15, -0.92,  0.36],
-    lf: [ 0.054, 0.026,  0.105], lfy:  0.18, lfp:  0.10,
-    rf: [-0.038, 0.000, -0.078], rfy: -0.22, rfp:  0.00 }],
-  [1.12, GUARD_POSE],
+  [0.045, vrKey({ hy: -0.10, tw: -0.06, bend: 0.10, drop: 0.050, hx: -0.008, hz: -0.010, nod: 0.04,
+    hilt: [-0.05, 0.82, 0.28], blade: [0.05, 0.86, 0.50], edgeHint: [-0.12, -0.50, 0.86] })],
+  [0.105, vrKey({ hy: -0.03, tw: -0.02, bend: -0.12, drop: 0.006, hx: 0.000, hz: -0.026, nod: -0.06,
+    hilt: [0.00, 1.26, 0.03], blade: [0.00, 0.24, -0.97], edgeHint: [0.00, 0.97, 0.24] })],
+  [0.135, vrKey({ hy: 0.00, tw: 0.00, bend: -0.10, drop: 0.012, hx: 0.000, hz: -0.018, nod: -0.04,
+    hilt: [0.00, 1.25, 0.10], blade: [0.00, 0.56, -0.83], edgeHint: [0.00, 0.83, 0.56] })],
+  [0.170, vrKey({ hy: 0.01, tw: 0.02, bend: 0.30, drop: 0.090, hx: 0.004, hz: 0.004, nod: 0.02,
+    hilt: [0.00, 0.86, 0.42], blade: [0.00, 0.34, 0.94], edgeHint: [0.00, -0.94, 0.34] })],
+  [OATH_HIT, vrKey({ hy: 0.02, tw: 0.03, bend: 0.92, drop: 0.180, hx: 0.006, hz: 0.006, nod: 0.00,
+    hilt: [0.00, 0.31, 0.45], blade: [0.00, -0.61, 0.79], edgeHint: [0.00, -0.79, -0.61] })],
+  [0.28, vrKey({ hy: 0.02, tw: 0.03, bend: 1.10, drop: 0.220, hx: 0.006, hz: 0.000, nod: 0.02,
+    hilt: [0.00, 0.23, 0.42], blade: [0.00, -0.56, 0.83], edgeHint: [0.00, -0.83, -0.56] })],
+  [0.50, vrKey({ hy: 0.02, tw: 0.03, bend: 1.03, drop: 0.208, hx: 0.004, hz: 0.000, nod: -0.08,
+    hilt: [0.00, 0.25, 0.41], blade: [0.00, -0.62, 0.78], edgeHint: [0.00, -0.78, -0.62] })],
+  [0.88, vrKey({ hy: 0.01, tw: 0.02, bend: 0.95, drop: 0.196, hx: 0.002, hz: 0.002, nod: -0.14,
+    hilt: [0.00, 0.28, 0.41], blade: [0.00, -0.65, 0.76], edgeHint: [0.00, -0.76, -0.65] })],
+  [1.14, vrKey({ hy: -0.07, tw: 0.04, bend: 0.26, drop: 0.075, hx: -0.003, hz: 0.004, nod: -0.06,
+    hilt: [-0.06, 0.58, 0.34], blade: [0.04, -0.12, 0.99], edgeHint: [-0.12, -0.98, -0.12] })],
+  [OATH_END, GUARD_POSE],
 ];
 
-// Move 2: Hold Fast — Decisive Wide-Stance Warden Stomp + Skyward Two-Handed Greatsword Vigil! (locks at 0.24s!)
-const HOLD_POSE = {
-  hy: 0.00, tw: 0.00, bend: -0.05, drop: 0.040, hx: 0.00, hz: 0.010, nod: -0.10,
-  hilt: [0.00, 0.94, 0.22], blade: [0.00, 0.994, 0.11], edgeHint: [0.0, -0.11, 0.994],
-  lf: [ 0.080, 0.000,  0.066], lfy:  0.34, lfp:  0.00,
-  rf: [-0.080, 0.000, -0.052], rfy: -0.36, rfp:  0.00,
-};
+// the sword swung down past his right, round under and up his left side, over his head, and drawn down before his face to
+// stand there: low, wide, turned a little to his left behind the blade
+const HOLD_POSE = vrKey({ hy: 0.17, tw: 0.48, bend: 0.24, drop: 0.176, hx: 0.004, hz: 0.004, nod: -0.05,
+  hilt: [0.120, 0.655, 0.255], blade: [0.00, 0.999, 0.02], edgeHint: [0.55, -0.02, 0.83] });
 const KEYS_HOLD_IN = [
   [0.00, GUARD_POSE],
-  // Crisp athletic step-out lifting left boot wide into an unbreakable square Warden stance!
-  [0.11, { hy: -0.04, tw: 0.02, bend: -0.02, drop: 0.028, hx: -0.018, hz: 0.008, nod: -0.04,
-    hilt: [0.00, 0.76, 0.27], blade: [0.02, 0.95, 0.31], edgeHint: [0.0, -0.31, 0.95],
-    lf: [ 0.072, 0.026,  0.064], lfy:  0.28, lfp: -0.08,
-    rf: [-0.058, 0.016, -0.054], rfy: -0.32, rfp:  0.06 }],
-  // STOMP PLANT (0.24s): Both armored boots slam wide into the stone dais!
-  [0.24, { hy:  0.00, tw: 0.00, bend: -0.08, drop: 0.050, hx:  0.000, hz: 0.012, nod: -0.14,
-    hilt: [0.00, 0.98, 0.21], blade: [0.00, 0.996, 0.09], edgeHint: [0.0, -0.09, 0.996],
-    lf: [ 0.084, 0.000,  0.070], lfy:  0.36, lfp:  0.00,
-    rf: [-0.084, 0.000, -0.056], rfy: -0.38, rfp:  0.00 }],
-  [0.36, HOLD_POSE],
+  [0.12, vrKey({ hy: -0.24, tw: -0.16, bend: 0.50, drop: 0.060, hx: -0.014, hz: 0.000, nod: 0.02,
+    hilt: [-0.14, 0.49, 0.30], blade: [-0.22, -0.30, 0.93], edgeHint: [0.00, -0.93, -0.30] })],
+  [0.20, vrKey({ hy: -0.14, tw: -0.06, bend: 0.46, drop: 0.060, hx: -0.010, hz: 0.000, nod: 0.02,
+    hilt: [-0.06, 0.55, 0.29], blade: [0.12, -0.90, 0.42], edgeHint: [0.97, 0.12, 0.00] })],
+  [0.27, vrKey({ hy: -0.02, tw: 0.08, bend: 0.24, drop: 0.042, hx: -0.004, hz: -0.004, nod: 0.00,
+    hilt: [0.00, 0.64, 0.26], blade: [0.93, -0.25, 0.26], edgeHint: [0.22, 0.95, 0.10] })],
+  [0.33, vrKey({ hy: 0.02, tw: 0.08, bend: 0.02, drop: 0.022, hx: 0.000, hz: -0.008, nod: -0.02,
+    hilt: [0.02, 0.92, 0.27], blade: [0.92, 0.36, -0.12], edgeHint: [-0.28, 0.90, 0.30] })],
+  [0.40, vrKey({ hy: 0.02, tw: 0.04, bend: -0.07, drop: 0.010, hx: 0.000, hz: -0.014, nod: -0.05,
+    hilt: [0.01, 1.22, 0.14], blade: [0.50, 0.78, -0.38], edgeHint: [-0.30, 0.55, 0.78] })],
+  [0.48, vrKey({ hy: 0.02, tw: 0.04, bend: -0.09, drop: 0.006, hx: 0.000, hz: -0.018, nod: -0.05,
+    hilt: [0.01, 1.27, 0.09], blade: [0.04, 0.97, -0.24], edgeHint: [0.05, 0.24, 0.97] })],
+  [0.55, vrKey({ hy: 0.06, tw: 0.12, bend: -0.04, drop: 0.030, hx: 0.000, hz: -0.010, nod: -0.04,
+    hilt: [0.03, 1.17, 0.18], blade: [0.02, 0.995, -0.08], edgeHint: [0.25, 0.08, 0.96] })],
+  [0.70, vrKey({ hy: 0.18, tw: 0.50, bend: 0.29, drop: 0.200, hx: 0.004, hz: 0.006, nod: -0.04,
+    hilt: [0.120, 0.62, 0.255], blade: [0.00, 0.997, 0.06], edgeHint: [0.55, -0.05, 0.83] })],
+  [HOLD_SET, HOLD_POSE],
 ];
+// held: a slow heavy push down into the road, over and over (a second's gathering rise, half a second's push: three beats of
+// the ward), the weight going a little from boot to boot
+function vrHold(e, now) {
+  const ph = (e % 1.5) / 1.5, up = smoothstep(0, 0.64, ph) * (1 - smoothstep(0.66, 0.94, ph)), sw = Math.sin(now * 1.7), H = HOLD_POSE;
+  return vrKey({ hy: H.hy + 0.025 * sw, tw: H.tw - 0.015 * sw, bend: H.bend - 0.09 * up, drop: H.drop - 0.048 * up, hx: H.hx + 0.008 * sw, hz: H.hz - 0.006 * up, nod: H.nod + 0.02 * up,
+    hilt: [H.hilt[0] + 0.005 * sw, H.hilt[1] + 0.115 * up, H.hilt[2] + 0.012 * up], blade: [0.012 * sw, 0.999, 0.02 - 0.05 * up], edgeHint: H.edgeHint });
+}
 
 // Move 3: The Last Gate — 1.68s 3-Part Heroic Combo with Anchored Martial Footwork!
 //   Part 1: Left anchors while Right lifts & steps wide back-right [-0.084, 0, -0.118]
@@ -175168,7 +175439,7 @@ function buildVaricPose(R, k, now, animSeed, out) {
     const restH = B[ftB].h;
     const ankTarget = [restH[0] + dx, restH[1] + dy, restH[2] + dz];
 
-    const kneePole = UMX.mv(UMX.ry(fy * 0.72 + hy * 0.28), [0.16 * sideSign, 0.14, 1.0]);
+    const kneePole = UMX.mv(UMX.ry(fy * 0.72 + hy * 0.28), [(0.16 + 0.55 * smoothstep(0.09, 0.20, k.drop)) * sideSign, 0.14, 1.0]);   // (a deep crouch opens the knees)
     solveTwoBone(R, out, upB, legB, ftB, ankTarget, kneePole);
 
     // Rotate boot around its TRUE anatomical ankle center (z = 0.005 in rest, avoiding LeftFoot.h.z = -0.0745 offset!)
@@ -175323,9 +175594,13 @@ function applyRobeClothSpring(R, out, t, k, dt, now) {
     C.vr += ((-dSide * 0.068 + gravRoll - C.roll) * kr - cr * C.vr) * dt;
     C.roll = clamp(C.roll + C.vr * dt, -0.10, 0.10);
 
-    C.pYaw = k.hy; C.pBend = k.bend; C.pHz = k.hz; C.pHx = k.hx;
+    const fall = (k.drop - (C.pDrop != null ? C.pDrop : k.drop)) / dt;   // a hard drop throws the skirt wide for a moment
+    C.flare = Math.max((C.flare || 0) * Math.exp(-dt / 0.16), Math.min(0.24, Math.max(0, fall - 0.7) * 0.13));
+    C.fl = (C.fl || 0) + (C.flare - (C.fl || 0)) * (1 - Math.exp(-dt / 0.035));
+    C.pDrop = k.drop; C.pYaw = k.hy; C.pBend = k.bend; C.pHz = k.hz; C.pHx = k.hx;
   }
 
+  const deep = smoothstep(0.08, 0.18, k.drop);
   const breezeY = Math.sin(now * 2.3 + (t.anim || 0) * 3.0) * 0.028;
   const breezeP = Math.cos(now * 1.85 + 1.1) * 0.020;
   const breezeR = Math.sin(now * 2.05 + 2.4) * 0.018;
@@ -175334,19 +175609,22 @@ function applyRobeClothSpring(R, out, t, k, dt, now) {
   const hemSub = R.sub.Hem || [hemB];
   umTurn(out, hemSub, UMX.ry(C.yaw + breezeY), piv);
   const axX = UMX.mv(UMX.ry(k.hy), [1, 0, 0]);
-  umTurn(out, hemSub, UMX.rot(axX[0], axX[1], axX[2], C.pitch + breezeP), piv);
+  umTurn(out, hemSub, UMX.rot(axX[0], axX[1], axX[2], C.pitch + breezeP - deep * (k.bend * 0.14 + 0.06)), piv);   // (in a crouch the hem hangs plumb and out over the knees, not back with the hips)
   const axZ = UMX.mv(UMX.ry(k.hy), [0, 0, 1]);
   umTurn(out, hemSub, UMX.rot(axZ[0], axZ[1], axZ[2], C.roll + breezeR), piv);
 
   // Lift hem cleanly during deep anchored lunges so both front stomping boot & rear pushing boot shine clearly!
   const strideLift = Math.max(0, strideZ - 0.12) * 0.16 + Math.max(0, strideX - 0.06) * 0.12;
-  const liftFix = k.drop * 0.60 + strideLift;
+  const liftFix = k.drop * 0.66 + strideLift + 0.026 * deep;
+  const wide = 1 + 2.4 * Math.max(0, k.drop - 0.08) + (C.fl || 0);   // (and spreads the skirt over them)
   const shiftX = clamp(footMidX * 0.30, -0.020, 0.020);
   const shiftZ = clamp(footMidZ * 0.30, -0.020, 0.020);
+  const reach = 1 + 1.3 * Math.max(0, strideZ - 0.13);   // (a long stride opens the skirt fore and aft)
   for (const b of hemSub) {
     out[b * 12 + 3]  += shiftX;
     out[b * 12 + 7]  += liftFix;
     out[b * 12 + 11] += shiftZ;
+    if (wide * reach > 1.001) for (const [q, c, w] of [[0, piv[0], wide], [8, piv[2], wide * reach]]) { out[b * 12 + q] *= w; out[b * 12 + q + 1] *= w; out[b * 12 + q + 2] *= w; out[b * 12 + q + 3] = c + (out[b * 12 + q + 3] - c) * w; }
   }
 }
 
@@ -175359,19 +175637,16 @@ function getLiveVaricParams(t, now) {
     const C = t.ab && t.ab.cast;
     if (C && C.at != null && now >= C.at) {
       const u = clamp((now - C.at) / Math.max(0.05, C.T), 0, 1);
-      if (C.id === 'ch_wardensoath') return { k: sampleFluidKeys(KEYS_OATH, 0.28 * u), blendRate: 36 };
-      if (C.id === 'ch_holdfast')    return { k: sampleFluidKeys(KEYS_HOLD_IN, 0.24 * u), blendRate: 30 };
+      if (C.id === 'ch_wardensoath') return { k: sampleFluidKeys(KEYS_OATH, 0.135 * u), blendRate: 36 };
+      if (C.id === 'ch_holdfast')    return { k: sampleFluidKeys(KEYS_HOLD_IN, 0.55 * u), blendRate: 30 };
       if (C.id === 'ch_lastgate')    return { k: sampleFluidKeys(KEYS_GATE, 0.34 * u), blendRate: 36 };
     }
     const id = t._obId || (t.ab && t.ab.last), at = t._obAt != null ? t._obAt : (t.ab && t.ab.lastAt);
     const cu = at != null ? now - at : 99;
-    if (id === 'ch_wardensoath' && cu >= 0 && cu < 0.88) {
-      const k = sampleFluidKeys(KEYS_OATH, 0.28 + cu);
-      if (cu < 0.14) {
-        const sh = Math.sin(cu * 68.0) * (1 - cu / 0.14) * 0.010;
-        k.hilt[1] += sh;
-      }
-      return { k, blendRate: 38 };
+    if (id === 'ch_wardensoath' && cu >= 0 && cu < OATH_END && !(cu > 0.95 && t.windup > 0.05 && t.tg)) {   // (his next cut takes over once he is on his way up)
+      const k = sampleFluidKeys(KEYS_OATH, cu), d = cu - OATH_HIT;
+      if (d > 0 && d < 0.14) k.hilt[1] += Math.sin(d * 68.0) * (1 - d / 0.14) * 0.010;
+      return { k, blendRate: cu < OATH_HIT + 0.1 ? 70 : 30 };
     }
     if (id === 'ch_lastgate' && cu >= 0 && cu < 1.68) {
       const k = sampleFluidKeys(KEYS_GATE, cu);
@@ -175384,26 +175659,11 @@ function getLiveVaricParams(t, now) {
     }
     const holdDur = (typeof G !== 'undefined' && G && G.zones && G.zones.some(z => z && z.k === 'ch_holdfast' && z.t === t && z.until > now));
     if (holdDur || (id === 'ch_holdfast' && cu >= 0 && cu < 5.0)) {
-      if (id === 'ch_holdfast' && cu >= 0 && cu < 0.36) {
-        return { k: sampleFluidKeys(KEYS_HOLD_IN, cu), blendRate: 32 };
-      }
-      const beatPh = (now * 2.0) % 1;
-      const bf = Math.exp(-beatPh * 5.0);
-      const sway = Math.sin(now * 2.4) * 0.022;
-      const shiftX = Math.sin(now * 1.9) * 0.016;
-      return {
-        k: {
-          hy: sway, tw: -sway * 0.5, bend: -0.05 - 0.04 * bf, drop: 0.040 + 0.018 * bf,
-          hx: shiftX, hz: 0.010 + 0.010 * bf, nod: -0.10 - 0.06 * bf,
-          hilt: [0.0, 0.94 + 0.024 * bf, 0.22 - 0.012 * bf],
-          blade: [0.0, 0.994, 0.11 - 0.03 * bf],
-          edgeHint: [0.0, -0.11, 0.994],
-          lf: [ 0.080 + 0.008 * bf, 0.000,  0.066 + 0.010 * bf], lfy:  0.34 + sway * 0.5, lfp: 0.00,
-          rf: [-0.080 - 0.008 * bf, 0.000, -0.052 - 0.008 * bf], rfy: -0.36 + sway * 0.5, rfp: 0.00,
-        },
-        blendRate: 18,
-      };
+      t._vrHeld = now;
+      if (id === 'ch_holdfast' && cu >= 0 && cu < HOLD_SET) return { k: sampleFluidKeys(KEYS_HOLD_IN, cu), blendRate: 45 };
+      return { k: vrHold(id === 'ch_holdfast' ? cu - HOLD_SET : now, now), blendRate: 18 };
     }
+    if (t._vrHeld != null && now >= t._vrHeld && now - t._vrHeld < 0.6 && !(t.windup > 0.05 && t.tg)) return { k: GUARD_POSE, blendRate: 6 };   // (up out of the brace without haste)
     const s = t.shotT == null ? 9 : t.shotT, w = t.windup || 0, n = t.shots | 0;
     if (n > 0 && s >= 0 && s < 0.42 && !(w > 0.25 && t.tg)) {
       const keys = ((n - 1) & 1) ? KEYS_CUT_B : KEYS_CUT_A;
@@ -175426,9 +175686,9 @@ function getLiveVaricParams(t, now) {
   }
 
   if (m === 1) {
-    if (sp.phase === 'windup') return { k: sampleFluidKeys(KEYS_OATH, clamp(sp.t, 0, 0.28)), blendRate: 38 };
+    if (sp.phase === 'windup') return { k: sampleFluidKeys(KEYS_OATH, clamp(sp.t, 0, OATH_HIT)), blendRate: 38 };
     if (sp.phase === 'oath_slam') {
-      const k = sampleFluidKeys(KEYS_OATH, 0.28 + sp.t);
+      const k = sampleFluidKeys(KEYS_OATH, OATH_HIT + sp.t);
       if (sp.t < 0.14) {
         const sh = Math.sin(sp.t * 68.0) * (1 - sp.t / 0.14) * 0.010;
         k.hilt[1] += sh;
@@ -175439,24 +175699,9 @@ function getLiveVaricParams(t, now) {
   }
 
   if (m === 2) {
-    if (sp.phase === 'windup') return { k: sampleFluidKeys(KEYS_HOLD_IN, clamp(sp.t, 0, 0.24)), blendRate: 32 };
+    if (sp.phase === 'windup') return { k: sampleFluidKeys(KEYS_HOLD_IN, clamp(sp.t, 0, 0.55)), blendRate: 32 };
     if (sp.phase === 'hold') {
-      if (sp.t < 0.12) return { k: sampleFluidKeys(KEYS_HOLD_IN, 0.24 + sp.t), blendRate: 32 };
-      const bf = sp.beatFlash || 0;
-      const sway = Math.sin(now * 2.4) * 0.022;
-      const shiftX = Math.sin(now * 1.9) * 0.016;
-      return {
-        k: {
-          hy: sway, tw: -sway * 0.5, bend: -0.05 - 0.04 * bf, drop: 0.040 + 0.018 * bf,
-          hx: shiftX, hz: 0.010 + 0.010 * bf, nod: -0.10 - 0.06 * bf,
-          hilt: [0.0, 0.94 + 0.024 * bf, 0.22 - 0.012 * bf],
-          blade: [0.0, 0.994, 0.11 - 0.03 * bf],
-          edgeHint: [0.0, -0.11, 0.994],
-          lf: [ 0.080 + 0.008 * bf, 0.000,  0.066 + 0.010 * bf], lfy:  0.34 + sway * 0.5, lfp: 0.00,
-          rf: [-0.080 - 0.008 * bf, 0.000, -0.052 - 0.008 * bf], rfy: -0.36 + sway * 0.5, rfp: 0.00,
-        },
-        blendRate: 18,
-      };
+      return sp.t < HOLD_SET - 0.55 ? { k: sampleFluidKeys(KEYS_HOLD_IN, 0.55 + sp.t), blendRate: 32 } : { k: vrHold(sp.t, now), blendRate: 18 };
     }
     return { k: GUARD_POSE, blendRate: 10 };
   }
@@ -175524,344 +175769,9 @@ return { install, isInstalled: () => installed };
 
 }
 
-// ---- 3. NIGHTBLADE BACKSTAB & LOW-DAGGER TELEPORT RIG ----
-if (!window.NB_BACKSTAB_RIG) {
-/* Ravenswood Keep — Nightblades Fast Underarm Backstab Rig (NB_BACKSTAB_RIG v3)
-   CRITICAL REST-SPACE GEOMETRY (from tools/ok_rig.py):
-   - Engine space: +Y up, +Z forward, +X left, -X right.
-   - Forearms hang DOWN (-Y) at rest, while daggers (tip - grip) ALREADY point FORWARD (+Z, perpendicular to forearm!).
-   - Therefore handR/handL MUST aim the dagger's true rest axis [0, 0, 1] directly along wantBladeW (never dir0[hand]!),
-     so the blades NEVER tip upward toward the sky during teleports (out/hopR/hopL/back) or underarm stabs (cutR/cutL/plunge)!
-*/
-window.NB_BACKSTAB_RIG = (function () {
-'use strict';
-
-let installed = false;
-
-const D2R = Math.PI / 180;
-function norm3(v) {
-  const l = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / l, v[1] / l, v[2] / l];
-}
-function cross3(a, b) {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
-function dot3(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
-
-function qMul(a, b) {
-  return [
-    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-  ];
-}
-function qConj(q) { return [-q[0], -q[1], -q[2], q[3]]; }
-function qNorm(q) {
-  const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
-  return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
-}
-function qAxis(ax, rad) {
-  const s = Math.sin(rad * 0.5), c = Math.cos(rad * 0.5);
-  const a = norm3(ax);
-  return [a[0] * s, a[1] * s, a[2] * s, c];
-}
-function qRotV(q, v) {
-  const qv = [v[0], v[1], v[2], 0];
-  const r = qMul(qMul(q, qv), qConj(q));
-  return [r[0], r[1], r[2]];
-}
-function qFromTo(aIn, bIn) {
-  const a = norm3(aIn), b = norm3(bIn);
-  const d = dot3(a, b);
-  if (d > 0.9999) return [0, 0, 0, 1];
-  if (d < -0.9999) {
-    let ax = cross3([1, 0, 0], a);
-    if (Math.hypot(ax[0], ax[1], ax[2]) < 1e-3) ax = cross3([0, 0, 1], a);
-    return qAxis(ax, Math.PI);
-  }
-  const c = cross3(a, b);
-  return qNorm([c[0], c[1], c[2], 1 + d]);
-}
-function qEulerYXZ(yawDeg, pitchDeg, rollDeg) {
-  const qy = qAxis([0, 1, 0], yawDeg * D2R);
-  const qx = qAxis([1, 0, 0], pitchDeg * D2R);
-  const qz = qAxis([0, 0, 1], rollDeg * D2R);
-  return qMul(qMul(qy, qx), qz);
-}
-function easeSmooth(u) {
-  const t = Math.max(0, Math.min(1, u));
-  return t * t * (3 - 2 * t);
-}
-function lerp(a, b, t) { return a + (b - a) * t; }
-function lerp3(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]; }
-
-function evalKeys(keys, u) {
-  if (u <= keys[0].t) return keys[0];
-  const last = keys[keys.length - 1];
-  if (u >= last.t) return last;
-  for (let i = 0; i < keys.length - 1; i++) {
-    const a = keys[i], b = keys[i + 1];
-    if (u >= a.t && u <= b.t) {
-      const f = (u - a.t) / Math.max(1e-5, b.t - a.t);
-      const e = a.snap ? Math.pow(f, 0.52) : easeSmooth(f);
-      const out = {};
-      for (const k in a) {
-        if (k === 't' || k === 'snap') continue;
-        out[k] = Array.isArray(a[k]) ? lerp3(a[k], b[k], e) : lerp(a[k], b[k], e);
-      }
-      return out;
-    }
-  }
-  return last;
-}
-
-function sampleClipBase(clip, u, nb) {
-  const fIdx = Math.max(0, Math.min(clip.n - 1, u * (clip.n - 1)));
-  const i0 = Math.min(clip.n - 2, Math.floor(fIdx));
-  const i1 = i0 + 1;
-  const f = fIdx - i0;
-  const qOut = new Float32Array(nb * 4);
-  const tOut = new Float32Array(3);
-  const a0 = i0 * nb * 4, b0 = i1 * nb * 4;
-  for (let k = 0; k < nb * 4; k += 4) {
-    let ax = clip.q[a0 + k], ay = clip.q[a0 + k + 1], az = clip.q[a0 + k + 2], aw = clip.q[a0 + k + 3];
-    let bx = clip.q[b0 + k], by = clip.q[b0 + k + 1], bz = clip.q[b0 + k + 2], bw = clip.q[b0 + k + 3];
-    if (ax * bx + ay * by + az * bz + aw * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
-    const x = ax + (bx - ax) * f, y = ay + (by - ay) * f, z = az + (bz - az) * f, w = aw + (bw - aw) * f;
-    const l = 1 / (Math.hypot(x, y, z, w) || 1);
-    qOut[k] = x * l; qOut[k + 1] = y * l; qOut[k + 2] = z * l; qOut[k + 3] = w * l;
-  }
-  for (let k = 0; k < 3; k++) tOut[k] = clip.t[i0 * 3 + k] + (clip.t[i1 * 3 + k] - clip.t[i0 * 3 + k]) * f;
-  return { q: qOut, t: tOut };
-}
-
-function getRestDirs(R) {
-  const bix = R.bix, bones = R.bones, dir0 = {};
-  const nextMap = { armR: 'foreR', foreR: 'handR', handR: 'fingR', armL: 'foreL', foreL: 'handL', handL: 'fingL' };
-  for (const nm of ['armR', 'foreR', 'handR', 'armL', 'foreL', 'handL']) {
-    const bi = bix[nm];
-    if (bi == null) continue;
-    const b = bones[bi], cn = nextMap[nm];
-    const childH = (cn && bix[cn] != null) ? bones[bix[cn]].h : b.t;
-    dir0[nm] = norm3([childH[0] - b.h[0], childH[1] - b.h[1], childH[2] - b.h[2]]);
-  }
-  return dir0;
-}
-
-function setQ(arr, off, bi, q) {
-  if (bi == null) return;
-  const k = off + bi * 4;
-  arr[k] = q[0]; arr[k + 1] = q[1]; arr[k + 2] = q[2]; arr[k + 3] = q[3];
-}
-
-// Aims upper arm -> forearm -> ACTUAL DAGGER BLADE AXIS ([0, 0, 1] at rest!) cleanly along wantBladeW!
-function aimArmAndBlade(qArr, off, dir0, parentWorldQ, armBi, foreBi, handBi, armName, foreName, wantArmW, wantForeW, wantBladeW, twistDeg) {
-  const wantArmL = qRotV(qConj(parentWorldQ), norm3(wantArmW));
-  const qArm = qFromTo(dir0[armName], wantArmL);
-  setQ(qArr, off, armBi, qArm);
-  const armWorldQ = qMul(parentWorldQ, qArm);
-
-  const wantForeL = qRotV(qConj(armWorldQ), norm3(wantForeW));
-  const qFore = qMul(qFromTo(dir0[foreName], wantForeL), qAxis(dir0[foreName], twistDeg * D2R));
-  setQ(qArr, off, foreBi, qFore);
-  const foreWorldQ = qMul(armWorldQ, qFore);
-
-  // CRITICAL: At rest, the dagger blade runs along +Z ([0, 0, 1]), NOT down along the arm!
-  // Aiming [0, 0, 1] directly onto wantBladeW guarantees the knife NEVER points up at the sky!
-  const wantBladeL = qRotV(qConj(foreWorldQ), norm3(wantBladeW));
-  const qHand = qFromTo([0, 0, 1], wantBladeL);
-  setQ(qArr, off, handBi, qHand);
-}
-
-// Re-pose EVERY frame of teleport clips (out, hopR, hopL, back) so daggers stay LOW & pointing forward-down throughout vanish AND emerge!
-function rebuildTeleportClip(R, clip, dir0, leadSgn, isBack) {
-  const bix = R.bix, nb = R.bones.length;
-  for (let f = 0; f < clip.n; f++) {
-    const u = f / Math.max(1, clip.n - 1);
-    const off = f * nb * 4;
-    const isEmerge = u >= 0.48;
-    const e = isEmerge ? easeSmooth((u - 0.48) / 0.52) : easeSmooth(u / 0.48);
-
-    // Smooth low crouch folding into smoke (u < 0.48) and stepping out low & coiled (u >= 0.48)
-    const hipYaw = isEmerge ? lerp(-8 * leadSgn, -18 * leadSgn, e) : lerp(0, -10 * leadSgn, e);
-    const chYaw  = isEmerge ? lerp(-8 * leadSgn, -16 * leadSgn, e) : lerp(0, -8 * leadSgn, e);
-    const pitch  = isEmerge ? lerp(18, 13, e) : lerp(12, 22, e);
-    const qHips  = qEulerYXZ(hipYaw, pitch * 0.5, 0);
-    const qSpine = qEulerYXZ(chYaw * 0.45, pitch * 0.5, 0);
-    const qChest = qEulerYXZ(chYaw * 0.55, pitch * 0.35, 0);
-    const qNeck  = qEulerYXZ(-(hipYaw + chYaw) * 0.45, -pitch * 0.45, 0);
-    const qHead  = qEulerYXZ(-(hipYaw + chYaw) * 0.35, -pitch * 0.35, 0);
-    setQ(clip.q, off, bix.hips, qHips);
-    setQ(clip.q, off, bix.spine, qSpine);
-    setQ(clip.q, off, bix.chest, qChest);
-    setQ(clip.q, off, bix.neck, qNeck);
-    setQ(clip.q, off, bix.head, qHead);
-    clip.t[f * 3 + 1] = isEmerge ? lerp(-0.11, -0.072, e) : lerp(-0.072, -0.135, e);
-    clip.t[f * 3 + 2] = isEmerge ? lerp(-0.04, -0.055, e) : lerp(-0.02, -0.04, e);
-
-    const chestW = qMul(qMul(qHips, qSpine), qChest);
-    const clavR = qEulerYXZ(-6, 4, 0), clavL = qEulerYXZ(6, 4, 0);
-    setQ(clip.q, off, bix.clavR, clavR);
-    setQ(clip.q, off, bix.clavL, clavL);
-    const clavRW = qMul(chestW, clavR), clavLW = qMul(chestW, clavL);
-
-    // Arms stay LOW by hips; BOTH daggers explicitly aimed forward-downward ([±0.12, -0.28, 0.95]) — NEVER pointing up!
-    const leadArm   = (!isBack && isEmerge) ? [-0.28 * leadSgn, -0.78, -0.54] : [-0.32 * leadSgn, -0.88, 0.34];
-    const leadFore  = (!isBack && isEmerge) ? [-0.08 * leadSgn, -0.18,  0.98] : [-0.14 * leadSgn, -0.45, 0.88];
-    const leadBlade = (!isBack && isEmerge) ? [-0.05 * leadSgn, -0.04,  0.99] : [-0.12 * leadSgn, -0.35, 0.93];
-
-    const offArm    = [ 0.34 * leadSgn, -0.88,  0.34];
-    const offFore   = [ 0.14 * leadSgn, -0.44,  0.88];
-    const offBlade  = [ 0.12 * leadSgn, -0.34,  0.93];
-
-    if (leadSgn > 0) {
-      aimArmAndBlade(clip.q, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', leadArm, leadFore, leadBlade, 0);
-      aimArmAndBlade(clip.q, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', offArm,  offFore,  offBlade,  0);
-    } else {
-      aimArmAndBlade(clip.q, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', leadArm, leadFore, leadBlade, 0);
-      aimArmAndBlade(clip.q, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', offArm,  offFore,  offBlade,  0);
-    }
-  }
-}
-
-function rebuildStabClip(R, clip, dir0, mode) {
-  const bix = R.bix, nb = R.bones.length;
-  const orig = { n: clip.n, q: clip.q.slice(), t: clip.t.slice() };
-  const N = 28;
-  const qNew = new Float32Array(N * nb * 4);
-  const tNew = new Float32Array(N * 3);
-
-  const isPlunge = (mode === 'plunge');
-  const sgn = (mode === 'cutL') ? -1 : 1;
-
-  // Fast, vicious 1-2 UNDERARM backstabs — elbows stay low by ribs, blades point LEVEL/FORWARD into the victim's back!
-  const keysDoubleUnderarm = [
-    { t: 0.00, hipY: -0.072, hipZ: -0.055, hipYaw: -18 * sgn, spPitch: 15, chYaw: -16 * sgn, chPitch: 10,
-      sArm: [-0.28 * sgn, -0.78, -0.54], sFore: [-0.08 * sgn, -0.18, 0.98], sBlade: [-0.04 * sgn, -0.04, 0.99], sTwist: 0,
-      oArm: [ 0.34 * sgn, -0.88,  0.34], oFore: [ 0.14 * sgn, -0.44, 0.88], oBlade: [ 0.10 * sgn, -0.32, 0.94], oTwist: 0, cape: 14, snap: true },
-    { t: 0.14, hipY: -0.084, hipZ: -0.075, hipYaw: -24 * sgn, spPitch: 17, chYaw: -20 * sgn, chPitch: 11,
-      sArm: [-0.26 * sgn, -0.76, -0.60], sFore: [-0.06 * sgn, -0.14, 0.99], sBlade: [-0.02 * sgn,  0.02, 1.00], sTwist: 0,
-      oArm: [ 0.32 * sgn, -0.86,  0.38], oFore: [ 0.12 * sgn, -0.38, 0.92], oBlade: [ 0.08 * sgn, -0.24, 0.97], oTwist: 0, cape: 18, snap: true },
-    // 0.28: FAST UNDERARM STAB #1! Controlled depth — blade drives cleanly INTO the back (stops in torso, never pokes out chest!)
-    { t: 0.28, hipY: -0.088, hipZ:  0.045, hipYaw:  12 * sgn, spPitch: 19, chYaw:  18 * sgn, chPitch: 11,
-      sArm: [-0.20 * sgn, -0.68,  0.48], sFore: [ 0.02 * sgn,  0.04, 0.99], sBlade: [ 0.04 * sgn,  0.06, 0.99], sTwist: 0,
-      oArm: [ 0.28 * sgn, -0.78, -0.56], oFore: [ 0.08 * sgn, -0.18, 0.98], oBlade: [ 0.04 * sgn, -0.04, 0.99], oTwist: 0, cape: 32 },
-    // 0.42: Rapid rip-out of hand #1; hand #2 coiled low at hip aimed dead-forward!
-    { t: 0.42, hipY: -0.080, hipZ: -0.055, hipYaw:  18 * sgn, spPitch: 17, chYaw:  16 * sgn, chPitch: 10,
-      sArm: [-0.30 * sgn, -0.78, -0.54], sFore: [-0.10 * sgn, -0.22, 0.97], sBlade: [-0.08 * sgn, -0.14, 0.98], sTwist: 0,
-      oArm: [ 0.26 * sgn, -0.76, -0.60], oFore: [ 0.06 * sgn, -0.14, 0.99], oBlade: [ 0.02 * sgn,  0.02, 1.00], oTwist: 0, cape: 22, snap: true },
-    // 0.56: FAST UNDERARM STAB #2! Controlled depth — off-hand drives cleanly into the back!
-    { t: 0.56, hipY: -0.090, hipZ:  0.052, hipYaw: -14 * sgn, spPitch: 20, chYaw: -20 * sgn, chPitch: 11,
-      sArm: [-0.36 * sgn, -0.78, -0.52], sFore: [-0.14 * sgn, -0.28, 0.95], sBlade: [-0.10 * sgn, -0.24, 0.96], sTwist: 0,
-      oArm: [ 0.20 * sgn, -0.66,  0.50], oFore: [-0.02 * sgn,  0.06, 0.99], oBlade: [-0.04 * sgn,  0.08, 0.99], oTwist: 0, cape: 36 },
-    // 0.74: Snappy underarm yank-back!
-    { t: 0.74, hipY: -0.070, hipZ: -0.055, hipYaw:   6 * sgn, spPitch: 14, chYaw:   8 * sgn, chPitch:  8,
-      sArm: [-0.34 * sgn, -0.84, -0.42], sFore: [-0.12 * sgn, -0.34, 0.93], sBlade: [-0.10 * sgn, -0.28, 0.95], sTwist: 0,
-      oArm: [ 0.30 * sgn, -0.80, -0.52], oFore: [ 0.10 * sgn, -0.28, 0.95], oBlade: [ 0.08 * sgn, -0.22, 0.97], oTwist: 0, cape: 18 },
-    // 1.00: Coiled low stealth crouch matching back/hop teleport start!
-    { t: 1.00, hipY: -0.072, hipZ: -0.020, hipYaw:   0,       spPitch: 14, chYaw:   0,       chPitch:  8,
-      sArm: [-0.32 * sgn, -0.88,  0.34], sFore: [-0.14 * sgn, -0.44, 0.88], sBlade: [-0.12 * sgn, -0.34, 0.93], sTwist: 0,
-      oArm: [ 0.32 * sgn, -0.88,  0.34], oFore: [ 0.14 * sgn, -0.44, 0.88], oBlade: [ 0.12 * sgn, -0.34, 0.93], oTwist: 0, cape: 12 },
-  ];
-
-  // Quietus: Low dual-underarm viper coil -> EXPLOSIVE SIMULTANEOUS TWIN-DAGGER UNDERARM SPINE DRIVE -> sharp low rip-out!
-  const keysQuietusUnderarm = [
-    { t: 0.00, hipY: -0.076, hipZ: -0.060, hipYaw: 0, spPitch: 16, chYaw: 0, chPitch: 10,
-      rArm: [-0.28, -0.78, -0.54], rFore: [-0.08, -0.16, 0.98], rBlade: [-0.04, -0.02, 0.99], rTwist: 0,
-      lArm: [ 0.28, -0.78, -0.54], lFore: [ 0.08, -0.16, 0.98], lBlade: [ 0.04, -0.02, 0.99], lTwist: 0, cape: 16, snap: true },
-    { t: 0.16, hipY: -0.092, hipZ: -0.088, hipYaw: 0, spPitch: 18, chYaw: 0, chPitch: 12,
-      rArm: [-0.26, -0.74, -0.62], rFore: [-0.06, -0.12, 0.99], rBlade: [-0.02,  0.04, 1.00], rTwist: 0,
-      lArm: [ 0.26, -0.74, -0.62], lFore: [ 0.06, -0.12, 0.99], lBlade: [ 0.02,  0.04, 1.00], lTwist: 0, cape: 22, snap: true },
-    // 0.30: EXPLOSIVE TWIN-UNDERARM SPINE THRUST! Controlled depth — both blades bury cleanly into the back (never through chest!)
-    { t: 0.30, hipY: -0.096, hipZ:  0.065, hipYaw: 0, spPitch: 22, chYaw: 0, chPitch: 12,
-      rArm: [-0.20, -0.66,  0.52], rFore: [ 0.06,  0.06, 0.99], rBlade: [ 0.06,  0.08, 0.99], rTwist: 0,
-      lArm: [ 0.20, -0.66,  0.52], lFore: [-0.06,  0.06, 0.99], lBlade: [-0.06,  0.08, 0.99], lTwist: 0, cape: 40 },
-    { t: 0.44, hipY: -0.098, hipZ:  0.070, hipYaw: 0, spPitch: 23, chYaw: 0, chPitch: 13,
-      rArm: [-0.18, -0.64,  0.54], rFore: [ 0.08,  0.08, 0.99], rBlade: [ 0.08,  0.08, 0.99], rTwist: 0,
-      lArm: [ 0.18, -0.64,  0.54], lFore: [-0.08,  0.08, 0.99], lBlade: [-0.08,  0.08, 0.99], lTwist: 0, cape: 36, snap: true },
-    { t: 0.66, hipY: -0.068, hipZ: -0.072, hipYaw: 0, spPitch: 12, chYaw: 0, chPitch:  6,
-      rArm: [-0.40, -0.76, -0.52], rFore: [-0.16, -0.32, 0.93], rBlade: [-0.14, -0.26, 0.95], rTwist: 0,
-      lArm: [ 0.40, -0.76, -0.52], lFore: [ 0.16, -0.32, 0.93], lBlade: [ 0.14, -0.26, 0.95], lTwist: 0, cape: 24 },
-    { t: 1.00, hipY: -0.072, hipZ: -0.020, hipYaw: 0, spPitch: 14, chYaw: 0, chPitch:  8,
-      rArm: [-0.32, -0.88,  0.34], rFore: [-0.14, -0.44, 0.88], rBlade: [-0.12, -0.34, 0.93], rTwist: 0,
-      lArm: [ 0.32, -0.88,  0.34], lFore: [ 0.14, -0.44, 0.88], lBlade: [ 0.12, -0.34, 0.93], lTwist: 0, cape: 12 },
-  ];
-
-  for (let f = 0; f < N; f++) {
-    const u = f / (N - 1);
-    const base = sampleClipBase(orig, u, nb);
-    const off = f * nb * 4;
-    qNew.set(base.q, off);
-    const k = evalKeys(isPlunge ? keysQuietusUnderarm : keysDoubleUnderarm, u);
-
-    tNew[f * 3 + 0] = base.t[0];
-    tNew[f * 3 + 1] = k.hipY;
-    tNew[f * 3 + 2] = k.hipZ;
-
-    const qHips  = qEulerYXZ(k.hipYaw, k.spPitch * 0.45, 0);
-    const qSpine = qEulerYXZ(k.chYaw * 0.45, k.spPitch * 0.55, 0);
-    const qChest = qEulerYXZ(k.chYaw * 0.55, k.chPitch, 0);
-    const qNeck  = qEulerYXZ(-(k.hipYaw + k.chYaw) * 0.45, -(k.spPitch + k.chPitch) * 0.45, 0);
-    const qHead  = qEulerYXZ(-(k.hipYaw + k.chYaw) * 0.35, -(k.spPitch + k.chPitch) * 0.35, 0);
-
-    setQ(qNew, off, bix.hips,  qHips);
-    setQ(qNew, off, bix.spine, qSpine);
-    setQ(qNew, off, bix.chest, qChest);
-    setQ(qNew, off, bix.neck,  qNeck);
-    setQ(qNew, off, bix.head,  qHead);
-
-    const chestW = qMul(qMul(qHips, qSpine), qChest);
-    const clavR = qEulerYXZ(-6, 5, 0), clavL = qEulerYXZ(6, 5, 0);
-    setQ(qNew, off, bix.clavR, clavR);
-    setQ(qNew, off, bix.clavL, clavL);
-    const clavRW = qMul(chestW, clavR), clavLW = qMul(chestW, clavL);
-
-    if (isPlunge) {
-      aimArmAndBlade(qNew, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', k.rArm, k.rFore, k.rBlade, k.rTwist);
-      aimArmAndBlade(qNew, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', k.lArm, k.lFore, k.lBlade, k.lTwist);
-    } else if (sgn > 0) {
-      aimArmAndBlade(qNew, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', k.sArm, k.sFore, k.sBlade, k.sTwist);
-      aimArmAndBlade(qNew, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', k.oArm, k.oFore, k.oBlade, k.oTwist);
-    } else {
-      aimArmAndBlade(qNew, off, dir0, clavLW, bix.armL, bix.foreL, bix.handL, 'armL', 'foreL', k.sArm, k.sFore, k.sBlade, k.sTwist);
-      aimArmAndBlade(qNew, off, dir0, clavRW, bix.armR, bix.foreR, bix.handR, 'armR', 'foreR', k.oArm, k.oFore, k.oBlade, k.oTwist);
-    }
-
-    setQ(qNew, off, bix.robeB,  qEulerYXZ(0, -k.cape * 0.65, 0));
-    setQ(qNew, off, bix.robeB2, qEulerYXZ(0, -k.cape * 0.45, 0));
-    setQ(qNew, off, bix.robeF,  qEulerYXZ(0,  k.spPitch * 0.30, 0));
-  }
-
-  clip.n = N;
-  clip.q = qNew;
-  clip.t = tNew;
-  clip.len = (N - 1) / 30;
-}
-
-function install() {
-  if (installed) return true;
-  if (typeof OK2 === 'undefined' || !OK2 || !OK2.ready() || !OK2.R || !OK2.CL) return false;
-  const CL = OK2.CL;
-  if (!CL.cutR || !CL.cutL || !CL.plunge || !CL.out || !CL.hopR || !CL.hopL || !CL.back) return false;
-  const dir0 = getRestDirs(OK2.R);
-  // 1) Fix EVERY teleport clip (out, hopR, hopL, back) so daggers stay LOW & pointing forward-down, NEVER pointing up!
-  rebuildTeleportClip(OK2.R, CL.out,  dir0,  1, false);
-  rebuildTeleportClip(OK2.R, CL.hopR, dir0,  1, false);
-  rebuildTeleportClip(OK2.R, CL.hopL, dir0, -1, false);
-  rebuildTeleportClip(OK2.R, CL.back, dir0,  1, true);
-  // 2) Rebuild cutR, cutL, and plunge with true level/forward underarm backstabs!
-  rebuildStabClip(OK2.R, CL.cutR,   dir0, 'cutR');
-  rebuildStabClip(OK2.R, CL.cutL,   dir0, 'cutL');
-  rebuildStabClip(OK2.R, CL.plunge, dir0, 'plunge');
-  installed = true;
-  return true;
-}
-
-return { install, isInstalled: () => installed };
-})();
-
-}
+// ---- 3. NIGHTBLADES: nothing here now ----
+// Their underarm strikes and low-dagger vanishing are baked into src/model_ok2.js by tools/make_ok_strikes.py. Laid over the
+// clips as the game loaded, they turned her hips and left her legs and skirt behind: her shins stood out through the cloth.
 
 // ---- 4. SABLE LANCER WARHORSE REARING RUNEFALL RIG ----
 if (!window.SL_REAR_RIG) {
@@ -176057,25 +175967,7 @@ window.SL_REAR_RIG = (function () {
 try { if (window.OB_FLUID_RIG) window.OB_FLUID_RIG.install(); } catch (e) { if (typeof console !== 'undefined') console.warn('OB_FLUID_RIG:', e); }
 try { if (window.VR_FLUID_RIG) window.VR_FLUID_RIG.install(); } catch (e) { if (typeof console !== 'undefined') console.warn('VR_FLUID_RIG:', e); }
 
-// Nightblades (OK2) and Sable Lancers (WL2) load lazily via assetReady('model_ok2' / 'model_wl2')
-function tryInstallOk2() {
-  try {
-    if (window.NB_BACKSTAB_RIG && !window.NB_BACKSTAB_RIG.isInstalled()) {
-      if (typeof OK2 !== 'undefined' && OK2 && OK2.R && OK2.CL && OK2.CL.cutR) {
-        // Install even before texture finishes decoding as soon as R & CL are decoded!
-        if (!OK2.ready()) {
-          const origReady = OK2.ready;
-          const ok = window.NB_BACKSTAB_RIG.install();
-          if (ok) return true;
-        } else {
-          return window.NB_BACKSTAB_RIG.install();
-        }
-      }
-    }
-  } catch (e) { if (typeof console !== 'undefined') console.warn('NB_BACKSTAB_RIG:', e); }
-  return false;
-}
-
+// Sable Lancers (WL2) load lazily via assetReady('model_wl2')
 function tryInstallWl2() {
   try {
     if (window.SL_REAR_RIG && !window.SL_REAR_RIG.isInstalled()) {
@@ -176088,12 +175980,6 @@ function tryInstallWl2() {
 }
 
 if (typeof assetReady === 'function') {
-  assetReady('model_ok2', () => {
-    if (!tryInstallOk2()) {
-      let tries = 0;
-      const iv = setInterval(() => { if (tryInstallOk2() || ++tries > 60) clearInterval(iv); }, 250);
-    }
-  });
   assetReady('model_wl2', () => {
     if (!tryInstallWl2()) {
       let tries = 0;
