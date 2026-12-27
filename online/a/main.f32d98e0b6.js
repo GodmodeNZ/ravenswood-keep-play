@@ -1,4 +1,4 @@
-const BUILD_TAG = '5e9da52a@2026-12-27';   // the play log's build version (playlog.js)
+const BUILD_TAG = 'a7112f33@2026-12-28';   // the play log's build version (playlog.js)
 const BUILD_VARIANT = 'web';   // desktop, mobile or web (see the top of build.sh)
 'use strict';
 if (typeof window !== 'undefined' && window.__boot) window.__boot('Reading the game');
@@ -119941,6 +119941,33 @@ const UM_BLOW = t => ((t.windup || 0) > 0 && (t.cd || 0) < .4) || !!(t.shots && 
 // a clip's pace: knots [[seconds since it began, the clip's own seconds], ...] joined by a smooth curve that never runs back
 // (a move whose clip rests after its blow is brought straight home, its poses unchanged)
 const UM_PACE_END = K => K[K.length - 1][0];
+// Repairs to a baked clip's turns as it loads (q: its quaternions, nb bones to a frame).
+// UM_SPAN: these bones go evenly from frame a to frame z, whatever the clip did between
+function UM_SPAN(q, nb, bones, a, z) {
+  for (const b of bones) {
+    const S4 = nb * 4, i = a * S4 + b * 4, k = z * S4 + b * 4; let d = 0; for (let j = 0; j < 4; j++) d += q[i + j] * q[k + j];
+    const sg = d < 0 ? -1 : 1, th = Math.acos(Math.min(1, Math.abs(d))), sn = Math.sin(th); if (sn < 1e-3) continue;
+    for (let f = a + 1; f < z; f++) { const u = (f - a) / (z - a), k0 = Math.sin((1 - u) * th) / sn, k1 = sg * Math.sin(u * th) / sn; for (let j = 0; j < 4; j++) q[f * S4 + b * 4 + j] = q[i + j] * k0 + q[k + j] * k1; }
+  }
+}
+// UM_ROLL: an upper arm that spins about its own length between frames a and z rolls evenly instead; its elbow, forearm and hand stay
+// exactly where the clip has them (the forearm takes up the difference). ax: from the shoulder to the elbow, at rest
+function UM_ROLL(q, nb, arm, fore, ax, a, z) {
+  const mul = (p, r) => [p[3] * r[0] + p[0] * r[3] + p[1] * r[2] - p[2] * r[1], p[3] * r[1] - p[0] * r[2] + p[1] * r[3] + p[2] * r[0], p[3] * r[2] + p[0] * r[1] - p[1] * r[0] + p[2] * r[3], p[3] * r[3] - p[0] * r[0] - p[1] * r[1] - p[2] * r[2]];
+  const inv = p => [-p[0], -p[1], -p[2], p[3]], nrm = p => { const l = Math.hypot(p[0], p[1], p[2], p[3]) || 1; return p.map(v => v / l); };
+  const get = (f, b) => { const o = (f * nb + b) * 4; return nrm([q[o], q[o + 1], q[o + 2], q[o + 3]]); }, put = (f, b, p) => { const o = (f * nb + b) * 4; for (let j = 0; j < 4; j++) q[o + j] = p[j]; };
+  const L = Math.hypot(ax[0], ax[1], ax[2]), n = [ax[0] / L, ax[1] / L, ax[2] / L], dir = p => mul(mul(p, [n[0], n[1], n[2], 0]), inv(p));
+  const P = [get(a, arm)]; let d0 = dir(P[0]);
+  for (let f = a + 1; f <= z; f++) {   // (carried along with no roll of its own)
+    const d1 = dir(get(f, arm)), r = nrm([d0[1] * d1[2] - d0[2] * d1[1], d0[2] * d1[0] - d0[0] * d1[2], d0[0] * d1[1] - d0[1] * d1[0], 1 + d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2]]);
+    P.push(nrm(mul(r, P[P.length - 1]))); d0 = d1;
+  }
+  const e = mul(inv(P[z - a]), get(z, arm)); let ph = 2 * Math.atan2(e[0] * n[0] + e[1] * n[1] + e[2] * n[2], e[3]); if (ph > Math.PI) ph -= 2 * Math.PI; else if (ph < -Math.PI) ph += 2 * Math.PI;
+  for (let f = a + 1; f < z; f++) {
+    const h = ph * (f - a) / (z - a) / 2, s = Math.sin(h), was = get(f, arm), now = nrm(mul(P[f - a], [n[0] * s, n[1] * s, n[2] * s, Math.cos(h)])), fr = get(f, fore);
+    put(f, arm, now); put(f, fore, nrm(mul(mul(inv(now), was), fr)));
+  }
+}
 function UM_PACE(K, u) {
   const n = K.length; if (u <= K[0][0]) return K[0][1]; if (u >= K[n - 1][0]) return K[n - 1][1];
   let i = 0; while (u >= K[i + 1][0]) i++;
@@ -173175,6 +173202,7 @@ const MR_FX = (() => {
 const GV2 = (() => {
   const U = 'wb_maskedwarden', NAMES = ['idle', 'ready', 'throwR', 'catchR', 'volley', 'oath', 'ward', 'hit', 'death', 'kneel'];
   const CATCH = [[0, 0], [.10, .14]], CATCH_EASE = .4;   // (the catch, then straight into her stance: the clip's own dip after it is not played)
+  const LAG = .04;   // (Warding Glaive leaves her hand once it has come round in front of her: from behind her head it flew through her shoulder)
   const WARD = [[0, 0], [.25, .25], [.40, .40], [.53, .53], [.74, .97], [1.07, 1.4334]];
   const MV = { wb_runevolley: 'volley', wb_piercingshaft: 'oath', wb_wardarrow: 'ward' };
   const EASE = .2, SPD_THROW = 1.1, BASE_H = .047, OUT_MAX = 4;
@@ -173250,9 +173278,9 @@ const GV2 = (() => {
     }
     // (her throw's wind-up: the clip's upper arm turned over half way round between two frames, so her glaive jerked down and up
     // again on the way over her head. Her throwing arm goes evenly from the third frame to the eleventh)
-    { const c = cl.throwR, A = 2, Z = 10; for (const nm of ['armR', 'foreR', 'handR']) { const b = R_.bix[nm] * 4, S4 = nb * 4, a = A * S4 + b, z = Z * S4 + b;
-      let d = 0; for (let j = 0; j < 4; j++) d += c.q[a + j] * c.q[z + j]; const sg = d < 0 ? -1 : 1, th = Math.acos(Math.min(1, Math.abs(d))), sn = Math.sin(th); if (sn < 1e-3) continue;
-      for (let f = A + 1; f < Z; f++) { const u = (f - A) / (Z - A), k0 = Math.sin((1 - u) * th) / sn, k1 = sg * Math.sin(u * th) / sn; for (let j = 0; j < 4; j++) c.q[f * S4 + b + j] = c.q[a + j] * k0 + c.q[z + j] * k1; } } }
+    UM_SPAN(cl.throwR.q, nb, ['armR', 'foreR', 'handR'].map(n => R_.bix[n]), 2, 10);
+    // (Warding Glaive's: the same arm spun half way round as it came over)
+    { const h = n => R_.bones[R_.bix[n]].h, a = h('armR'), e = h('foreR'); UM_ROLL(cl.ward.q, nb, R_.bix.armR, R_.bix.foreR, [e[0] - a[0], e[1] - a[1], e[2] - a[2]], 10, 16); }
     D = data; R = R_; NB = nb; MK = mk; BI = bi; Object.assign(CL, cl);
     H = new Float32Array(NB * 3); PAR = new Int8Array(NB); HIPS = R.bix.hips; HEADY = R.bones[bi.head].h[1];
     R.bones.forEach((b, i) => { H[i * 3] = b.h[0]; H[i * 3 + 1] = b.h[1]; H[i * 3 + 2] = b.h[2]; PAR[i] = b.p; });
@@ -173336,7 +173364,7 @@ const GV2 = (() => {
       const m = MV[A.last], c = CL[m], win = (c.win || 15) / 30, rel = Math.max(0, ((c.hit != null ? c.hit : c.win) - c.win) / 30), u = now - A.lastAt;
       const seen = t._gvCastEnd != null && Math.abs(t._gvCastEnd - A.lastAt) < .25;
       const s = seen ? win + u : rel > .05 ? (u < rel ? u * (win + rel) / rel : win + u) : Math.max(0, win - 6 / 30) + u;
-      if (m === 'ward' && t._gvHurlOf !== A.lastAt) { t._gvHurlOf = A.lastAt; t._gvHurl = A.lastAt + Math.max(0, (c.hit != null ? c.hit : 15) / 30 - (seen ? win : Math.max(0, win - 6 / 30))); }   // (when it leaves her hand: standing())
+      if (m === 'ward' && t._gvHurlOf !== A.lastAt) { t._gvHurlOf = A.lastAt; t._gvHurl = A.lastAt + Math.max(0, (c.hit != null ? c.hit : 15) / 30 - (seen ? win : Math.max(0, win - 6 / 30))) + LAG; }   // (when it leaves her hand: standing())
       const s1 = m === 'ward' ? UM_PACE(WARD, s) : s;   // (planted: straight back up)
       if (c && s1 < c.len) { if (s < c.hit / 30) t._gvNext = nxt(A.lastAt + .02); own();
         if (m === 'ward' && !t._gvBack && t._gvBackOf !== A.lastAt && now >= t._gvHurl) { t._gvBackOf = A.lastAt; t._gvBack = { from: null, at: t._gvHurl + STOOD, T: .2, ward: 1 }; }
@@ -173371,6 +173399,7 @@ const GV2 = (() => {
     const c = CL[P.c], o = c && c.out, f = P.s * 30;
     if (out.R) return true;
     const B = t._gvBack; if (B && G.time < B.at + B.T) return true;   // (on its way home)
+    if (P.c === 'ward') return false;   // (Warding Glaive: in her hand till _gvHurl, when _gvBack is set)
     if (!o || f < o[1]) return false;
     if (o[2] >= 0) return f < o[2];
     if (t._gvCatchR != null && G.time >= t._gvCatchR && G.time - t._gvCatchR < P.s - o[1] / 30) return false;   // (thrown and home again already)
@@ -173524,7 +173553,7 @@ const GV2 = (() => {
   // Warding Glaive's planted glaive: her round glaive standing upright in its rune, half sunk in the road, turning slowly.
   // The spell lands at the cast, a fifth of a second before her clip lets go of it: it is shown only from there, and flies
   // down from her hand to the rune over PLANT s (it stood in the road while she still held it)
-  const PLANT = .14, STOOD = .24;   // (STOOD: how long after her throw it starts home; the rune in the road stays)
+  const PLANT = .10, STOOD = .20;   // (STOOD: how long after her throw it starts home; the rune in the road stays)
   function hurler(z) { for (const t of G.towers) if (t._gvHurlOf != null && Math.abs(t._gvHurlOf - z.wbGlv) < .05 && mine(t)) return t; return null; }
   function standing(now) {
     let sc0 = null; for (const t of G.towers) if (mine(t)) { sc0 = t._gvScale; break; }
@@ -173618,7 +173647,7 @@ const GV2 = (() => {
    Checks: `python -I tools/make_ok.py --check`. Notes: docs/model_pilot/oathknife.md. */
 const OK2 = (() => {
   const U = 'wb_oathknife', NAMES = ['idle', 'ready', 'out', 'cutR', 'cutL', 'plunge', 'hopR', 'hopL', 'back', 'hit', 'death', 'outQ', 'dropQ', 'outS', 'stepR', 'stepL', 'hopSR', 'hopSL'];
-  const PRE = 6 / 30, AIR = 7 / 30, AIRB = 9 / 30, BACK_K = 1.4, DRAW = .25, TURN_S = [[0, .25], [.3, .32], [.6, .66], [1, 1]], EASE = .05, BASE_H = .05;
+  const PRE = 6 / 30, AIR = 7 / 30, AIRB = 9 / 30, BACK_K = 1.4, DRAW = .25, TURN_S = [[0, .25], [.4, .3], [.7, .7], [1, 1]], SOON = .78, STAB = [1.6 / 30, 2.2 / 30], EASE = .05, BASE_H = .05;
   const S = { on: true, err: null };
   // the dagger's glint (draw): seconds before and after the blow, the least seconds between two of them on one Nightblade,
   // where on the blade (guard 0 .. point 1), half its width (of her scale), its colour and strength
@@ -173692,6 +173721,9 @@ const OK2 = (() => {
       for (let i = 0; i < q16.length; i++) q[i] = q16[i] / 32767;
       cl[nm] = Object.assign({}, c, { q, t, len: (c.n - (c.loop ? 0 : 1)) / 30 });
     }
+    // (Sable Step's right stab: the dagger she comes in with is drawn back evenly as the other goes in. The clip dropped it in one frame,
+    // and spun the stabbing arm half way round)
+    { const h = n => R_.bones[R_.bix[n]].h, a = h('armL'), e = h('foreL'), q = cl.stepR.q; UM_ROLL(q, nb, R_.bix.armL, R_.bix.foreL, [e[0] - a[0], e[1] - a[1], e[2] - a[2]], 0, 8); UM_SPAN(q, nb, ['armR', 'foreR', 'handR'].map(n => R_.bix[n]), 1, 6); UM_SPAN(q, nb, ['armL', 'foreL', 'handL'].map(n => R_.bix[n]), 2, 6); }
     D = data; R = R_; NB = nb; MK = mk; BI = bi; Object.assign(CL, cl);
     H = new Float32Array(NB * 3); PAR = new Int8Array(NB); HIPS = R.bix.hips; HEADY = R.bones[bi.head].h[1];
     R.bones.forEach((b, i) => { H[i * 3] = b.h[0]; H[i * 3 + 1] = b.h[1]; H[i * 3 + 2] = b.h[2]; PAR[i] = b.p; });
@@ -173723,11 +173755,15 @@ const OK2 = (() => {
     const p = typeof wbaAt === 'function' ? wbaAt(t) : null;
     if (p) {
       const c = t.chg, q = c.kind === 'wb_quietus', st = c.kind === 'wb_sablestep' || c.kind === 'wb_oathhunt', id = c.at + ':' + p.k; t._okEnd = c.at + c.T; t._okBeat = p;
-      if (p.ph === 'out') { const hand = (p.k % 2 ? 'L' : 'R'); return p.k === 0 ? { c: q ? 'outQ' : st ? 'outS' : 'out', s: PRE + p.u * AIR, rate: 60, mv: 'out' + c.at } : { c: (st ? 'hopS' : 'hop') + hand, s: (st ? UM_PACE(TURN_S, p.u) : p.u) * AIR, rate: 60, mv: 'hop' + id }; }
+      // (Sable Step's stabs begin as she steps out of the smoke, so she comes out striking: the left one opens with two frames of standing ready)
+      const stab = p.k % 2 ? 'stepL' : 'stepR', s0 = STAB[p.k % 2];
+      if (p.ph === 'out' && st && p.u > SOON) return { c: stab, s: (p.u - SOON) / (1 - SOON) * s0, rate: 60, mv: 'cut' + id };
+      if (p.ph === 'out') { const hand = (p.k % 2 ? 'L' : 'R'); return p.k === 0 ? { c: q ? 'outQ' : st ? 'outS' : 'out', s: PRE + (st ? p.u / SOON : p.u) * AIR, rate: 60, mv: 'out' + c.at } : { c: (st ? 'hopS' : 'hop') + hand, s: (st ? UM_PACE(TURN_S, p.u / SOON) : p.u) * AIR, rate: 60, mv: 'hop' + id }; }
+      if (p.ph === 'hold' && st && p.u <= .5) return { c: stab, s: s0 + p.u * 2 * (CL.stepL.len / 2 - s0), rate: 60, mv: 'cut' + id };
       if (p.ph === 'hold' && st && p.u > .5) {   // (Sable Step's stab is in: she draws the dagger back and turns to go, never stood with her arm up)
         const v = (p.u - .5) / .5; return p.k < c.P.length - 1 ? { c: 'hopS' + (p.k % 2 ? 'R' : 'L'), s: v * DRAW * AIR, rate: 60, mv: 'draw' + id } : { c: 'back', s: 0, rate: 4, mv: 'draw' + id };
       }
-      if (p.ph === 'hold') return { c: q ? 'dropQ' : (st ? 'step' : 'cut') + (p.k % 2 ? 'L' : 'R'), s: p.u * (q ? CL.dropQ : st ? CL.stepR : CL.cutR).len, rate: 60, mv: 'cut' + id };   // (each stab over the whole beat, so it goes in as the blow lands and she never stands frozen after it)
+      if (p.ph === 'hold') return { c: q ? 'dropQ' : 'cut' + (p.k % 2 ? 'L' : 'R'), s: p.u * (q ? CL.dropQ : CL.cutR).len, rate: 60, mv: 'cut' + id };   // (each stab over the whole beat, so it goes in as the blow lands and she never stands frozen after it)
       return { c: 'back', s: Math.min(CL.back.len, p.u * AIRB * BACK_K), rate: 60, mv: 'back' + c.at };
     }
     t._okBeat = null;
